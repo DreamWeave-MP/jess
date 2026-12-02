@@ -2812,3 +2812,124 @@ fn a_plan_binds_ranges_of_buffers() {
         "{error}"
     );
 }
+
+/// A file of `chunks` loading chunks and 12 bytes more, each word holding its own index, in a
+/// directory of its own; a runtime that may read it; and locals that name it and the sizes.
+#[cfg(feature = "gpu")]
+fn loading(test: &str, chunks: u64, capabilities: &[&str]) -> Option<(l3i::Runtime, tempfile::TempDir, String)> {
+    crate::gpu::gpu(test)?;
+    let directory = tempfile::tempdir().unwrap();
+    let words = u32::try_from(jess::gpu::LOAD_CHUNK * chunks / 4 + 3).unwrap();
+    let bytes: Vec<u8> = (0..words).flat_map(u32::to_le_bytes).collect();
+    std::fs::write(directory.path().join("weights"), bytes).unwrap();
+    let granted: Vec<String> = capabilities.iter().map(|name| (*name).to_owned()).collect();
+    let runtime = jess::lua::runtime_with_capabilities(jess::lua::Options::default(), &granted).unwrap();
+    let path = directory.path().join("weights").display().to_string();
+    let locals = format!(
+        "local path, chunk, staging = {path:?}, {}, {} ",
+        jess::gpu::LOAD_CHUNK,
+        jess::gpu::LOAD_STAGING
+    );
+    Some((runtime, directory, locals))
+}
+
+/// A file's bytes land in a buffer, read back at the start, across a chunk's end, and at the end,
+/// through staging no larger than the device says it holds.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_file_loads_into_a_buffer() {
+    let Some((runtime, _directory, locals)) = loading("a_file_loads_into_a_buffer", 5, &["gpu.device", "filesystem.read"])
+    else {
+        return;
+    };
+    runtime
+        .exec(
+            &(locals
+                + r"
+            local device = jess.gpu.device()
+            local size = chunk * 5 + 12
+            local target = device:buffer(size + 8, 'storage')
+            local before = device.memory.buffers
+            local load = target:writeFile(4, path)
+            assert(load.size == size)
+            local most = 0
+            while not load:poll() do
+              most = math.max(most, device.memory.buffers - before)
+            end
+            assert(most <= chunk * staging, tostring(most))
+            assert(load.loaded == size and tostring(load) == `GpuLoad({size} of {size} bytes)`, tostring(load))
+            local function word(index)
+              return buffer.readu32(target:read(4 + index * 4, 4), 0)
+            end
+            for _, index in { 0, chunk // 4 - 1, chunk // 4, chunk // 2, chunk + 3, size // 4 - 1 } do
+              assert(word(index) == index, tostring(index))
+            end
+            assert(buffer.readu32(target:read(0, 4), 0) == 0 and buffer.readu32(target:read(size + 4, 4), 0) == 0)
+
+            -- Part of the file, and a load that is asked for after another.
+            local first = target:writeFile(0, path, chunk - 8, 16)
+            local second = target:writeFile(8, path, 4, 4)
+            second:wait()
+            first:wait()
+            assert(word(-1) == chunk // 4 - 2 and word(0) == chunk // 4 - 1 and word(1) == 1 and word(2) == chunk // 4 + 1)
+            assert(target:writeFile(0, path, 0, 0):wait() == nil)
+            "),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// A load is refused before it starts by what is wrong with it, and without `filesystem.read`.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_load_is_refused_by_what_is_wrong_with_it() {
+    let Some((runtime, _directory, locals)) = loading(
+        "a_load_is_refused_by_what_is_wrong_with_it",
+        0,
+        &["gpu.device", "filesystem.read"],
+    ) else {
+        return;
+    };
+    let target = "local target = jess.gpu.device():buffer(64, 'storage') ";
+    let setup = locals + target;
+    for (script, expected) in [
+        (
+            "target:writeFile(0, path, 0, 16)",
+            "16 bytes at 0 run past the end of a file of 12 bytes",
+        ),
+        (
+            "target:writeFile(0, path, 8, 8)",
+            "8 bytes at 8 run past the end of a file of 12 bytes",
+        ),
+        ("target:writeFile(2, path)", "12 bytes at 2 are invalid in a buffer of 64"),
+        (
+            "target:writeFile(0, path, 0, 6)",
+            "6 bytes at 0 are invalid in a buffer of 64",
+        ),
+        ("target:writeFile(60, path)", "12 bytes at 60 are invalid in a buffer of 64"),
+        ("target:writeFile(0, path .. 'none')", "weightsnone: "),
+        ("target:writeFile(0, '.')", "GpuBuffer:writeFile: .: "),
+        ("target:writeFile(0, 5)", "the path is a string, not 5"),
+        (
+            "target:writeFile(0, path, -4)",
+            "the file offset is a whole number of bytes, not -4",
+        ),
+    ] {
+        let error = runtime.exec(&format!("{setup}{script}")).unwrap_err().to_string();
+        assert!(error.contains(expected), "{script}: {error}");
+    }
+
+    let (denied, _directory, locals) = loading("a_load_is_refused_by_what_is_wrong_with_it", 0, &["gpu.device"]).unwrap();
+    let load = denied
+        .exec(&format!("{locals}{target}target:writeFile(0, path)"))
+        .unwrap_err()
+        .to_string();
+    let read = denied
+        .exec(&format!("{locals}require('@dream/fs').readFile(path)"))
+        .unwrap_err()
+        .to_string();
+    for (message, function) in [(&load, "GpuBuffer:writeFile"), (&read, "dream.fs.readFile")] {
+        assert!(message.contains(function) && message.contains("filesystem.read"), "{message}");
+    }
+    let after = |message: &str, name: &str| message.split(name).nth(1).unwrap().lines().next().unwrap().to_owned();
+    assert_eq!(after(&load, "GpuBuffer:writeFile"), after(&read, "dream.fs.readFile"));
+}
