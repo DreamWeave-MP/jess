@@ -20,6 +20,7 @@ fn scalar(site: &mut Site<'_>, value: Value) -> Value {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one line or more per function
 fn every_function_lowers_to_wgsl_naga_accepts() {
     let mut builder = ProgramBuilder::new();
     let mut site = builder.site();
@@ -139,6 +140,7 @@ fn every_function_lowers_to_wgsl_naga_accepts() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one line or more per function
 fn functions_refuse_what_they_do_not_take() {
     let mut builder = ProgramBuilder::new();
     let mut site = builder.site();

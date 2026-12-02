@@ -30,17 +30,17 @@ fn mapped(gpu: &Gpu, words: &[u32], map: impl FnOnce(&mut Site<'_>, Value) -> Va
     let mut padded = words.to_vec();
     padded.resize(words.len().next_multiple_of(64), 0);
     let bytes: Vec<u8> = padded.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let size = bytes.len() as u64;
-    let input = gpu.buffer(size, BufferUsage::STORAGE).unwrap();
+    let length = bytes.len() as u64;
+    let input = gpu.buffer(length, BufferUsage::STORAGE).unwrap();
     gpu.write_buffer(&input, 0, &bytes).unwrap();
-    let output = gpu.buffer(size, BufferUsage::STORAGE).unwrap();
+    let output = gpu.buffer(length, BufferUsage::STORAGE).unwrap();
     let pipeline = gpu.compute_pipeline(&program).unwrap();
     let bindings = [Binding::Storage(from, &input), Binding::Storage(to, &output)];
     let group = gpu.compute_bind_group(&pipeline, Frequency::Pass, &bindings).unwrap();
     let workgroups = u32::try_from(padded.len() / 64).unwrap();
     gpu.dispatch(&pipeline, [Some(&group), None, None], [workgroups, 1, 1])
         .unwrap();
-    let read = gpu.read_buffer(&output, 0, size).unwrap();
+    let read = gpu.read_buffer(&output, 0, length).unwrap();
     read.chunks(4)
         .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
         .take(words.len())
@@ -182,8 +182,10 @@ fn bits_are_extracted_inserted_and_counted() {
     let mask = |count: u32| u32::MAX.checked_shr(32 - count).unwrap_or(0);
     for (offset, count) in [(0, 0), (0, 4), (4, 6), (12, 8), (31, 1), (0, 32), (30, 2)] {
         let call = |site: &mut Site<'_>, function, first: &[Value]| {
-            let (offset, count) = (site.uint(offset), site.uint(count));
-            site.call(function, &[first, &[offset, count]].concat()).unwrap()
+            let mut arguments = first.to_vec();
+            arguments.push(site.uint(offset));
+            arguments.push(site.uint(count));
+            site.call(function, &arguments).unwrap()
         };
         let found = mapped(&gpu, &words, |site, word| call(site, Function::ExtractBits, &[word]));
         let field = |word: u32| (word >> offset) & mask(count);
@@ -225,12 +227,13 @@ fn bits_are_extracted_inserted_and_counted() {
 
 #[test]
 fn hyperbolic_functions_and_fma_are_close_to_the_cpus() {
+    type OnCpu = fn(f32) -> f32;
     let Some(gpu) = gpu("hyperbolic_functions_and_fma_are_close_to_the_cpus") else {
         return;
     };
     let inputs: Vec<f32> = (-40..=40i8).map(|step| f32::from(step) / 8.0).collect();
     let words: Vec<u32> = inputs.iter().map(|input| input.to_bits()).collect();
-    let cases: [(Function, fn(f32) -> f32); 3] = [
+    let cases: [(Function, OnCpu); 3] = [
         (Function::Sinh, f32::sinh),
         (Function::Cosh, f32::cosh),
         (Function::Tanh, f32::tanh),
