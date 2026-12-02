@@ -13,8 +13,8 @@ use l3i::userdata::{Owned, Userdata, receiver};
 use super::device::LuaGpuDevice;
 use super::draw_set::collection;
 use super::pipeline::{
-    LuaGpuBindGroup, Pipeline, clear_value, committed, flag, gpu_error, number, options, pipeline_field, slot_name, table,
-    workgroups,
+    LuaGpuBindGroup, Pipeline, buffer_range, clear_value, committed, flag, gpu_error, number, options, pipeline_field,
+    slot_name, table, workgroups,
 };
 use super::resources::{LuaGpuBuffer, LuaGpuRead, LuaGpuSampler, LuaGpuTexture, format_of, shown, whole};
 use crate::gpu::{DrawSets, Gpu, Group, Import, Plan, PlanBinding, PlanGroup, SharedPlan, Slot, Work};
@@ -435,7 +435,7 @@ fn plan_group(frame: &Frame<'_>, what: &str, group: &Group, view: ValueView<'_>)
     let frequency = group.frequency;
     let bindings = table(FUNCTION, &format!("{what}, a GpuBindGroup or bindings,"), view)?;
     let mut made = Vec::new();
-    bindings.for_each(frame, |_, key, value| {
+    bindings.for_each(frame, |frame, key, value| {
         let number = whole(FUNCTION, "a binding number", Some(key), None)?;
         let Some((_, slot, name)) = group.slots.iter().find(|(declared, ..)| *declared == number) else {
             return Err(error(format!(
@@ -449,9 +449,37 @@ fn plan_group(frame: &Frame<'_>, what: &str, group: &Group, view: ValueView<'_>)
             (Slot::Uniform(_), None) => receiver::<LuaGpuBuffer>(value)
                 .map(|buffer| PlanBinding::Uniform(buffer.buffer.clone()))
                 .ok_or_else(|| expected(what, number, slot, name, "a GpuBuffer", value))?,
+            (Slot::Storage(id, ..), None) if value.is_table() => {
+                let (buffer, range) = buffer_range(frame, FUNCTION, what, value)?;
+                if buffer.is_string() {
+                    PlanBinding::BufferRange(*id, buffer.read::<&str>()?.to_owned(), range)
+                } else {
+                    receiver::<LuaGpuBuffer>(buffer)
+                        .map(|buffer| PlanBinding::StorageRange(*id, buffer.buffer.clone(), range))
+                        .ok_or_else(|| {
+                            expected(
+                                what,
+                                number,
+                                slot,
+                                name,
+                                "a range of a GpuBuffer or of a buffer's name",
+                                buffer,
+                            )
+                        })?
+                }
+            }
             (Slot::Storage(id, ..), None) => receiver::<LuaGpuBuffer>(value)
                 .map(|buffer| PlanBinding::Storage(*id, buffer.buffer.clone()))
-                .ok_or_else(|| expected(what, number, slot, name, "a GpuBuffer or a buffer's name", value))?,
+                .ok_or_else(|| {
+                    expected(
+                        what,
+                        number,
+                        slot,
+                        name,
+                        "a GpuBuffer, a buffer's name, or a range of either",
+                        value,
+                    )
+                })?,
             (Slot::Resource(id, kind), None) if kind.is_sampler() => receiver::<LuaGpuSampler>(value)
                 .map(|sampler| PlanBinding::Sampler(*id, sampler.sampler.clone()))
                 .ok_or_else(|| expected(what, number, slot, name, "a GpuSampler", value))?,

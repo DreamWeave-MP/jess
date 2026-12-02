@@ -34,7 +34,7 @@ use std::future::Future;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-pub use bind::{BindGroup, Binding};
+pub use bind::{BindGroup, Binding, BufferRange};
 pub use buffer::{Buffer, BufferUsage};
 pub use cache::PipelineStats;
 pub use commit::{BYTES, CHANGES, Room};

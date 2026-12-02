@@ -1,6 +1,6 @@
 //! Compute pipelines and dispatches: a compute program run over a grid of workgroups.
 
-use super::bind::{BindGroup, Binding};
+use super::bind::{BindGroup, Binding, alias_problem};
 use super::live::{Kind, Token};
 use super::pipeline::{Group, invalid_program};
 use super::{Gpu, GpuError};
@@ -97,7 +97,8 @@ impl Gpu {
     /// # Errors
     ///
     /// A bind group missing for a frequency the program binds, given for one it doesn't, or made
-    /// for another pipeline; or no workgroups, or more on an axis than the device allows.
+    /// for another pipeline; a buffer both read and written, or written in ranges that overlap; or no
+    /// workgroups, or more on an axis than the device allows.
     pub fn dispatch(
         &self,
         pipeline: &ComputePipeline,
@@ -146,7 +147,7 @@ pub fn group_problem(pipeline: &ComputePipeline, groups: [Option<&BindGroup>; 3]
             _ => {}
         }
     }
-    None
+    alias_problem(groups)
 }
 
 /// Records a dispatch whose groups and workgroups were checked into `encoder`, timed as

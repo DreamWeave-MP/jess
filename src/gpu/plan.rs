@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::bind::{BindGroup, Binding};
+use super::bind::{BindGroup, Binding, BufferRange};
 use super::compute::{self, ComputePipeline};
 use super::draw_set::{DrawSet, DrawSets};
 use super::pass::{check_pass, encode};
@@ -81,12 +81,16 @@ pub enum PlanBinding {
     Sampler(ResourceId, Arc<Sampler>),
     /// A declared storage buffer.
     Storage(StorageId, Arc<Buffer>),
+    /// A declared storage buffer, bound to part of a buffer.
+    StorageRange(StorageId, Arc<Buffer>, BufferRange),
     /// A declared texture, bound to the graph's target of this name, which the pass reads: all of
     /// it, or the one level of one layer the pass reads.
     Target(ResourceId, String),
     /// A declared storage buffer, bound to the graph's buffer of this name: one the pass reads,
     /// for a read-only declaration, or writes, for a read-write one.
     Buffer(StorageId, String),
+    /// The same, bound to part of the graph's buffer. Passes are ordered by the whole buffer.
+    BufferRange(StorageId, String, BufferRange),
 }
 
 /// A texture or buffer given to a run for one of the graph's imported resources, by name.
@@ -1088,7 +1092,7 @@ impl Gpu {
         for binding in bindings {
             let (name, want) = match binding {
                 PlanBinding::Target(_, name) => (name, Use::Sampled),
-                PlanBinding::Buffer(id, name) => {
+                PlanBinding::Buffer(id, name) | PlanBinding::BufferRange(id, name, _) => {
                     let access = owner.group(frequency).slots.iter().find_map(|(_, slot, _)| match slot {
                         Slot::Storage(declared, access, _) if declared == id => Some(*access),
                         _ => None,
@@ -1144,6 +1148,7 @@ impl Gpu {
                 PlanBinding::Texture(id, texture) => Binding::Texture(*id, texture),
                 PlanBinding::Sampler(id, sampler) => Binding::Sampler(*id, sampler),
                 PlanBinding::Storage(id, buffer) => Binding::Storage(*id, buffer),
+                PlanBinding::StorageRange(id, buffer, range) => Binding::StorageRange(*id, buffer, *range),
                 PlanBinding::Target(id, name) => match (live(name), level(name)) {
                     (Some(Live::Texture(texture)), None) => Binding::Texture(*id, texture),
                     (Some(Live::Texture(texture)), Some(one)) => Binding::Level(*id, texture, one.level, one.layer),
@@ -1152,8 +1157,11 @@ impl Gpu {
                     }
                     (None, _) => return Err(missing(name)),
                 },
-                PlanBinding::Buffer(id, name) => match live(name) {
-                    Some(Live::Buffer(buffer)) => Binding::Storage(*id, buffer),
+                PlanBinding::Buffer(id, name) | PlanBinding::BufferRange(id, name, _) => match live(name) {
+                    Some(Live::Buffer(buffer)) => match binding {
+                        PlanBinding::BufferRange(_, _, range) => Binding::StorageRange(*id, buffer, *range),
+                        _ => Binding::Storage(*id, buffer),
+                    },
                     Some(Live::Texture(_)) => {
                         return Err(GpuError::Invalid(format!("{name} is a target, bound as a buffer")));
                     }
@@ -1303,7 +1311,9 @@ impl Gpu {
         let find = |target: &str| graph.resource_id(target).and_then(|id| live[id.index()]);
         let bound = || {
             bindings.iter().filter_map(|binding| match binding {
-                PlanBinding::Target(_, name) | PlanBinding::Buffer(_, name) => find(name).map(Live::id),
+                PlanBinding::Target(_, name) | PlanBinding::Buffer(_, name) | PlanBinding::BufferRange(_, name, _) => {
+                    find(name).map(Live::id)
+                }
                 _ => None,
             })
         };

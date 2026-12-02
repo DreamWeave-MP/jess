@@ -13,8 +13,9 @@ use l3i::userdata::{Owned, Userdata, receiver};
 use super::device::LuaGpuDevice;
 use super::resources::{LuaGpuBuffer, LuaGpuSampler, LuaGpuTexture, choice, compare_of, format_of, shown, whole};
 use crate::gpu::{
-    BindGroup, Binding, Blend, Buffer, ColorState, Compare, ComputePipeline, Cull, DepthBias, DepthState, Draw, DrawRange,
-    Gpu, GpuError, Group, IndexFormat, PipelineState, RenderPipeline, Resolve, Sampler, Slot, Target, Texture, Topology,
+    BindGroup, Binding, Blend, Buffer, BufferRange, ColorState, Compare, ComputePipeline, Cull, DepthBias, DepthState, Draw,
+    DrawRange, Gpu, GpuError, Group, IndexFormat, PipelineState, RenderPipeline, Resolve, Sampler, Slot, Target, Texture,
+    Topology,
 };
 use crate::lua::shader::LuaShaderProgram;
 use crate::lua::{check_options, error, kind};
@@ -364,6 +365,7 @@ pub fn frequency_of(function: &str, view: ValueView<'_>) -> l3i::Result<Frequenc
 /// A resource a bind group is made from, held while it is made.
 enum Held {
     Buffer(Arc<Buffer>),
+    Range(Arc<Buffer>, BufferRange),
     Texture(Arc<Texture>),
     Sampler(Arc<Sampler>),
 }
@@ -376,6 +378,31 @@ pub fn slot_name(slot: Slot, name: &str) -> String {
         Slot::Resource(..) => format!("the texture {name}"),
         Slot::Storage(..) => format!("the storage buffer {name}"),
     }
+}
+
+/// `{ buffer, offset, size }`, a range of a buffer that `what` binds: what its `buffer` is, and the
+/// range, from the start of the buffer without an `offset` and to its end without a `size`.
+pub fn buffer_range<'v>(
+    frame: &'v Frame<'_>,
+    function: &str,
+    what: &str,
+    view: ValueView<'v>,
+) -> l3i::Result<(ValueView<'v>, BufferRange)> {
+    let fields = options(frame, function, what, view, &["buffer", "offset", "size"])?;
+    let offset = whole(function, "a range's offset", Some(fields.raw_get(frame, "offset")?), Some(0))?;
+    let size = fields.raw_get(frame, "size")?;
+    let size = if size.is_nil() {
+        None
+    } else {
+        Some(u64::from(whole(function, "a range's size", Some(size), None)?))
+    };
+    Ok((
+        fields.raw_get(frame, "buffer")?,
+        BufferRange {
+            offset: u64::from(offset),
+            size,
+        },
+    ))
 }
 
 /// `pipeline:bind(frequency, bindings)`: `bindings` by binding number.
@@ -391,7 +418,7 @@ fn bind(
     let bindings = table(FUNCTION, "the bindings", bindings)?;
     let mut held: Vec<(Slot, Held)> = Vec::new();
     call.with_frame(|frame| {
-        bindings.for_each(frame, |_, key, value| {
+        bindings.for_each(frame, |frame, key, value| {
             let number = whole(FUNCTION, "a binding number", Some(key), None)?;
             let Some((_, slot, name)) = group.slots.iter().find(|(declared, ..)| *declared == number) else {
                 let declared: Vec<String> = group
@@ -410,6 +437,12 @@ fn bind(
             };
             let what = slot_name(*slot, name);
             let resource = match slot {
+                Slot::Storage(..) if value.is_table() => {
+                    let (buffer, range) = buffer_range(frame, FUNCTION, &what, value)?;
+                    let buffer = receiver::<LuaGpuBuffer>(buffer)
+                        .ok_or_else(|| error(format!("{FUNCTION}: {what}'s buffer is a GpuBuffer, not {}", kind(buffer))))?;
+                    Some(Held::Range(buffer.buffer.clone(), range))
+                }
                 Slot::Uniform(_) | Slot::Storage(..) => {
                     receiver::<LuaGpuBuffer>(value).map(|buffer| Held::Buffer(buffer.buffer.clone()))
                 }
@@ -420,7 +453,8 @@ fn bind(
             };
             let Some(resource) = resource else {
                 let expected = match slot {
-                    Slot::Uniform(_) | Slot::Storage(..) => "a GpuBuffer",
+                    Slot::Uniform(_) => "a GpuBuffer",
+                    Slot::Storage(..) => "a GpuBuffer or a range of one",
                     Slot::Resource(_, kind) if kind.is_sampler() => "a GpuSampler",
                     Slot::Resource(..) => "a GpuTexture",
                 };
@@ -437,6 +471,7 @@ fn bind(
         .iter()
         .map(|(slot, resource)| match (slot, resource) {
             (Slot::Storage(id, ..), Held::Buffer(buffer)) => Binding::Storage(*id, buffer),
+            (Slot::Storage(id, ..), Held::Range(buffer, range)) => Binding::StorageRange(*id, buffer, *range),
             (_, Held::Buffer(buffer)) => Binding::Uniform(buffer),
             (Slot::Resource(id, _), Held::Texture(texture)) => Binding::Texture(*id, texture),
             (Slot::Resource(id, _), Held::Sampler(sampler)) => Binding::Sampler(*id, sampler),
