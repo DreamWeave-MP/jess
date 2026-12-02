@@ -3149,6 +3149,61 @@ print(string.unpack('BBBB', buffer.tostring(pixels:read(0, 4))))
 -- 128  64  0  128  5
 ```
 
+A plan that only computes needs no viewport. This one keeps a state from run to run, adds weights to it, and covers more of it on its second run, the way a model's step grows with its input. A graph `dump` of it names no size, its `tostring` leaves the size out, and `resized` refuses it.
+
+```luau
+--!strict
+local shader = require('@jess/shader')
+local device = jess.gpu.device()
+
+-- Adds the weights to the running state, one word each, as a step of a model adds to what it keeps.
+local step = device:pipeline(shader.compute {
+  workgroupSize = { 4 },
+  pass = {
+    weights = shader.storage(shader.float, 'read'),
+    state = shader.storage(shader.float, 'readWrite'),
+  },
+  compute = function(input)
+    local index = input.builtin.globalInvocationId.x
+    local weights, state = input.pass.weights, input.pass.state
+    shader.write(state, index, state[index] + weights[index])
+  end,
+})
+
+local plan = device:plan {
+  name = 'decode',
+  buffers = {
+    { name = 'weights', size = 64, imported = true },
+    { name = 'state', size = 64, kept = true },
+  },
+  passes = {
+    {
+      name = 'step',
+      kind = 'compute',
+      pipeline = step,
+      pass = { [0] = 'state', [1] = 'weights' },
+      reads = { 'weights' },
+      storage = { { buffer = 'state', load = true } },
+      workgroups = 1,
+    },
+  },
+}
+
+local weights = device:buffer(64, 'storage')
+weights:write(0, string.rep(string.pack('<f', 0.5), 16))
+device:commit()
+
+plan:run { weights = weights }
+-- The next step covers the whole state: the same plan, with more workgroups.
+plan:setWorkgroups('step', 4)
+device:commit()
+plan:run { weights = weights }
+
+local state = plan:read('state')
+print(plan, buffer.readf32(state, 0), buffer.readf32(state, 60))
+-- GpuPlan(decode, 1 of 1 passes)  1  0.5
+```
+
 ## Windows
 
 {{ api_symbol(value="jess.gpu.window") }}
