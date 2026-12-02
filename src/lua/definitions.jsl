@@ -4487,6 +4487,7 @@ Related: [jess.gpu](@/docs/api/gpu.md), [@jess/render](@/docs/api/render.md), [S
 | `@jess/http` | HTTP/1.1 clients and servers, including streaming and connection pooling | [@jess/http](@/docs/api/http.md) |
 | `@jess/net` | Tasks on an event loop, sockets, lookups, timers, and buffered connections | [@jess/net](@/docs/api/net.md) |
 | `@jess/sse` | Server-Sent Events read from an HTTP stream | [@jess/sse](@/docs/api/sse.md) |
+| `@jess/tensor` | Tensors on the GPU and the kernels a transformer is made of | [@jess/tensor](@/docs/api/tensor.md) |
 | `@jess/websocket` | WebSocket client connections over `ws://` and `wss://` | [@jess/websocket](@/docs/api/websocket.md) |
 | `@dream/fs` | Files and folders | [Files](@/docs/api/fs.md) |
 | `bytes.regex` | Regular expressions | [Regular expressions](@/docs/api/regex.md) |
