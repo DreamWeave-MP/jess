@@ -2566,3 +2566,249 @@ fn a_plan_without_a_viewport_refuses_what_needs_one() {
         assert!(error.contains(expected), "{script}: {error}");
     }
 }
+
+/// A pipeline that writes each word of `source` plus one to `target`, as far as `source` goes, and
+/// how many words it found there to the last word of `target`; and a buffer of 4096 words, each
+/// holding its own index.
+#[cfg(feature = "gpu")]
+const BINDING_RANGES: &str = r"
+    local shader = require('@jess/shader')
+    local device = jess.gpu.device()
+    local function copying(access)
+      return device:pipeline(shader.compute({
+        workgroupSize = { 1 },
+        pass = {
+          source = shader.storage(shader.uint, access),
+          target = shader.storage(shader.uint, 'readWrite'),
+        },
+        compute = function(input)
+          local index = input.builtin.globalInvocationId.x
+          local source, target = input.pass.source, input.pass.target
+          shader.when(shader.less(index, shader.arrayLength(source)), function()
+            shader.write(target, index, source[index] + shader.uint(1))
+          end)
+          shader.write(target, shader.arrayLength(target) - shader.uint(1), shader.arrayLength(source))
+        end,
+      }))
+    end
+    local adding = copying('read')
+    local inPlace = copying('readWrite')
+    local alignment = device.limits.storageOffsetAlignment
+    local words = buffer.create(16384)
+    for index = 0, 4095 do
+      buffer.writeu32(words, index * 4, index)
+    end
+    local source = device:buffer(16384, 'storage')
+    local target = device:buffer(16384, 'storage')
+    source:write(0, words)
+    device:commit()
+    local function word(of, index)
+      return buffer.readu32(of:read(index * 4, 4), 0)
+    end
+";
+
+/// A pass reads one range of a buffer and writes another's, at the first, a middle, and the last
+/// aligned offset, seeing only the ranges.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_dispatch_binds_ranges_of_buffers() {
+    let Some(runtime) = gpu_runtime("a_dispatch_binds_ranges_of_buffers") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{BINDING_RANGES}{}",
+            r"
+            local last = 16384 - alignment
+            for _, offset in { 0, alignment * 3, last } do
+              for _, into in { 0, alignment * 5, last } do
+                target:write(0, buffer.create(16384))
+                device:commit()
+                local group = adding:bind('pass', {
+                  [0] = { buffer = source, offset = offset, size = 12 },
+                  [1] = { buffer = target, offset = into, size = 20 },
+                })
+                device:dispatch({ pipeline = adding, pass = group, workgroups = 16 })
+                for index = 0, 2 do
+                  assert(word(target, into // 4 + index) == offset // 4 + index + 1)
+                end
+                assert(word(target, into // 4 + 3) == 0)
+                assert(word(target, into // 4 + 4) == 3, 'arrayLength is the range it is bound to')
+              end
+            end
+
+            -- Without a size, a range goes to the end of the buffer.
+            local rest = adding:bind('pass', { [0] = { buffer = source, offset = last }, [1] = target })
+            device:dispatch({ pipeline = adding, pass = rest, workgroups = 1 })
+            assert(word(target, 4095) == alignment // 4)
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// A range is refused by the number that is wrong with it.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_range_is_refused_by_what_is_wrong_with_it() {
+    let Some(runtime) = gpu_runtime("a_range_is_refused_by_what_is_wrong_with_it") else {
+        return;
+    };
+    for (range, expected) in [
+        ("{ buffer = source, offset = 4 }", "storageOffsetAlignment, not at 4"),
+        (
+            "{ buffer = source, size = 6 }",
+            "a range of whole 4-byte elements, not of 6 bytes",
+        ),
+        (
+            "{ buffer = source, size = 16388 }",
+            "a range inside the buffer's 16384 bytes, not bytes 0 to 16388",
+        ),
+        ("{ buffer = source, offset = 16384 }", "not bytes 16384 to 16384"),
+        ("{ buffer = source, size = 0 }", "not bytes 0 to 0"),
+        ("{ buffer = source, offset = 1.5 }", "a range's offset is a whole number"),
+        ("{ buffer = 'source' }", "buffer is a GpuBuffer, not"),
+        ("{ buffer = source, stride = 4 }", "stride"),
+        (
+            "{ buffer = device:buffer(64, {}) }",
+            "a storage buffer, not a copies only buffer",
+        ),
+    ] {
+        let script = format!("{BINDING_RANGES}adding:bind('pass', {{ [0] = {range}, [1] = target }})");
+        let error = runtime.exec(&script).unwrap_err().to_string();
+        assert!(error.contains(expected), "{range}: {error}");
+    }
+}
+
+/// One dispatch reads a buffer or writes it. Written ranges may share one buffer if they're apart,
+/// and read ones may overlap.
+#[cfg(feature = "gpu")]
+#[test]
+fn ranges_of_one_buffer_are_read_or_written_apart() {
+    let Some(runtime) = gpu_runtime("ranges_of_one_buffer_are_read_or_written_apart") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{BINDING_RANGES}{}",
+            r"
+            -- Two written ranges apart, in one arena.
+            local group = inPlace:bind('pass', {
+              [0] = { buffer = source, offset = 0, size = 16 },
+              [1] = { buffer = source, offset = alignment * 2, size = 32 },
+            })
+            device:dispatch({ pipeline = inPlace, pass = group, workgroups = 4 })
+            assert(word(source, alignment // 2) == 1 and word(source, alignment // 2 + 3) == 4)
+
+            -- Two reads of one buffer, overlapping.
+            local both = device:pipeline(shader.compute({
+              workgroupSize = { 1 },
+              pass = {
+                first = shader.storage(shader.uint),
+                second = shader.storage(shader.uint),
+                total = shader.storage(shader.uint, 'readWrite'),
+              },
+              compute = function(input)
+                local pass = input.pass
+                shader.write(pass.total, shader.uint(0), pass.first[shader.uint(1)] + pass.second[shader.uint(1)])
+              end,
+            }))
+            source:write(0, words)
+            device:commit()
+            local reading = both:bind('pass', {
+              [0] = { buffer = source, size = 1024 },
+              [1] = { buffer = source, size = 512 },
+              [2] = target,
+            })
+            device:dispatch({ pipeline = both, pass = reading, workgroups = 1 })
+            assert(word(target, 0) == 2)
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    for (pipeline, second, expected) in [
+        (
+            "adding",
+            "offset = alignment * 2",
+            "storage buffer \"source\" reads the buffer storage buffer \"target\" writes",
+        ),
+        (
+            "inPlace",
+            "offset = 0",
+            "write one buffer and overlap: bytes 0 to 16 and 0 to 32",
+        ),
+    ] {
+        let script = format!(
+            "{BINDING_RANGES}local group = {pipeline}:bind('pass', {{
+               [0] = {{ buffer = source, size = 16 }}, [1] = {{ buffer = source, {second}, size = 32 }} }})
+             device:dispatch({{ pipeline = {pipeline}, pass = group, workgroups = 1 }})"
+        );
+        let error = runtime.exec(&script).unwrap_err().to_string();
+        assert!(error.contains(expected), "{pipeline}: {error}");
+    }
+}
+
+/// A plan binds ranges of its own buffers and of a script's, and orders passes by whole buffers.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_plan_binds_ranges_of_buffers() {
+    let Some(runtime) = gpu_runtime("a_plan_binds_ranges_of_buffers") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{BINDING_RANGES}{}",
+            r"
+            local function step(name, from, to)
+              return {
+                name = name,
+                kind = 'compute',
+                pipeline = inPlace,
+                pass = {
+                  [0] = { buffer = 'arena', offset = from, size = 16 },
+                  [1] = { buffer = 'arena', offset = to, size = 32 },
+                },
+                storage = { { buffer = 'arena', load = true } },
+                workgroups = 4,
+              }
+            end
+            local plan = device:plan({
+              name = 'arena',
+              buffers = { { name = 'arena', size = 16384, imported = true } },
+              passes = { step('one', 0, alignment), step('two', alignment, alignment * 2) },
+            })
+            plan:run({ arena = source })
+            assert(plan.order[1] == 'one' and plan.order[2] == 'two')
+            assert(word(source, alignment // 2) == 2 and word(source, alignment // 2 + 3) == 5)
+
+            local mixed = device:plan({
+              name = 'mixed',
+              buffers = { { name = 'kept', size = 1024, kept = true } },
+              passes = {
+                {
+                  name = 'read',
+                  kind = 'compute',
+                  pipeline = adding,
+                  pass = {
+                    [0] = { buffer = source, offset = 1024, size = 16 },
+                    [1] = { buffer = 'kept', offset = alignment, size = 32 },
+                  },
+                  storage = { { buffer = 'kept', load = true } },
+                  workgroups = 4,
+                },
+              },
+            })
+            mixed:run()
+            assert(buffer.readu32(mixed:read('kept'), alignment) == 257)
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let script = format!(
+        "{BINDING_RANGES}device:plan({{ buffers = {{ {{ name = 'kept', size = 1024, kept = true }} }}, passes = {{ {{
+           name = 'read', kind = 'compute', pipeline = adding, storage = {{ 'kept' }},
+           pass = {{ [0] = source, [1] = {{ buffer = 'kept', offset = 4 }} }} }} }} }})"
+    );
+    let error = runtime.exec(&script).unwrap_err().to_string();
+    assert!(
+        error.contains("pass read is invalid") && error.contains("not at 4"),
+        "{error}"
+    );
+}

@@ -2,7 +2,7 @@
 
 use super::gpu;
 
-use jess::gpu::{Binding, BufferUsage, Gpu, GpuError};
+use jess::gpu::{Binding, BufferRange, BufferUsage, Gpu, GpuError};
 use jess::shader::{
     Access, BinaryOperator, Builtin, DataType, Element, Frequency, Place, PlaceRoot, Program, ProgramBuilder, Stage, Step,
     StorageId, Swizzle, Type,
@@ -180,4 +180,46 @@ fn a_storage_binding_larger_than_the_default_limits_is_written() {
         let word = u32::from_le_bytes(gpu.read_buffer(&buffer, offset, 4).unwrap().try_into().unwrap());
         assert_eq!(u64::from(word), offset / 4);
     }
+}
+
+/// The plain device's limits hold for ranges too, and a dispatch sees only the range it binds.
+#[test]
+fn a_dispatch_sees_only_the_ranges_it_binds() {
+    let Some(gpu) = gpu("a_dispatch_sees_only_the_ranges_it_binds") else {
+        return;
+    };
+    let (program, [positions_id, velocities_id]) = integrate();
+    let pipeline = gpu.compute_pipeline(&program).unwrap();
+    let alignment = u64::from(gpu.info().storage_offset_alignment);
+    let positions = gpu.buffer(alignment * 4, BufferUsage::STORAGE).unwrap();
+    let velocities = gpu.buffer(alignment, BufferUsage::STORAGE).unwrap();
+    let ones: Vec<u8> = (0..alignment / 4).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+    gpu.write_buffer(&velocities, 0, &ones).unwrap();
+    let step = gpu.buffer(16, BufferUsage::UNIFORM).unwrap();
+    gpu.write_buffer(&step, 0, &0.5f32.to_le_bytes().repeat(4)).unwrap();
+    let range = BufferRange {
+        offset: alignment * 2,
+        size: Some(32),
+    };
+    let pass = gpu
+        .compute_bind_group(
+            &pipeline,
+            Frequency::Pass,
+            &[
+                Binding::Uniform(&step),
+                Binding::StorageRange(positions_id, &positions, range),
+                Binding::Storage(velocities_id, &velocities),
+            ],
+        )
+        .unwrap();
+    gpu.dispatch(&pipeline, [Some(&pass), None, None], [1, 1, 1]).unwrap();
+    let found = floats(&gpu.read_buffer(&positions, 0, alignment * 4).unwrap());
+    let start = usize::try_from(alignment * 2 / 4).unwrap();
+    assert!(
+        found[start..start + 8]
+            .iter()
+            .all(|value| value.to_bits() == 0.5f32.to_bits())
+    );
+    let outside = found[..start].iter().chain(&found[start + 8..]);
+    assert!(outside.into_iter().all(|value| value.to_bits() == 0), "{found:?}");
 }
