@@ -348,6 +348,13 @@ impl Gpu {
         layouts: &[GroupLayout; 3],
         stages: wgpu::ShaderStages,
     ) -> Result<[Group; 3], GpuError> {
+        let storage: usize = layouts.iter().map(|layout| layout.storage.len()).sum();
+        let limit = self.info.max_storage_buffers;
+        if storage > limit as usize {
+            return Err(GpuError::Invalid(format!(
+                "the program binds {storage} storage buffers: the device takes at most {limit}, its storageBuffers limit"
+            )));
+        }
         let mut groups = Vec::with_capacity(3);
         for layout in layouts {
             let mut slots = Vec::new();

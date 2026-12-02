@@ -1298,7 +1298,15 @@ declare extern type GpuDevice with
   backend: string
   kind: string
   power: GpuPower
-  limits: { textureSize: number, textureLayers: number, bufferSize: number, workgroups: number }
+  limits: {
+    textureSize: number,
+    textureLayers: number,
+    bufferSize: number,
+    storageBindingSize: number,
+    storageBuffers: number,
+    storageOffsetAlignment: number,
+    workgroups: number,
+  }
   pipelines: { compiled: number, reused: number }
   timestamps: boolean
   indirectFirstInstance: boolean
@@ -2399,7 +2407,7 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `backend` | The API wgpu reaches it through: `vulkan`, `metal`, `dx12`, or `gl`. |
 | `kind` | `discrete`, `integrated`, `virtual`, `cpu` (a software adapter), or `other`. |
 | `power` | The adapter `jess.gpu.device` asked for: `low` or `high`. |
-| `limits` | The widest or tallest 2D texture, the most layers an array texture has, the largest buffer in bytes, and the most workgroups a dispatch has on one axis. |
+| `limits` | `textureSize`, the widest or tallest 2D texture; `textureLayers`, the most layers an array texture has; `bufferSize`, the largest buffer in bytes; `storageBindingSize`, the most bytes a program binds as one storage buffer; `storageBuffers`, the most storage buffers one stage binds; `storageOffsetAlignment`, what the offset of a bound range is a multiple of; and `workgroups`, the most workgroups a dispatch has on one axis. The device opens with the adapter's own buffer and storage limits, so they vary: a portable script checks `storageBindingSize` before it binds more than 128 MiB and `bufferSize` before it makes a buffer past 256 MiB. A binding or a program over a limit is refused, naming the limit. |
 | `pipelines` | How many pipelines the device compiled, and how many times `GpuDevice:pipeline` gave back one it already had. |
 | `timestamps` | Whether the device times passes, which `GpuPlan:timings` reports. |
 | `indirectFirstInstance` | Whether an indirect draw may start at an instance other than 0: nearly every Vulkan, Metal, and Direct3D 12 device can, OpenGL can from 4.2 with `ARB_shader_draw_parameters`, and OpenGL ES can't. Where it can't, a pass refuses a draw whose arguments a script wrote to start past instance 0; arguments the GPU wrote (a storage buffer, or a buffer a plan's pass writes) can't be read first, and such a draw is dropped or starts at instance 0, as the driver likes. Binding the instances from `instancesOffset` does the same job on every device. |

@@ -158,6 +158,13 @@ pub struct GpuInfo {
     pub max_texture_layers: u32,
     /// The largest buffer, in bytes.
     pub max_buffer_size: u64,
+    /// The most bytes of a buffer a program binds as one storage buffer: often less than the
+    /// largest buffer.
+    pub max_storage_binding: u64,
+    /// The most storage buffers one stage of a program binds.
+    pub max_storage_buffers: u32,
+    /// What the offset of a range bound as a storage buffer is a multiple of, in bytes.
+    pub storage_offset_alignment: u32,
     /// The most workgroups a dispatch may have on one axis.
     pub max_workgroups: u32,
     /// Whether it times passes: a plan's [`Gpu::timings`] say how long each took.
@@ -248,7 +255,8 @@ impl Gpu {
 
     /// As [`Gpu::headless`], on the same adapter, with everything a device may lack left off: it
     /// times no pass, starts no indirect draw past instance 0, adds no base vertex to an index,
-    /// and clamps no depth bias. Tests open it to meet, on any machine, what a script meets on a device that can't.
+    /// clamps no depth bias, and keeps to WebGPU's default limits. Tests open it to meet, on any
+    /// machine, what a script meets on a device that can't.
     ///
     /// # Errors
     ///
@@ -288,8 +296,23 @@ impl Gpu {
         }
         let (instance, adapter) = found.ok_or(GpuError::NoAdapter)?;
         let features = adapter.features() & wanted;
+        // Named limits rather than everything the adapter offers: only what holds a large tensor
+        // grows, and nothing about drawing changes from one machine to the next.
+        let mut required_limits = wgpu::Limits::default();
+        if !plain {
+            let offered = adapter.limits();
+            let wanted = &mut required_limits;
+            wanted.max_buffer_size = wanted.max_buffer_size.max(offered.max_buffer_size);
+            wanted.max_storage_buffer_binding_size = wanted
+                .max_storage_buffer_binding_size
+                .max(offered.max_storage_buffer_binding_size);
+            wanted.max_storage_buffers_per_shader_stage = wanted
+                .max_storage_buffers_per_shader_stage
+                .max(offered.max_storage_buffers_per_shader_stage);
+        }
         let descriptor = wgpu::DeviceDescriptor {
             required_features: features,
+            required_limits,
             ..wgpu::DeviceDescriptor::default()
         };
         let (device, queue) =
@@ -313,6 +336,9 @@ impl Gpu {
             max_texture_size: limits.max_texture_dimension_2d,
             max_texture_layers: limits.max_texture_array_layers,
             max_buffer_size: limits.max_buffer_size,
+            max_storage_binding: limits.max_storage_buffer_binding_size,
+            max_storage_buffers: limits.max_storage_buffers_per_shader_stage,
+            storage_offset_alignment: limits.min_storage_buffer_offset_alignment,
             max_workgroups: limits.max_compute_workgroups_per_dimension,
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             indirect_first_instance: features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),

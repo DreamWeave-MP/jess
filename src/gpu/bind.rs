@@ -83,7 +83,7 @@ impl Gpu {
                     "the {frequency} bind group needs exactly one {what}"
                 )));
             };
-            check_binding(*binding, *slot).map_err(|expected| {
+            check_binding(*binding, *slot, self.info.max_storage_binding).map_err(|expected| {
                 GpuError::Invalid(format!("the {frequency} bind group's {what} is invalid: expected {expected}"))
             })?;
             entries.push(wgpu::BindGroupEntry {
@@ -128,8 +128,9 @@ fn answers(binding: Binding<'_>, slot: Slot) -> bool {
     }
 }
 
-/// Whether `binding` fits `slot`, or what was expected instead.
-fn check_binding(binding: Binding<'_>, slot: Slot) -> Result<(), String> {
+/// Whether `binding` fits `slot` on a device whose storage bindings hold `largest` bytes, or what
+/// was expected instead.
+fn check_binding(binding: Binding<'_>, slot: Slot, largest: u64) -> Result<(), String> {
     let problem = match (binding, slot) {
         (Binding::Uniform(buffer), Slot::Uniform(size)) => {
             (!buffer.usage().contains(BufferUsage::UNIFORM) || buffer.size() < size).then(|| {
@@ -140,15 +141,23 @@ fn check_binding(binding: Binding<'_>, slot: Slot) -> Result<(), String> {
                 )
             })
         }
-        (Binding::Storage(_, buffer), Slot::Storage(_, _, stride)) => {
-            (!buffer.usage().contains(BufferUsage::STORAGE) || buffer.size() < u64::from(stride)).then(|| {
+        (Binding::Storage(_, buffer), Slot::Storage(_, _, stride)) => (!buffer.usage().contains(BufferUsage::STORAGE)
+            || buffer.size() < u64::from(stride))
+        .then(|| {
+            format!(
+                "a storage buffer of at least one {stride}-byte element, not a {}-byte {} buffer",
+                buffer.size(),
+                buffer.usage()
+            )
+        })
+        .or_else(|| {
+            (buffer.size() > largest).then(|| {
                 format!(
-                    "a storage buffer of at least one {stride}-byte element, not a {}-byte {} buffer",
-                    buffer.size(),
-                    buffer.usage()
+                    "at most {largest} bytes, the device's storageBindingSize, not a {}-byte buffer",
+                    buffer.size()
                 )
             })
-        }
+        }),
         (Binding::Texture(_, texture), Slot::Resource(_, kind)) => texture_problem(texture, kind, None),
         (Binding::Level(_, texture, level, layer), Slot::Resource(_, kind)) => {
             texture_problem(texture, kind, Some((level, layer)))
