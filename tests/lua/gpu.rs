@@ -2456,3 +2456,113 @@ fn a_headless_input_runtime_takes_its_windows_input_when_asked() {
     let error = runtime.exec("jess.input.runtime({ window = true })").unwrap_err().to_string();
     assert!(error.contains("'window'"), "{error}");
 }
+
+/// A plan of one compute pass and no viewport: each invocation adds one to its own word of a kept
+/// buffer of 256, in workgroups of 4.
+#[cfg(feature = "gpu")]
+const COUNTING_PLAN: &str = r"
+    local shader = require('@jess/shader')
+    local device = jess.gpu.device()
+    local count = device:pipeline(shader.compute({
+      workgroupSize = { 4 },
+      pass = { counts = shader.storage(shader.uint, 'readWrite') },
+      compute = function(input)
+        local index = input.builtin.globalInvocationId.x
+        shader.write(input.pass.counts, index, input.pass.counts[index] + shader.uint(1))
+      end,
+    }))
+    local plan = device:plan({
+      name = 'counting',
+      buffers = { { name = 'counts', size = 1024, kept = true } },
+      passes = {
+        {
+          name = 'count',
+          kind = 'compute',
+          pipeline = count,
+          pass = { [0] = 'counts' },
+          storage = { { buffer = 'counts', load = true } },
+          workgroups = 1,
+        },
+      },
+    })
+    local function word(index)
+      return buffer.readu32(plan:read('counts'), index * 4)
+    end
+";
+
+/// A plan with no viewport computes, changes how many workgroups a pass runs at the next commit,
+/// and makes nothing after its first run.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_plan_without_a_viewport_changes_its_workgroups() {
+    let Some(runtime) = gpu_runtime("a_plan_without_a_viewport_changes_its_workgroups") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{COUNTING_PLAN}{}",
+            r"
+            assert(plan.viewport == nil)
+            assert(tostring(plan) == 'GpuPlan(counting, 1 of 1 passes)', tostring(plan))
+            assert(#plan:dump() > 0)
+            plan:run()
+            assert(word(0) == 1 and word(3) == 1 and word(4) == 0)
+
+            local made = device.made
+            plan:setWorkgroups('count', 3)
+            device:commit()
+            plan:run()
+            assert(word(0) == 2 and word(11) == 1 and word(12) == 0)
+            plan:setWorkgroups('count', { 2, 1, 1 })
+            device:commit()
+            plan:run()
+            assert(word(0) == 3 and word(7) == 2 and word(8) == 1)
+            local now = device.made
+            assert(now.buffers == made.buffers and now.bindGroups == made.bindGroups and now.pipelines == made.pipelines)
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// What a plan with no viewport, and `setWorkgroups`, refuse.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_plan_without_a_viewport_refuses_what_needs_one() {
+    let Some(runtime) = gpu_runtime("a_plan_without_a_viewport_refuses_what_needs_one") else {
+        return;
+    };
+    for (script, expected) in [
+        (
+            "plan:setWorkgroups('count', 0)",
+            "pass count is invalid: a dispatch of 0×1×1 workgroups is invalid",
+        ),
+        (
+            "plan:setWorkgroups('count', device.limits.workgroups + 1)",
+            "pass count is invalid: a dispatch of ",
+        ),
+        (
+            "plan:setWorkgroups('count', 1.5)",
+            "GpuPlan:setWorkgroups: workgroups is a whole number",
+        ),
+        ("plan:setWorkgroups('other', 1)", "the plan has no pass called other"),
+        (
+            "plan:setWorkgroups(1, 1)",
+            "GpuPlan:setWorkgroups takes a compute pass's name, not 1",
+        ),
+        (
+            "plan:resized(8, 8)",
+            "the plan has no viewport, so nothing in it is sized by one",
+        ),
+        (
+            "device:plan({ targets = { { name = 'color', format = 'rgba8Unorm' } }, passes = {} })",
+            "color is sized by the viewport, and the plan has none",
+        ),
+        (
+            "device:plan({ buffers = { { name = 'pixels', image = 'rgba8Unorm' } }, passes = {} })",
+            "pixels is sized by the viewport, and the plan has none",
+        ),
+    ] {
+        let error = runtime.exec(&format!("{COUNTING_PLAN}{script}")).unwrap_err().to_string();
+        assert!(error.contains(expected), "{script}: {error}");
+    }
+}
