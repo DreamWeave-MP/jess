@@ -1069,10 +1069,11 @@ export type GpuCopyRegion = {
   size: (number | { width: number, height: number })?,
 }
 
---- What `GpuDevice:plan` compiles: a render graph's targets, buffers, and passes, for a viewport.
+--- What `GpuDevice:plan` compiles: a render graph's targets, buffers, and passes, for a viewport
+--- if anything in it is sized by one.
 export type GpuPlanDesc = {
   name: string?,
-  viewport: { width: number, height: number },
+  viewport: { width: number, height: number }?,
   targets: { GpuPlanTarget }?,
   buffers: { GpuPlanBuffer }?,
   passes: { GpuPlanPass },
@@ -1084,19 +1085,21 @@ export type GpuPlanDesc = {
 --- drawing from `sets` or the device's own; `resized` is the same plan for another viewport,
 --- `dump` the compiled graph, `stats` what each pass of the last run drew, and `timings` how long
 --- each took on the GPU, on a device with `timestamps`. `setEnabled` leaves passes out of later runs or puts them back,
---- and `setRegion` changes what a copy pass copies, in this plan and every plan resized from it.
+--- `setRegion` changes what a copy pass copies, and `setWorkgroups` how much a compute pass runs, in
+--- this plan and every plan resized from it.
 --- `read` and `readLater` read a kept target or buffer as the last run left it, and `bytes` and
 --- `extent` say how big a buffer or target is at the plan's viewport.
 --- `tostring` gives `GpuPlan(scene, 4 of 5 passes, 640×480)`.
 declare extern type GpuPlan with
   name: string
   order: { string }
-  viewport: { width: number, height: number }
+  viewport: { width: number, height: number }?
   allocations: number
   function run(self, imports: { [string]: GpuTexture | GpuBuffer }?, sets: GpuDrawSets?): ()
   function setEnabled(self, passes: string | { string }, enabled: boolean): ()
   function enabled(self, pass: string): boolean
   function setRegion(self, pass: string, region: GpuCopyRegion): ()
+  function setWorkgroups(self, pass: string, workgroups: number | { number }): ()
   function read(self, name: string, level: number?, layer: number?): buffer
   function readLater(self, name: string, level: number?, layer: number?): GpuRead
   function bytes(self, buffer: string): number
@@ -2979,7 +2982,7 @@ Compiles a [render graph](@/docs/contributing/render-graph.md) for the device: t
 | Field | Holds |
 | --- | --- |
 | `name` | The plan's name, `plan` by default, and every pass's owner unless the pass names one. |
-| `viewport` | The pixels relative targets are sized against. |
+| `viewport` | The pixels relative targets are sized against. A plan of nothing sized by it, one that only computes and copies buffers, leaves it out; one that declares a relative target or an `image` buffer without it is refused, naming the target or buffer. |
 | `targets` | `{ name, format, scale \| width and height, mips, layers, samples, imported, kept }`: a color or depth target the viewport's size times `scale` (1 by default), or a fixed size, of `mips` levels and `layers` layers (1 of each by default) and `samples` samples a texel (1, or 4 for a multisampled target of one level and one layer). An `imported` one is given to each run, a window's backbuffer, say; a `kept` one is the plan's from run to run (below). |
 | `buffers` | `{ name, size \| image and scale, imported, kept }`: `size` bytes, a multiple of 4, or room for all of an `image` target of that format at the viewport's size times `scale` (1 by default), each row padded as a copy lays it out, so a copy of a whole target fits it at any viewport. |
 | `passes` | What runs: below. |
@@ -3014,7 +3017,7 @@ Mistakes in the description name the pass: `GpuDevice:plan: pass present uses no
 | --- | --- |
 | `name` | The plan's name. |
 | `order` | The passes that run, in the order they run. |
-| `viewport` | What its relative targets are sized for. |
+| `viewport` | What its relative targets are sized for; `nil` for a plan that has none. |
 | `allocations` | How many textures and buffers it made for its own targets and buffers: one for each group sharing memory. |
 | `run(imports, sets)` | Runs every pass it records once, in one submission, with a texture or buffer for each imported target or buffer by name (a texture of its format and size at the viewport, a buffer of its size), its draw passes drawing from `sets`, or the device's own. |
 | `setEnabled(passes, enabled)` | Leaves passes out of the runs after it, or puts them back, together. A pass left out does nothing, so whatever it stores keeps what it held: a pass still recorded can't read or load it (`pass present uses what pass overlay stores: leave both out, or neither`), and a culled pass is refused, since it never runs. |
@@ -3024,7 +3027,8 @@ Mistakes in the description name the pass: `GpuDevice:plan: pass present uses no
 | `bytes(buffer)` | How many bytes a buffer holds at the plan's viewport: what an imported one sized by it must be given. |
 | `extent(target)` | How big level 0 of a target is at the plan's viewport. |
 | `setRegion(pass, region)` | Changes what a copy pass copies from the next run on: `{ from, to, size }`, where `from` and `to` are `{ column, row }` in a target or `{ offset }` in a buffer, of the level and layer the pass names. It is checked now, and resolved again at each size the plan is resized to. |
-| `resized(width, height)` | The same plan for another viewport, its targets made again at the new size. It shares the passes left out and the regions with the plan it was resized from, both ways, as the plan a window shows does. |
+| `setWorkgroups(pass, workgroups)` | Changes how many workgroups a compute pass runs from the next run on: a count, or one to three of them, from 1 to the device's `workgroups` limit on each axis. It is checked now, and applied at the next commit. |
+| `resized(width, height)` | The same plan for another viewport, its targets made again at the new size. A plan with no viewport has no other size, and refuses. It shares the passes left out, the regions, and the workgroups with the plan it was resized from, both ways, as the plan a window shows does. |
 | `dump()` | The compiled graph: the passes in order, where each was declared (the `device:plan` call: a pass is a table, with no place of its own), what each reads and writes, what was culled, every target's lifetime, and what shares memory. |
 | `timings()` | How long each pass of the last run took on the GPU, in milliseconds, in the order they ran; a copy pass has no `ms`. `nil` on a device without `timestamps`. Asking waits for that run to finish, so ask once in a while, not every frame. |
 | `stats()` | What each pass of the last run gave the GPU to draw, in the order they ran: `{ pass, ran, draws, indirect, instances, vertices, primitives }`. `ran` is false for a pass the run left out, whose counts are all zero. `draws` are the draws that drew something; `indirect` ones are counted apart, since their counts are the GPU's; `vertices` is each draw's count (of vertices, or of indices) times its instances, and `primitives` the triangles, lines, or points that makes, which is the most a strip drawn through indices can be. Reading them costs nothing: they are counted as the run records. A run refused before it records anything leaves the counts of the run before it. |

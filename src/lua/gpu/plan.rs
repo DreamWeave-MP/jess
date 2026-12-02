@@ -689,7 +689,12 @@ fn plan(this: &LuaGpuDevice, call: &Call<'_>, desc: ValueView<'_>) -> l3i::Resul
     let (graph, work, viewport) = call.with_frame(|frame| {
         let fields = options(frame, FUNCTION, "the plan", desc, &PLAN_KEYS)?;
         let name = text(frame, "the plan", &fields, "name")?.unwrap_or_else(|| "plan".to_owned());
-        let viewport = extent(frame, fields.raw_get(frame, "viewport")?)?;
+        let viewport = fields.raw_get(frame, "viewport")?;
+        let viewport = if viewport.is_nil() {
+            None
+        } else {
+            Some(extent(frame, viewport)?)
+        };
         let mut graph = RenderGraph::new(name.clone());
         add_targets(frame, &mut graph, fields.raw_get(frame, "targets")?)?;
         add_buffers(frame, &mut graph, fields.raw_get(frame, "buffers")?)?;
@@ -863,6 +868,24 @@ fn set_region(this: &LuaGpuPlan, call: &Call<'_>, pass: ValueView<'_>, region: V
         .map_err(|problem| gpu_error(FUNCTION, &problem))
 }
 
+/// `plan:setWorkgroups(pass, workgroups)`: how many workgroups a compute pass runs from the next
+/// run on.
+fn set_workgroups(this: &LuaGpuPlan, call: &Call<'_>, pass: ValueView<'_>, counts: ValueView<'_>) -> l3i::Result<()> {
+    const FUNCTION: &str = "GpuPlan:setWorkgroups";
+    if !pass.is_string() {
+        return Err(error(format!("{FUNCTION} takes a compute pass's name, not {}", shown(pass))));
+    }
+    let counts = call.with_frame(|frame| workgroups(frame, FUNCTION, counts))?;
+    let pass = pass.read::<&str>()?.to_owned();
+    this.current()
+        .check_workgroups(&this.gpu, &pass, counts)
+        .map_err(|problem| gpu_error(FUNCTION, &problem))?;
+    let plan = Arc::clone(&this.plan);
+    this.gpu
+        .defer(0, move |gpu| plan.get().set_workgroups(gpu, &pass, counts))
+        .map_err(|problem| gpu_error(FUNCTION, &problem))
+}
+
 /// A kept resource's name, and the level and layer of it read: 0 and 0 unless named.
 fn kept_args(
     function: &str,
@@ -932,7 +955,7 @@ fn stats(this: &LuaGpuPlan, call: &Call<'_>) -> l3i::Result<StackResults> {
 pub fn describe(d: &mut ExtensionDescriptor) {
     let mut plan = d.userdata::<LuaGpuPlan>(LuaGpuPlan::NAME);
     plan.tag(TagPolicy::Never)
-        .doc("A render graph compiled for its device and a viewport, run whole every frame.");
+        .doc("A render graph compiled for its device and the viewport it has, if it has one, run whole every frame.");
     plan.getter("name", |this: &LuaGpuPlan| this.current().graph().name().to_owned())
         .untyped();
     plan.getter("order", |this: &LuaGpuPlan, call: &Call<'_>| -> l3i::Result<StackResults> {
@@ -945,7 +968,12 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     plan.getter(
         "viewport",
         |this: &LuaGpuPlan, call: &Call<'_>| -> l3i::Result<StackResults> {
-            let viewport = this.current().viewport();
+            let plan = this.current();
+            if !plan.has_viewport() {
+                call.with_frame(|frame| frame.push_nil().map(drop))?;
+                return Ok(StackResults);
+            }
+            let viewport = plan.viewport();
             push_table(call, 0, 2, |frame, table| {
                 table.raw_set_value(frame, "width", &f64::from(viewport.width))?;
                 table.raw_set_value(frame, "height", &f64::from(viewport.height))
@@ -962,6 +990,7 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     describe_reads(&mut plan);
     plan.method("setEnabled", set_enabled).untyped();
     plan.method("setRegion", set_region).untyped();
+    plan.method("setWorkgroups", set_workgroups).untyped();
     plan.method("enabled", |this: &LuaGpuPlan, pass: ValueView<'_>| -> l3i::Result<bool> {
         const FUNCTION: &str = "GpuPlan:enabled";
         if !pass.is_string() {
@@ -1005,14 +1034,15 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     })
     .untyped();
     crate::lua::plan::metamethod(&mut plan, "__tostring", |this: &LuaGpuPlan| {
-        let viewport = this.current().viewport();
-        let (running, all) = (this.current().order().len(), this.current().graph().passes().len());
-        format!(
-            "GpuPlan({}, {running} of {all} passes, {}×{})",
-            this.current().graph().name(),
-            viewport.width,
-            viewport.height
-        )
+        let plan = this.current();
+        let (running, all) = (plan.order().len(), plan.graph().passes().len());
+        let viewport = plan.viewport();
+        let size = if plan.has_viewport() {
+            format!(", {}×{}", viewport.width, viewport.height)
+        } else {
+            String::new()
+        };
+        format!("GpuPlan({}, {running} of {all} passes{size})", plan.graph().name())
     });
 }
 
