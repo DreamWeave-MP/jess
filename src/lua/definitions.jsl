@@ -1312,6 +1312,7 @@ declare extern type GpuDevice with
   indirectFirstInstance: boolean
   baseVertex: boolean
   depthBiasClamp: boolean
+  packedHalves: boolean
   live: { buffers: number, textures: number, samplers: number, bindGroups: number, pipelines: number }
   made: { buffers: number, textures: number, samplers: number, bindGroups: number, pipelines: number }
   memory: { buffers: number, textures: number }
@@ -1553,6 +1554,13 @@ export type ShaderModule = {
   acos: (value: ShaderExpr | number) -> ShaderExpr,
   atan: (value: ShaderExpr | number) -> ShaderExpr,
   atan2: (y: ShaderExpr | number, x: ShaderExpr | number) -> ShaderExpr,
+  --- Hyperbolic functions of a `Float` or float vector, per component.
+  sinh: (value: ShaderExpr | number) -> ShaderExpr,
+  cosh: (value: ShaderExpr | number) -> ShaderExpr,
+  tanh: (value: ShaderExpr | number) -> ShaderExpr,
+  --- `a * b + c` of three `Float`s or float vectors of one type; whether the product is rounded
+  --- before the sum is the device's choice.
+  fma: (a: ShaderExpr | number, b: ShaderExpr | number, c: ShaderExpr | number) -> ShaderExpr,
   radians: (degrees: ShaderExpr | number) -> ShaderExpr,
   degrees: (radians: ShaderExpr | number) -> ShaderExpr,
   --- A `Float` or float vector clamped to `0..1`; 0 below `edge` and 1 from it; and a smooth
@@ -1594,6 +1602,27 @@ export type ShaderModule = {
   --- shifts of an `Int` keep its sign.
   shiftLeft: (value: ShaderExpr, amount: ShaderExpr) -> ShaderExpr,
   shiftRight: (value: ShaderExpr, amount: ShaderExpr) -> ShaderExpr,
+  --- The bits of an `Int`, `UInt`, or `Float`, or a vector of one, read as another of the three.
+  bitcastFloat: (value: ShaderExpr | number) -> ShaderExpr,
+  bitcastInt: (value: ShaderExpr | number) -> ShaderExpr,
+  bitcastUint: (value: ShaderExpr | number) -> ShaderExpr,
+  --- Two halves in a `UInt`, the first in the low bits: a `Vec2f` packed into one, and unpacked.
+  --- Only on a device whose `packedHalves` is true.
+  pack2x16float: (value: ShaderExpr) -> ShaderExpr,
+  unpack2x16float: (word: ShaderExpr) -> ShaderExpr,
+  --- The four bytes in a `UInt`, the low bits first: signed as a `Vec4i`, unsigned as a `Vec4u`,
+  --- and the dot product of two such words' bytes, an `Int` or a `UInt`.
+  unpack4xI8: (word: ShaderExpr) -> ShaderExpr,
+  unpack4xU8: (word: ShaderExpr) -> ShaderExpr,
+  dot4I8Packed: (a: ShaderExpr, b: ShaderExpr) -> ShaderExpr,
+  dot4U8Packed: (a: ShaderExpr, b: ShaderExpr) -> ShaderExpr,
+  --- `count` bits of an integer from `offset`, an `Int`'s keeping its sign; and an integer with
+  --- those bits taken from the low bits of `inserted`. The offset and count are `UInt`s.
+  extractBits: (value: ShaderExpr, offset: ShaderExpr, count: ShaderExpr) -> ShaderExpr,
+  insertBits: (value: ShaderExpr, inserted: ShaderExpr, offset: ShaderExpr, count: ShaderExpr) -> ShaderExpr,
+  --- How many bits of an integer are set, and where its highest bit that isn't its sign is.
+  countOneBits: (value: ShaderExpr) -> ShaderExpr,
+  firstLeadingBit: (value: ShaderExpr) -> ShaderExpr,
   --- `accept` where `condition` holds, else `reject`, two values of one scalar or vector type.
   --- Both are computed.
   select: (condition: ShaderExpr | boolean, accept: ShaderExpr | number, reject: ShaderExpr | number) -> ShaderExpr,
@@ -2413,6 +2442,7 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `indirectFirstInstance` | Whether an indirect draw may start at an instance other than 0: nearly every Vulkan, Metal, and Direct3D 12 device can, OpenGL can from 4.2 with `ARB_shader_draw_parameters`, and OpenGL ES can't. Where it can't, a pass refuses a draw whose arguments a script wrote to start past instance 0; arguments the GPU wrote (a storage buffer, or a buffer a plan's pass writes) can't be read first, and such a draw is dropped or starts at instance 0, as the driver likes. Binding the instances from `instancesOffset` does the same job on every device. |
 | `baseVertex` | Whether an indexed draw may give a `baseVertex`: everything but OpenGL ES before 3.2. Where it can't, a draw that gives one is refused. |
 | `depthBiasClamp` | Whether a pipeline's [depth bias](#depth-bias) may have a `clamp`: nearly every Vulkan, Metal, and Direct3D 12 device, and no OpenGL one. Where it can't, a pipeline that gives one is refused. |
+| `packedHalves` | Whether a program may call `shader.pack2x16float` and `shader.unpack2x16float`: every device but a Vulkan one on Mesa without 16-bit floats. Where it can't, making a pipeline of a program that does is refused, naming the function. |
 | `live` | How many of each the device has alive: made, and not yet let go of. A count that only grows is a leak. |
 | `memory` | How many bytes its live `buffers` and `textures` hold: what was asked of the GPU (every level, layer, slice, and sample of a texture; `depth24Plus` as the four bytes a texel every device gives it), not what a driver spends on it. A plan's targets and buffers count; a window's own images, the buffer a plan's timings are read from, and the staging a read uses don't. |
 | `made` | How many of each the device ever made, let go of or not. A count that grows every frame of a scene that doesn't change is churn: a run of a plan makes nothing the run before it made. |
@@ -3805,6 +3835,8 @@ Each takes shader values or numbers and returns a new value. They're only usable
 | `shader.pow(base, exponent)` | Two `Float`s or float vectors of one type, or a float vector and a `Float`. | `base` to the power `exponent`, per component. |
 | `shader.sin`, `cos`, `tan`, `asin`, `acos`, `atan` | A `Float` or float vector, in radians. | The function, per component; the inverses give radians. |
 | `shader.atan2(y, x)` | As `pow`. | The angle of the point `(x, y)`, from -π to π. |
+| `shader.sinh`, `cosh`, `tanh` | A `Float` or float vector. | The hyperbolic function, per component. |
+| `shader.fma(a, b, c)` | Three `Float`s or float vectors of one type. | `a * b + c`. Whether the product is rounded before the sum is the device's choice. |
 | `shader.radians(degrees)`, `shader.degrees(radians)` | A `Float` or float vector. | The angle in the other unit. |
 | `shader.saturate(value)` | A `Float` or float vector. | `clamp(value, 0, 1)`. |
 | `shader.step(edge, value)` | As `pow`. | 0 where `value < edge`, else 1, per component. |
@@ -3905,6 +3937,15 @@ The bitwise operators work on `Int` and `UInt` values and their vectors, both si
 | `shader.bitAnd(a, b)`, `shader.bitOr(a, b)`, `shader.bitXor(a, b)` | Two `Int` or `UInt` values of one type. | And, or, and exclusive or, bit by bit. |
 | `shader.bitNot(value)` | An `Int` or `UInt` value. | Every bit flipped. |
 | `shader.shiftLeft(value, amount)`, `shader.shiftRight(value, amount)` | An `Int` or `UInt` value, and a `UInt` amount, or a `UInt` vector of the value's size. | The value shifted; right shifts of an `Int` keep its sign. |
+| `shader.bitcastFloat(value)`, `bitcastInt`, `bitcastUint` | An `Int`, `UInt`, or `Float`, or a vector of one. | The same bits read as `Float`s, `Int`s, or `UInt`s. Bits that are a NaN stay a NaN, though not always the same one. |
+| `shader.unpack2x16float(word)` | A `UInt`. | The two halves in it, the low bits first, as a `Vec2f`. A half that is an infinity or a subnormal gives that float. Needs `device.packedHalves`. |
+| `shader.pack2x16float(value)` | A `Vec2f`. | Its components as halves in a `UInt`. A value past the largest half gives whatever the device likes. Needs `device.packedHalves`. |
+| `shader.unpack4xI8(word)`, `shader.unpack4xU8(word)` | A `UInt`. | Its four bytes, the low bits first, as a `Vec4i` or a `Vec4u`. |
+| `shader.dot4I8Packed(a, b)`, `shader.dot4U8Packed(a, b)` | Two `UInt`s. | The exact dot product of their four signed or unsigned bytes, an `Int` or a `UInt`. |
+| `shader.extractBits(value, offset, count)` | An `Int` or `UInt` value, and two `UInt`s. | `count` bits from `offset`; an `Int`'s keep their sign. What lies past bit 31 is left out. |
+| `shader.insertBits(value, inserted, offset, count)` | Two `Int` or `UInt` values of one type, and two `UInt`s. | `value` with `count` bits from `offset` taken from the low bits of `inserted`. |
+| `shader.countOneBits(value)` | An `Int` or `UInt` value. | How many bits are set, per component. |
+| `shader.firstLeadingBit(value)` | An `Int` or `UInt` value. | Where the highest set bit is (of a negative `Int`, the highest clear one), or every bit set where there is none. |
 
 A constant amount of 32 or more fails where it's written, with `a shift by 40 is too far: shift by less than 32`.
 

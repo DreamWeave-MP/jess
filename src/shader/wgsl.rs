@@ -575,7 +575,13 @@ impl Lowering<'_> {
                         | Function::Smoothstep
                 )
                 .then(|| self.type_of(id));
-                self.call(function.name(), &arguments, splat);
+                let name = match function {
+                    Function::BitcastFloat | Function::BitcastInt | Function::BitcastUInt => {
+                        format!("bitcast<{}>", wgsl_type(self.type_of(id)))
+                    }
+                    _ => function.name().to_owned(),
+                };
+                self.call(&name, &arguments, splat);
             }
             Expression::Construct { target, components } => self.call(wgsl_type(target), &components, None),
             Expression::Convert { target, value } => self.call(wgsl_type(target), &[value], None),

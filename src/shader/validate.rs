@@ -1809,7 +1809,8 @@ pub fn operation_type(id: ExpressionId, expression: &Expression, operands: &[Typ
                 return Err(invalid(match function.arity() {
                     1 => "one argument",
                     2 => "two arguments",
-                    _ => "three arguments",
+                    3 => "three arguments",
+                    _ => "four arguments",
                 }));
             }
             function_type(function, operands).map_err(invalid)?
@@ -1904,6 +1905,9 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         | Function::Sin
         | Function::Cos
         | Function::Tan
+        | Function::Sinh
+        | Function::Cosh
+        | Function::Tanh
         | Function::Asin
         | Function::Acos
         | Function::Atan
@@ -1947,6 +1951,25 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         | Function::Normalize
         | Function::Reflect
         | Function::Refract => return geometric_type(function, operands),
+        Function::Fma => {
+            if !float(operands[0]) || operands.iter().any(|operand| *operand != operands[0]) {
+                return Err("three Floats or float vectors of the same type");
+            }
+            operands[0]
+        }
+        Function::BitcastFloat
+        | Function::BitcastInt
+        | Function::BitcastUInt
+        | Function::Pack2x16Float
+        | Function::Unpack2x16Float
+        | Function::Unpack4xI8
+        | Function::Unpack4xU8
+        | Function::Dot4I8Packed
+        | Function::Dot4U8Packed
+        | Function::ExtractBits
+        | Function::InsertBits
+        | Function::CountOneBits
+        | Function::FirstLeadingBit => return bit_type(function, operands),
         Function::Transpose | Function::Determinant => {
             if !operands[0].is_matrix() {
                 return Err("a matrix");
@@ -1959,6 +1982,53 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         }
     };
     Ok(ty)
+}
+
+/// The type of calling a function of bits, `bitcastFloat` to `firstLeadingBit`, or what it accepts.
+fn bit_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
+    let value = operands[0];
+    let of = |scalar: Scalar| Type::vector(scalar, value.components()).ok_or("a scalar or vector of numbers");
+    let words = operands.iter().all(|operand| *operand == Type::UInt);
+    match function {
+        Function::BitcastFloat | Function::BitcastInt | Function::BitcastUInt => {
+            if value.is_matrix() || !value.is_numeric() {
+                return Err("an Int, UInt, or Float, or a vector of one");
+            }
+            of(match function {
+                Function::BitcastFloat => Scalar::Float,
+                Function::BitcastInt => Scalar::Int,
+                _ => Scalar::UInt,
+            })
+        }
+        Function::Pack2x16Float if value == Type::Vec2f => Ok(Type::UInt),
+        Function::Pack2x16Float => Err("a Vec2f"),
+        Function::Unpack2x16Float if words => Ok(Type::Vec2f),
+        Function::Unpack4xI8 if words => Ok(Type::Vec4i),
+        Function::Unpack4xU8 if words => Ok(Type::Vec4u),
+        Function::Unpack2x16Float | Function::Unpack4xI8 | Function::Unpack4xU8 => Err("a UInt"),
+        Function::Dot4I8Packed if words => Ok(Type::Int),
+        Function::Dot4U8Packed if words => Ok(Type::UInt),
+        Function::Dot4I8Packed | Function::Dot4U8Packed => Err("two UInts, each of four packed bytes"),
+        Function::ExtractBits => {
+            if !value.is_integer() || operands[1..] != [Type::UInt, Type::UInt] {
+                return Err("an Int or UInt value, and an offset and a count, each a UInt");
+            }
+            Ok(value)
+        }
+        Function::InsertBits => {
+            if !value.is_integer() || operands[1..] != [value, Type::UInt, Type::UInt] {
+                return Err("two Int or UInt values of the same type, and an offset and a count, each a UInt");
+            }
+            Ok(value)
+        }
+        Function::CountOneBits | Function::FirstLeadingBit => {
+            if !value.is_integer() {
+                return Err("an Int or UInt value");
+            }
+            Ok(value)
+        }
+        _ => unreachable!("{} is not a function of bits", function.name()),
+    }
 }
 
 /// The type of calling a vector function, `dot` to `refract`, or what it accepts.

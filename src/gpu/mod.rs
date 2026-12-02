@@ -179,6 +179,10 @@ pub struct GpuInfo {
     /// Whether a pipeline's depth bias may be clamped: nearly every Vulkan, Metal, and Direct3D
     /// 12 device, and no OpenGL one. Where it can't, a pipeline whose bias has a clamp is refused.
     pub depth_bias_clamp: bool,
+    /// Whether a program may pack and unpack halves (`pack2x16float`, `unpack2x16float`): every
+    /// device but a Mesa Vulkan one without 16-bit floats. Where it can't, a pipeline whose
+    /// program does is refused.
+    pub packed_halves: bool,
 }
 
 /// The process's wgpu instances: one of the primary backends (Vulkan, Metal, Direct3D 12), and one
@@ -255,7 +259,7 @@ impl Gpu {
 
     /// As [`Gpu::headless`], on the same adapter, with everything a device may lack left off: it
     /// times no pass, starts no indirect draw past instance 0, adds no base vertex to an index,
-    /// clamps no depth bias, and keeps to WebGPU's default limits. Tests open it to meet, on any
+    /// clamps no depth bias, packs no halves, and keeps to WebGPU's default limits. Tests open it to meet, on any
     /// machine, what a script meets on a device that can't.
     ///
     /// # Errors
@@ -352,6 +356,11 @@ impl Gpu {
                     .get_downlevel_capabilities()
                     .flags
                     .contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP),
+            packed_halves: !plain
+                && adapter
+                    .get_downlevel_capabilities()
+                    .flags
+                    .contains(wgpu::DownlevelFlags::SHADER_F16_IN_F32),
         };
         Ok(Gpu {
             instance,

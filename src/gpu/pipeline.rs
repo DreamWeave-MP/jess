@@ -348,6 +348,14 @@ impl Gpu {
         layouts: &[GroupLayout; 3],
         stages: wgpu::ShaderStages,
     ) -> Result<[Group; 3], GpuError> {
+        if !self.info.packed_halves
+            && let Some(function) = program.packs_halves()
+        {
+            return Err(GpuError::Invalid(format!(
+                "the program calls {}, and this device packs no halves: it reports packedHalves as false",
+                function.name()
+            )));
+        }
         let storage: usize = layouts.iter().map(|layout| layout.storage.len()).sum();
         let limit = self.info.max_storage_buffers;
         if storage > limit as usize {

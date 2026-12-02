@@ -2428,6 +2428,28 @@ pub(crate) fn module(runtime: &Runtime, _jess: &Rc<Jess>) -> l3i::Result<Table> 
             },
         )?;
     }
+    for function in functions(4) {
+        let state = shader.clone();
+        module.function(
+            function.name(),
+            move |call: &Call<'_>,
+                  value: ValueView<'_>,
+                  inserted: ValueView<'_>,
+                  offset: ValueView<'_>,
+                  count: ValueView<'_>| {
+                let given = [value, inserted, offset, count];
+                let build = state.build_for(function.name(), &given)?;
+                let value = at_site(call, &build, |site, _| {
+                    let mut operands = Vec::with_capacity(given.len());
+                    for view in given {
+                        operands.push(operand(site, function.name(), view)?);
+                    }
+                    site.call(function, &operands).map_err(invalid)
+                })?;
+                Ok(expression(&build, value))
+            },
+        )?;
+    }
     module.finish()
 }
 

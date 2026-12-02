@@ -191,6 +191,9 @@ pub fn describe(d: &mut ExtensionDescriptor) {
         .getter("depthBiasClamp", |this: &LuaGpuDevice| this.gpu.info().depth_bias_clamp)
         .untyped();
     device
+        .getter("packedHalves", |this: &LuaGpuDevice| this.gpu.info().packed_halves)
+        .untyped();
+    device
         .getter("live", |this: &LuaGpuDevice, call: &Call<'_>| counts(call, this.gpu.live()))
         .untyped();
     device

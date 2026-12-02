@@ -445,7 +445,7 @@ impl UnaryOperator {
     }
 }
 
-/// A built-in function. Its name is the one Luau and WGSL both give it.
+/// A built-in function. Its name is the one Luau gives it, and WGSL too, but for the bitcasts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Function {
     /// The smaller of two values, per component.
@@ -532,11 +532,45 @@ pub enum Function {
     Dpdy,
     /// `abs(dpdx(value)) + abs(dpdy(value))`. Fragment stage only.
     Fwidth,
+    /// The hyperbolic sine, per component.
+    Sinh,
+    /// The hyperbolic cosine, per component.
+    Cosh,
+    /// The hyperbolic tangent, per component.
+    Tanh,
+    /// `a * b + c`, per component, rounded once or twice as the device likes.
+    Fma,
+    /// An integer's bits read as floats, per component.
+    BitcastFloat,
+    /// A value's bits read as signed integers, per component.
+    BitcastInt,
+    /// A value's bits read as unsigned integers, per component.
+    BitcastUInt,
+    /// Two floats as halves in a `UInt`, the first in the low bits.
+    Pack2x16Float,
+    /// The two halves in a `UInt`, the low bits first, as a `Vec2f`.
+    Unpack2x16Float,
+    /// The four signed bytes in a `UInt`, the low bits first, as a `Vec4i`.
+    Unpack4xI8,
+    /// The four unsigned bytes in a `UInt`, the low bits first, as a `Vec4u`.
+    Unpack4xU8,
+    /// The dot product of the four signed bytes in each of two `UInt`s, an `Int`.
+    Dot4I8Packed,
+    /// The dot product of the four unsigned bytes in each of two `UInt`s, a `UInt`.
+    Dot4U8Packed,
+    /// `count` bits of an integer from `offset`, per component; an `Int`'s keep their sign.
+    ExtractBits,
+    /// An integer with `count` bits from `offset` taken from another's low bits, per component.
+    InsertBits,
+    /// How many bits of an integer are set, per component.
+    CountOneBits,
+    /// Where an integer's highest bit that isn't its sign is, per component.
+    FirstLeadingBit,
 }
 
 impl Function {
     /// Every function, in the order the docs list them.
-    pub const ALL: [Function; 42] = [
+    pub const ALL: [Function; 59] = [
         Function::Min,
         Function::Max,
         Function::Clamp,
@@ -579,9 +613,26 @@ impl Function {
         Function::Dpdx,
         Function::Dpdy,
         Function::Fwidth,
+        Function::Sinh,
+        Function::Cosh,
+        Function::Tanh,
+        Function::Fma,
+        Function::BitcastFloat,
+        Function::BitcastInt,
+        Function::BitcastUInt,
+        Function::Pack2x16Float,
+        Function::Unpack2x16Float,
+        Function::Unpack4xI8,
+        Function::Unpack4xU8,
+        Function::Dot4I8Packed,
+        Function::Dot4U8Packed,
+        Function::ExtractBits,
+        Function::InsertBits,
+        Function::CountOneBits,
+        Function::FirstLeadingBit,
     ];
 
-    /// The function's name, as Luau, errors, and WGSL write it.
+    /// The function's name, as Luau and errors write it, and WGSL, but for the bitcasts.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -627,6 +678,23 @@ impl Function {
             Function::Dpdx => "dpdx",
             Function::Dpdy => "dpdy",
             Function::Fwidth => "fwidth",
+            Function::Sinh => "sinh",
+            Function::Cosh => "cosh",
+            Function::Tanh => "tanh",
+            Function::Fma => "fma",
+            Function::BitcastFloat => "bitcastFloat",
+            Function::BitcastInt => "bitcastInt",
+            Function::BitcastUInt => "bitcastUint",
+            Function::Pack2x16Float => "pack2x16float",
+            Function::Unpack2x16Float => "unpack2x16float",
+            Function::Unpack4xI8 => "unpack4xI8",
+            Function::Unpack4xU8 => "unpack4xU8",
+            Function::Dot4I8Packed => "dot4I8Packed",
+            Function::Dot4U8Packed => "dot4U8Packed",
+            Function::ExtractBits => "extractBits",
+            Function::InsertBits => "insertBits",
+            Function::CountOneBits => "countOneBits",
+            Function::FirstLeadingBit => "firstLeadingBit",
         }
     }
 
@@ -642,8 +710,16 @@ impl Function {
             | Function::Dot
             | Function::Cross
             | Function::Distance
-            | Function::Reflect => 2,
-            Function::Clamp | Function::Smoothstep | Function::Mix | Function::Refract => 3,
+            | Function::Reflect
+            | Function::Dot4I8Packed
+            | Function::Dot4U8Packed => 2,
+            Function::Clamp
+            | Function::Smoothstep
+            | Function::Mix
+            | Function::Refract
+            | Function::Fma
+            | Function::ExtractBits => 3,
+            Function::InsertBits => 4,
             _ => 1,
         }
     }

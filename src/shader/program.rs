@@ -1,6 +1,6 @@
 //! A shader program: its declarations, its expression arena, and what each stage outputs.
 
-use crate::shader::expression::{Expression, ExpressionId, SourceOrigin, VaryingId};
+use crate::shader::expression::{Expression, ExpressionId, Function, SourceOrigin, VaryingId};
 use crate::shader::flow::{Local, LocalId, Stage, Statement};
 use crate::shader::interface::{
     Attribute, AttributeId, Frequency, Resource, ResourceId, StorageBuffer, StorageId, StructDecl, StructId, Uniform,
@@ -52,6 +52,16 @@ pub struct Program {
 }
 
 impl Program {
+    /// The function it calls that packs or unpacks halves, if it calls one, which not every device has.
+    pub(crate) fn packs_halves(&self) -> Option<Function> {
+        self.expressions.iter().find_map(|expression| match expression {
+            Expression::Call { function, .. } if matches!(function, Function::Pack2x16Float | Function::Unpack2x16Float) => {
+                Some(*function)
+            }
+            _ => None,
+        })
+    }
+
     /// An empty program of a vertex and a fragment stage.
     #[must_use]
     pub fn new() -> Program {
