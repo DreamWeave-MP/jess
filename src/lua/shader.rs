@@ -636,6 +636,24 @@ fn ternary(
     Ok(expression(build, value))
 }
 
+/// A built-in function of four arguments.
+fn quaternary(
+    call: &Call<'_>,
+    shader: &Rc<Shader>,
+    function: ShaderFunction,
+    given: [ValueView<'_>; 4],
+) -> l3i::Result<Owned<LuaShaderExpr>> {
+    let build = shader.build_for(function.name(), &given)?;
+    let value = at_site(call, &build, |site, _| {
+        let mut operands = Vec::with_capacity(given.len());
+        for view in given {
+            operands.push(operand(site, function.name(), view)?);
+        }
+        site.call(function, &operands).map_err(invalid)
+    })?;
+    Ok(expression(&build, value))
+}
+
 fn unary(
     call: &Call<'_>,
     build: &Rc<RefCell<Build>>,
@@ -2396,6 +2414,12 @@ pub(crate) fn module(runtime: &Runtime, _jess: &Rc<Jess>) -> l3i::Result<Table> 
             texture_function(call, function, args)
         })?;
     }
+    operators(&module, &shader)?;
+    module.finish()
+}
+
+/// The operators that are functions, and the built-in functions, by how many operands each takes.
+fn operators(module: &Functions<'_>, shader: &Rc<Shader>) -> l3i::Result<()> {
     let functions = |arity: usize| {
         ShaderFunction::ALL
             .into_iter()
@@ -2436,21 +2460,10 @@ pub(crate) fn module(runtime: &Runtime, _jess: &Rc<Jess>) -> l3i::Result<Table> 
                   value: ValueView<'_>,
                   inserted: ValueView<'_>,
                   offset: ValueView<'_>,
-                  count: ValueView<'_>| {
-                let given = [value, inserted, offset, count];
-                let build = state.build_for(function.name(), &given)?;
-                let value = at_site(call, &build, |site, _| {
-                    let mut operands = Vec::with_capacity(given.len());
-                    for view in given {
-                        operands.push(operand(site, function.name(), view)?);
-                    }
-                    site.call(function, &operands).map_err(invalid)
-                })?;
-                Ok(expression(&build, value))
-            },
+                  count: ValueView<'_>| { quaternary(call, &state, function, [value, inserted, offset, count]) },
         )?;
     }
-    module.finish()
+    Ok(())
 }
 
 /// Declares the shader types.

@@ -1867,8 +1867,6 @@ pub fn operation_type(id: ExpressionId, expression: &Expression, operands: &[Typ
 /// or what it accepts.
 fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
     let float = |ty: Type| ty.float_components() > 0;
-    // Its type, or a Float where `value` is a float vector: what WGSL is given splatted.
-    let float_beside = |ty: Type, value: Type| ty == value || (ty == Type::Float && value.is_float_vector());
     let ty = match function {
         Function::Min | Function::Max => arithmetic(operands[0], operands[1]).ok_or(ARITHMETIC)?,
         Function::Clamp => {
@@ -1922,27 +1920,8 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
             }
             operands[0]
         }
-        Function::Pow | Function::Atan2 | Function::Step => {
-            let (left, right) = (operands[0], operands[1]);
-            let value = if left.is_float_vector() { left } else { right };
-            if !float(value) || !float_beside(left, value) || !float_beside(right, value) {
-                return Err("two Floats or float vectors of the same type, or a float vector and a Float");
-            }
-            value
-        }
-        Function::Smoothstep => {
-            let (low, high, value) = (operands[0], operands[1], operands[2]);
-            if !float(value) || !float_beside(low, value) || !float_beside(high, value) {
-                return Err("two edges and a Float or float vector, each edge of its type or a Float");
-            }
-            value
-        }
-        Function::Mix => {
-            let (start, end, amount) = (operands[0], operands[1], operands[2]);
-            if start != end || !float(start) || (amount != start && amount != Type::Float) {
-                return Err("two Floats or float vectors of the same type, and an amount of that type or Float");
-            }
-            start
+        Function::Pow | Function::Atan2 | Function::Step | Function::Smoothstep | Function::Mix | Function::Fma => {
+            return blend_type(function, operands);
         }
         Function::Dot
         | Function::Cross
@@ -1951,12 +1930,6 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         | Function::Normalize
         | Function::Reflect
         | Function::Refract => return geometric_type(function, operands),
-        Function::Fma => {
-            if !float(operands[0]) || operands.iter().any(|operand| *operand != operands[0]) {
-                return Err("three Floats or float vectors of the same type");
-            }
-            operands[0]
-        }
         Function::BitcastFloat
         | Function::BitcastInt
         | Function::BitcastUInt
@@ -2028,6 +2001,45 @@ fn bit_type(function: Function, operands: &[Type]) -> Result<Type, &'static str>
             Ok(value)
         }
         _ => unreachable!("{} is not a function of bits", function.name()),
+    }
+}
+
+/// The type of calling a function of several floats, per component, or what it accepts.
+fn blend_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
+    let float = |ty: Type| ty.float_components() > 0;
+    // Its type, or a Float where `value` is a float vector: what WGSL is given splatted.
+    let float_beside = |ty: Type, value: Type| ty == value || (ty == Type::Float && value.is_float_vector());
+    let first = operands[0];
+    match function {
+        Function::Pow | Function::Atan2 | Function::Step => {
+            let right = operands[1];
+            let value = if first.is_float_vector() { first } else { right };
+            if !float(value) || !float_beside(first, value) || !float_beside(right, value) {
+                return Err("two Floats or float vectors of the same type, or a float vector and a Float");
+            }
+            Ok(value)
+        }
+        Function::Smoothstep => {
+            let (high, value) = (operands[1], operands[2]);
+            if !float(value) || !float_beside(first, value) || !float_beside(high, value) {
+                return Err("two edges and a Float or float vector, each edge of its type or a Float");
+            }
+            Ok(value)
+        }
+        Function::Mix => {
+            let (end, amount) = (operands[1], operands[2]);
+            if first != end || !float(first) || (amount != first && amount != Type::Float) {
+                return Err("two Floats or float vectors of the same type, and an amount of that type or Float");
+            }
+            Ok(first)
+        }
+        Function::Fma => {
+            if !float(first) || operands.iter().any(|operand| *operand != first) {
+                return Err("three Floats or float vectors of the same type");
+            }
+            Ok(first)
+        }
+        _ => unreachable!("{} doesn't combine floats", function.name()),
     }
 }
 
