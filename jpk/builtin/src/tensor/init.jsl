@@ -1,0 +1,407 @@
+--!strict
+-- @jess/tensor: tensors on the GPU and the kernels a transformer needs, over jess.gpu and
+-- jess.shader alone.
+--
+-- A tensor is a range of a buffer, a shape, and a format; none of its elements is ever in Luau.
+-- A kernel is a compute program written for one shape, and is made once.
+local formats = require '@self/formats'
+local kernels = require '@self/kernels'
+
+export type Kernel = kernels.Kernel
+export type Step = kernels.Step
+
+--- A tensor: `shape` from the slowest dimension to the fastest, `bytes` bytes from `offset`.
+export type Tensor = {
+  read buffer: GpuBuffer,
+  read offset: number,
+  read bytes: number,
+  read format: string,
+  read shape: { number },
+}
+
+--- Part of a matrix one binding can hold: rows `first` to `first` + `rows` - 1, in `range`, starting
+--- `phase` halves of a word past word `word` of it.
+export type Window = { first: number, rows: number, range: GpuBufferRange, word: number, phase: number }
+
+--- What a kernel's program binds: a buffer, part of one, or a tensor.
+export type Bindable = GpuBuffer | GpuBufferRange | Tensor
+
+--- Hands out ranges of buffers it makes, each `block` bytes or as large as a tensor needs. A kernel
+--- can't read one tensor and write another of one buffer, so what it reads and what it writes come
+--- from different arenas.
+export type Arena = {
+  tensor: (self: Arena, format: string, shape: { number }) -> Tensor,
+  --- The bytes of the buffers it made.
+  held: (self: Arena) -> number,
+}
+
+--- A kernel and what it binds, ready to run. `at` sets the four numbers its program calls `at`.
+export type Bound = {
+  kernel: Kernel,
+  at: (self: Bound, numbers: { number }) -> (),
+  run: (self: Bound, positions: number, length: number?) -> (),
+}
+
+--- The kernels of one device, each made once.
+export type Engine = {
+  device: GpuDevice,
+  --- The kernel's pipeline, the same one for every kernel of its key.
+  pipeline: (self: Engine, kernel: Kernel) -> GpuPipeline,
+  --- Binds buffers by the names the kernel's program gives them.
+  bind: (self: Engine, kernel: Kernel, buffers: { [string]: Bindable }) -> Bound,
+  arena: (self: Engine, block: number?) -> Arena,
+}
+
+local tensor = {}
+
+local function product(shape: { number }): number
+  local count = 1
+  for _, size in shape do
+    if size < 1 or size % 1 ~= 0 then
+      error(`@jess/tensor: a shape is whole numbers of at least 1, not {table.concat(shape, '×')}`)
+    end
+
+    count *= size
+  end
+
+  return count
+end
+
+--- How many bytes a tensor of `shape` takes, each row in whole blocks.
+function tensor.bytes(format: string, shape: { number }): number
+  local found = formats.of(format)
+  local count = product(shape)
+  local columns = shape[#shape]
+  return count // columns * formats.halves(found, columns) * 2
+end
+
+--- A tensor over `bytes` of `target` from `offset`, which is the file's own when a file was loaded
+--- there: a multiple of 2.
+function tensor.view(target: GpuBuffer, offset: number, format: string, shape: { number }): Tensor
+  local bytes = tensor.bytes(format, shape)
+  if offset % 2 ~= 0 or offset < 0 or offset + bytes > target.size then
+    local problem = 'aren\'t a multiple of 2 bytes inside a buffer of'
+    error(`@jess/tensor: {bytes} bytes at {offset} {problem} {target.size}`)
+  end
+
+  return table.freeze {
+    buffer = target,
+    offset = offset,
+    bytes = bytes,
+    format = format,
+    shape = table.freeze(table.clone(shape)),
+  }
+end
+
+--- The windows a matrix is read through, each within `largest` bytes (the device's
+--- `storageBindingSize`), whole rows a window.
+function tensor.windows(device: GpuDevice, matrix: Tensor, largest: number?): { Window }
+  local alignment = device.limits.storageOffsetAlignment
+  local most = math.min(largest or device.limits.storageBindingSize, device.limits.storageBindingSize)
+  local columns = matrix.shape[#matrix.shape]
+  local rows = product(matrix.shape) // columns
+  local stride = matrix.bytes // rows
+  local windows: { Window } = {}
+  local first = 0
+  while first < rows do
+    local start = matrix.offset + first * stride
+    local offset = start - start % alignment
+    local count = math.min(rows - first, (most - most % 4 - (start - offset)) // stride)
+    if count < 1 then
+      error(`@jess/tensor: a row of {stride} bytes is past the device's largest binding, {most} bytes`)
+    end
+
+    -- The last word may be half another tensor's.
+    local finish = math.min(start + count * stride + 2, matrix.buffer.size)
+    local size = (finish - offset) // 4 * 4
+    table.insert(windows, {
+      first = first,
+      rows = count,
+      range = { buffer = matrix.buffer, offset = offset, size = size },
+      word = (start - offset) // 4,
+      phase = (start - offset) % 4 // 2,
+    })
+
+    first += count
+  end
+
+  return windows
+end
+
+--- The cosine and sine of every angle `kernels.rotate` turns by, `dimensions` numbers for each of
+--- `positions` positions, as bytes to write. The device's own are too coarse to turn by.
+function tensor.turns(positions: number, dimensions: number, base: number): buffer
+  local bytes = buffer.create(positions * dimensions * 4)
+  for position = 0, positions - 1 do
+    for pair = 0, dimensions // 2 - 1 do
+      local angle = position / base ^ (pair * 2 / dimensions)
+      local place = (position * dimensions + pair * 2) * 4
+      buffer.writef32(bytes, place, math.cos(angle))
+      buffer.writef32(bytes, place + 4, math.sin(angle))
+    end
+  end
+
+  return bytes
+end
+
+local function arena(device: GpuDevice, block: number): Arena
+  local alignment = device.limits.storageOffsetAlignment
+  local target: GpuBuffer?
+  local used, held = 0, 0
+  local function room(size: number): GpuBuffer
+    if target and used + size <= target.size then
+      return target
+    end
+
+    local made = device:buffer(math.min(math.max(size, block), device.limits.bufferSize), 'storage')
+    target, used = made, 0
+    held += made.size
+    return made
+  end
+
+  local result: Arena = {
+    tensor = function(_, format, shape)
+      local size = math.ceil(tensor.bytes(format, shape) / 16) * 16
+      local current = room(size)
+      local offset = used
+      used += math.ceil(size / alignment) * alignment
+      return tensor.view(current, offset, format, shape)
+    end,
+    held = function() return held end,
+  }
+
+  return result
+end
+
+--- What a program binds at each name.
+local function numbers(program: ShaderProgram): { [string]: number }
+  local found: { [string]: number } = {}
+  for _, binding in program.layout.pass.bindings do
+    found[binding.name] = binding.binding
+  end
+
+  return found
+end
+
+--- What binds `given`, whose range holds whole vectors.
+local function bindable(given: Bindable): GpuBuffer | GpuBufferRange
+  if type(given) ~= 'table' then
+    return given
+  end
+
+  local whole = given :: Tensor
+  if whole.shape then
+    return { buffer = whole.buffer, offset = whole.offset, size = math.ceil(whole.bytes / 16) * 16 }
+  end
+
+  return given :: GpuBufferRange
+end
+
+type Made = { pipeline: GpuPipeline, numbers: { [string]: number } }
+
+--- The kernels of `device`.
+function tensor.engine(device: GpuDevice): Engine
+  local made: { [string]: Made } = {}
+  local function make(kernel: Kernel): Made
+    local known = made[kernel.key]
+    if known then
+      return known
+    end
+
+    local program = kernel.build()
+    local found: Made = { pipeline = device:pipeline(program), numbers = numbers(program) }
+    made[kernel.key] = found
+    return found
+  end
+
+  local function bind(kernel: Kernel, buffers: { [string]: Bindable }): Bound
+    local found = make(kernel)
+    local bindings: { [number]: GpuBuffer | GpuBufferRange | GpuTexture | GpuSampler } = {}
+    for name, number in found.numbers do
+      local given = buffers[name]
+      if not given then
+        error(`@jess/tensor: {kernel.key} binds {name}, which isn't given`)
+      end
+
+      bindings[number] = bindable(given)
+    end
+
+    local where = if kernel.at then device:buffer(16, 'uniform') else nil
+    if where then
+      bindings[0] = where
+    end
+
+    local group = found.pipeline:bind('pass', bindings)
+    local bound: Bound = {
+      kernel = kernel,
+      at = function(_, given)
+        if not where then
+          error(`@jess/tensor: {kernel.key} depends on no place`)
+        end
+
+        local bytes = buffer.create(16)
+        for index = 0, 3 do
+          buffer.writeu32(bytes, index * 4, given[index + 1] or 0)
+        end
+
+        where:write(0, bytes)
+      end,
+      run = function(_, positions, length)
+        if positions == 0 then
+          return
+        end
+
+        device:commit()
+        device:dispatch {
+          pipeline = found.pipeline,
+          pass = group,
+          workgroups = kernel.workgroups(positions, length or positions),
+        }
+      end,
+    }
+
+    return bound
+  end
+
+  return {
+    device = device,
+    pipeline = function(_: Engine, kernel: Kernel): GpuPipeline return make(kernel).pipeline end,
+    bind = function(_: Engine, kernel: Kernel, buffers: { [string]: Bindable }): Bound
+      return bind(kernel, buffers)
+    end,
+    arena = function(_: Engine, block: number?): Arena return arena(device, block or 64 * 2 ^ 20) end,
+  }
+end
+
+tensor.kernels = kernels
+tensor.formats = formats
+
+return table.freeze(tensor)
+
+--[========[
+@api-document tensor @jess/tensor
+
+
+
+Tensors on the GPU, and the kernels a transformer is made of, over [`jess.gpu`](@/docs/api/gpu.md)
+and [`jess.shader`](@/docs/api/shader.md) alone. A tensor is a range of a buffer, a shape, and a
+format: none of its elements is ever in Luau. A kernel is a compute program written for one shape,
+and a device's engine makes each one once.
+
+Activations are 32-bit floats, a row for each position. Weights are any of these, and packed ones
+are read where they lie, in the layout their file has:
+
+| Format | Elements a block | Bytes a block |
+|---|---|---|
+| `f32` | 1 | 4 |
+| `f16` | 1 | 2 |
+| `q8_0` | 32 | 34 |
+| `q4_0` | 32 | 18 |
+| `q4_K` | 256 | 144 |
+| `q6_K` | 256 | 210 |
+
+A row is whole blocks. `q8_0` has a scale and a signed byte an element; `q4_0` a scale and four bits;
+`q4_K` and `q6_K` a scale and smaller scales for each 32 and each 16 elements.
+
+```luau
+--!strict
+local tensor = require '@jess/tensor'
+
+local device = jess.gpu.device()
+local engine = tensor.engine(device)
+local inputs, outputs = engine:arena(1024), engine:arena(1024)
+
+local matrix = inputs:tensor('f32', { 2, 4 })
+local input = inputs:tensor('f32', { 1, 4 })
+local output = outputs:tensor('f32', { 1, 2 })
+
+local kernel = tensor.kernels.multiply {
+  format = 'f32',
+  rows = 2,
+  columns = 4,
+  packed = device.packedHalves,
+}
+
+local window = tensor.windows(device, matrix)[1]
+local bound = engine:bind(kernel, { input = input, weights = window.range, output = output })
+bound:at { window.word, window.first }
+bound:run(1)
+```
+
+## Tensors
+
+{{ api_symbol(value="@jess/tensor.Tensor") }}
+
+{{ api_symbol(value="@jess/tensor.view") }}
+
+A tensor over bytes a buffer already holds, such as a file that
+[`GpuBuffer:writeFile`](@/docs/api/gpu.md) loaded there. `offset` is a multiple of 2.
+
+{{ api_symbol(value="@jess/tensor.bytes") }}
+
+{{ api_symbol(value="@jess/tensor.windows") }}
+
+A matrix may be larger than one binding, or start where no binding can. Its windows are the parts
+of it one binding can hold, whole rows each: run the kernel once for each, with the window's `range`
+as its weights, `phase` and `rows` in its spec, and `word` and `first` in `at`.
+
+{{ api_symbol(value="@jess/tensor.Arena") }}
+
+An arena's tensors share buffers, and one dispatch can't read and write one buffer, so what a kernel
+reads and what it writes come from different arenas.
+
+## Running kernels
+
+{{ api_symbol(value="@jess/tensor.engine") }}
+
+{{ api_symbol(value="@jess/tensor.Engine") }}
+
+`bind` makes the kernel's pipeline the first time any kernel of its `key` is bound. `kernel.build()`
+is the program itself, for a pipeline of your own.
+
+{{ api_symbol(value="@jess/tensor.Bound") }}
+
+`run` dispatches the kernel over `positions` rows, and does nothing for none. Running again makes
+nothing.
+
+## Kernels
+
+`tensor.kernels` holds them. Each takes a spec and binds buffers by name. One that takes `at`
+has four whole numbers a run can change without a pipeline or a bind group being made.
+
+| Kernel | Spec | Reads | Writes | `at` |
+|---|---|---|---|---|
+| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `packed` | `input`, `weights` | `output` | first word, first row |
+| `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
+| `chain` | `columns`, `inputs`, `steps` | `input1` and on | `output` | |
+| `norm` | `columns`, `epsilon`, `center` | `input`, `weight`, `bias` | `output` | |
+| `softmax` | `columns`, `heads`, `causal` | | `values` | first position |
+| `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
+| `store` | `columns` | `input` | `cache` | first position |
+| `scores` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys` | `scores` | first position |
+| `mix` | `heads`, `sharing`, `dimensions`, `capacity` | `scores`, `values` | `output` | first position |
+| `topChunks` | `total`, `count` | `input` | `found` | |
+| `topMerge` | `total`, `count` | `found` | `best` | |
+
+- `multiply` is a matrix times the row of each position. `packed` is the device's `packedHalves`; no
+  other feature of a device is ever used.
+- `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and
+  `{ 'multiply', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
+  `tanh`, and `gelu` (its `tanh` approximation) nothing.
+- `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it
+  takes the row's mean away first, and adds `bias`.
+- `rotate` reads the cosines and sines of `tensor.turns`.
+- Attention is `rotate`, `store` for keys and for values, `scores`, `softmax` with `causal` over the
+  cache's `capacity`, and `mix`. A position sees itself and those before it.
+- `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, the
+  largest first, the first of equals first. `tensor.kernels.topCandidates` is how many `found` holds.
+
+{{ api_symbol(value="@jess/tensor.turns") }}
+
+## How close a result is
+
+Every kernel is tested against a slow reference in Luau. Whole numbers are exact: a packed element's
+bits are read exactly, and an index always is. Floats are as close as rounding allows: WGSL says
+neither how an operation rounds nor in which order a sum is taken, so a sum of `n` products may be
+off by about `n` times 2^-23 times the sum of their sizes, in any order.
+]========]

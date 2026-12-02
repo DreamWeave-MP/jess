@@ -1,0 +1,290 @@
+--!strict
+-- @jess/tensor's references: every kernel again, an element at a time, in Luau's own numbers. Slow
+-- and plain on purpose, so a kernel has something to be held to. Tensors here are lists of numbers
+-- from 1; the packed formats are read from their bytes, as ggml-quants.c of llama.cpp reads them
+-- (at commit ee46715).
+local oracle = {}
+
+--- The half-precision float at byte `offset`.
+local function half(bytes: buffer, offset: number): number
+  local bits = buffer.readu16(bytes, offset)
+  local sign = if bits >= 0x8000 then -1 else 1
+  local exponent, mantissa = bits // 1024 % 32, bits % 1024
+  if exponent == 31 then
+    return if mantissa > 0 then 0 / 0 else sign * math.huge
+  end
+
+  if exponent == 0 then
+    return sign * mantissa * 2 ^ -24
+  end
+
+  return sign * (1024 + mantissa) * 2 ^ (exponent - 25)
+end
+
+local function nibble(bytes: buffer, offset: number, high: boolean): number
+  local byte = buffer.readu8(bytes, offset)
+  return if high then byte // 16 else byte % 16
+end
+
+--- The scale and minimum of group `index` of a q4_K block, whose 12 bytes of them are at `base`.
+local function scaleAndLeast(bytes: buffer, base: number, index: number): (number, number)
+  local function byte(at: number): number return buffer.readu8(bytes, base + at) end
+
+  if index < 4 then
+    return byte(index) % 64, byte(index + 4) % 64
+  end
+
+  local scale = byte(index + 4) % 16 + byte(index - 4) // 64 * 16
+  return scale, byte(index + 4) // 16 + byte(index) // 64 * 16
+end
+
+--- The element at `index`, from 0, of a run of `format` blocks at byte `offset`; and the size of
+--- what it is made of, which is its own but where it is the difference of two numbers.
+function oracle.element(format: string, bytes: buffer, offset: number, index: number): (number, number)
+  local value: number
+  if format == 'f32' then
+    value = buffer.readf32(bytes, offset + index * 4)
+  elseif format == 'f16' then
+    value = half(bytes, offset + index * 2)
+  elseif format == 'q8_0' then
+    local base = offset + index // 32 * 34
+    value = half(bytes, base) * buffer.readi8(bytes, base + 2 + index % 32)
+  elseif format == 'q4_0' then
+    local base, within = offset + index // 32 * 18, index % 32
+    value = half(bytes, base) * (nibble(bytes, base + 2 + within % 16, within >= 16) - 8)
+  elseif format == 'q4_K' then
+    local base, within = offset + index // 256 * 144, index % 256
+    local group = within // 32
+    local scale, least = scaleAndLeast(bytes, base + 4, group)
+    local digit = nibble(bytes, base + 16 + group // 2 * 32 + within % 32, group % 2 == 1)
+    local scaled, taken = half(bytes, base) * scale * digit, half(bytes, base + 2) * least
+    return scaled - taken, math.abs(scaled) + math.abs(taken)
+  elseif format == 'q6_K' then
+    local base, within = offset + index // 256 * 210, index % 256
+    local part, quarter, at = within // 128, within % 128 // 32, within % 32
+    local low = nibble(bytes, base + part * 64 + quarter % 2 * 32 + at, quarter >= 2)
+    local high = buffer.readu8(bytes, base + 128 + part * 32 + at) // 4 ^ quarter % 4
+    local scale = buffer.readi8(bytes, base + 192 + within // 16)
+    value = half(bytes, base + 208) * scale * (low + high * 16 - 32)
+  else
+    error(`@jess/tensor: no format is called {format}`)
+  end
+
+  return value, math.abs(value)
+end
+
+--- The bytes `elements` of `format` take.
+function oracle.bytes(format: string, elements: number): number
+  local blocks: { [string]: { number } } = {
+    f32 = { 1, 4 },
+    f16 = { 1, 2 },
+    q8_0 = { 32, 34 },
+    q4_0 = { 32, 18 },
+    q4_K = { 256, 144 },
+    q6_K = { 256, 210 },
+  }
+
+  local block = blocks[format]
+  return elements / block[1] * block[2]
+end
+
+--- A matrix of `rows` by `columns` in `format` at byte `offset`, times each of the vectors in
+--- `input`, one after another; and beside each result, the sum of its products' sizes.
+function oracle.multiply(
+  format: string,
+  bytes: buffer,
+  offset: number,
+  rows: number,
+  columns: number,
+  input: { number }
+): ({ number }, { number })
+  local output: { number }, sizes: { number } = {}, {}
+  for position = 0, #input // columns - 1 do
+    for row = 0, rows - 1 do
+      local sum, size = 0, 0
+      for column = 0, columns - 1 do
+        local weight, made = oracle.element(format, bytes, offset, row * columns + column)
+        local value = input[position * columns + column + 1]
+        sum += weight * value
+        size += made * math.abs(value)
+      end
+
+      table.insert(output, sum)
+      table.insert(sizes, size)
+    end
+  end
+
+  return output, sizes
+end
+
+--- Row `index` of a matrix of `columns` columns, for each index.
+function oracle.lookup(
+  format: string,
+  bytes: buffer,
+  offset: number,
+  columns: number,
+  indices: { number }
+): { number }
+  local output: { number } = {}
+  for _, index in indices do
+    for column = 0, columns - 1 do
+      table.insert(output, (oracle.element(format, bytes, offset, index * columns + column)))
+    end
+  end
+
+  return output
+end
+
+--- One element of a chain of `steps`, over the elements of its inputs. The activations' formulas.
+function oracle.chain(steps: { { number | string } }, values: { number }): number
+  local result = values[1]
+  for _, step in steps do
+    local name, operand = step[1], step[2]
+    local other = if type(operand) == 'number' then values[operand] else 0
+    if name == 'add' then
+      result += other
+    elseif name == 'subtract' then
+      result -= other
+    elseif name == 'multiply' then
+      result *= other
+    elseif name == 'scale' then
+      result *= operand :: number
+    elseif name == 'relu' then
+      result = math.max(result, 0)
+    elseif name == 'silu' then
+      result /= 1 + math.exp(-result)
+    elseif name == 'sigmoid' then
+      result = 1 / (1 + math.exp(-result))
+    elseif name == 'tanh' then
+      result = math.tanh(result)
+    elseif name == 'gelu' then
+      -- The tanh form, 0.5x(1 + tanh(√(2/π)(x + 0.044715x³))).
+      result *= 0.5 * (1 + math.tanh(math.sqrt(2 / math.pi) * (result + 0.044715 * result ^ 3)))
+    else
+      error(`@jess/tensor: no step is called {name}`)
+    end
+  end
+
+  return result
+end
+
+--- Each row of `columns` over the root of its mean square, times `weight`.
+function oracle.rmsNorm(input: { number }, columns: number, epsilon: number, weight: { number }): { number }
+  local output: { number } = {}
+  for first = 0, #input - 1, columns do
+    local sum = 0
+    for column = 1, columns do
+      sum += input[first + column] ^ 2
+    end
+
+    local scale = 1 / math.sqrt(sum / columns + epsilon)
+    for column = 1, columns do
+      table.insert(output, input[first + column] * scale * weight[column])
+    end
+  end
+
+  return output
+end
+
+--- Each row of `columns` less its mean, over the root of its variance, times `weight` plus `bias`.
+function oracle.layerNorm(
+  input: { number },
+  columns: number,
+  epsilon: number,
+  weight: { number },
+  bias: { number }
+): { number }
+  local output: { number } = {}
+  for first = 0, #input - 1, columns do
+    local mean, variance = 0, 0
+    for column = 1, columns do
+      mean += input[first + column] / columns
+    end
+
+    for column = 1, columns do
+      variance += (input[first + column] - mean) ^ 2 / columns
+    end
+
+    local scale = 1 / math.sqrt(variance + epsilon)
+    for column = 1, columns do
+      table.insert(output, (input[first + column] - mean) * scale * weight[column] + bias[column])
+    end
+  end
+
+  return output
+end
+
+--- `values` as probabilities.
+function oracle.softmax(values: { number }): { number }
+  local most = math.max(-math.huge, table.unpack(values))
+  local sum, output = 0, {} :: { number }
+  for index, value in values do
+    output[index] = math.exp(value - most)
+    sum += output[index]
+  end
+
+  for index in output do
+    output[index] /= sum
+  end
+
+  return output
+end
+
+--- A row of `dimensions` turned to `position`: each pair of elements by its own angle. A pair is
+--- two neighbors, or with `halves` an element of the first half and the same one of the second.
+function oracle.rotate(row: { number }, position: number, base: number, halves: boolean): { number }
+  local output, dimensions = table.clone(row), #row
+  for pair = 0, dimensions // 2 - 1 do
+    local first = if halves then pair else pair * 2
+    local second = if halves then pair + dimensions // 2 else pair * 2 + 1
+    local angle = position / base ^ (pair * 2 / dimensions)
+    local cosine, sine = math.cos(angle), math.sin(angle)
+    output[first + 1] = row[first + 1] * cosine - row[second + 1] * sine
+    output[second + 1] = row[first + 1] * sine + row[second + 1] * cosine
+  end
+
+  return output
+end
+
+--- One query's answer: how well it matches each key, as probabilities, over the values.
+function oracle.attend(query: { number }, keys: { { number } }, values: { { number } }): { number }
+  local scores: { number } = {}
+  for index, key in keys do
+    local score = 0
+    for dimension, part in key do
+      score += part * query[dimension]
+    end
+
+    scores[index] = score / math.sqrt(#query)
+  end
+
+  local output = table.create(#values[1], 0)
+  for index, weight in oracle.softmax(scores) do
+    for dimension, part in values[index] do
+      output[dimension] += weight * part
+    end
+  end
+
+  return output
+end
+
+--- The places of the `count` largest of `values`, from 0, largest first; the first of equals.
+function oracle.top(values: { number }, count: number): { number }
+  local order: { number } = {}
+  for index in values do
+    order[index] = index - 1
+  end
+
+  table.sort(order, function(left: number, right: number)
+    local first, second = values[left + 1], values[right + 1]
+    if first == second then
+      return left < right
+    end
+
+    return first > second
+  end)
+
+  return table.move(order, 1, math.min(count, #order), 1, {})
+end
+
+return table.freeze(oracle)

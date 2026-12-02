@@ -1,0 +1,753 @@
+--!strict
+-- @jess/tensor's kernels: each function writes a compute program for one shape. Activations are
+-- floats, a row for each position; a program runs as many positions as it is dispatched over.
+--
+-- A program that depends on where it runs has a uniform, `at`: four whole numbers that its own
+-- comment names. Nothing here uses an optional feature of a device but unpacking halves, which the
+-- caller says it has.
+local formats = require './formats'
+
+local shader = jess.shader
+
+--- A program to build, the buffers it binds by name, whether it has `at`, and how many workgroups
+--- cover `positions` positions. `key` names the program: two kernels of one key build the same.
+--- `length` is how many positions of a cache it looks at, for a kernel that looks at one.
+export type Kernel = {
+  key: string,
+  build: () -> ShaderProgram,
+  at: boolean,
+  reads: { string },
+  writes: { string },
+  workgroups: (positions: number, length: number) -> { number },
+}
+
+--- One step of a chain: its name, and the input it takes beside the result so far or a number.
+export type Step = { string | number }
+
+--- `heads` queries of `dimensions` numbers a position, each `sharing` of them one head of a cache of
+--- `capacity` rows.
+export type Attention = { heads: number, sharing: number, dimensions: number, capacity: number }
+
+type Frame = { pass: ShaderPlace, at: ShaderExpr, id: ShaderExpr }
+
+local WorkgroupSize = 64
+
+local kernels = {}
+
+local function uint(value: number): ShaderExpr return shader.uint(value) end
+
+local function groups(count: number): number return math.ceil(count / WorkgroupSize) end
+
+local function positive(kernel: string, sizes: { [string]: number })
+  for name, size in sizes do
+    if size < 1 or size % 1 ~= 0 then
+      error(`@jess/tensor: {kernel}'s {name} is a whole number of at least 1, not {size}`)
+    end
+  end
+end
+
+--- A program over `reads` and `writes` (the element each holds), with `at` if it wants it.
+local function compute(
+  key: string,
+  workgroupSize: { number },
+  at: boolean,
+  reads: { [string]: ShaderType },
+  writes: { [string]: ShaderType },
+  body: (frame: Frame) -> (),
+  workgroups: (positions: number, length: number) -> { number }
+): Kernel
+  local pass: { [string]: ShaderType } = {}
+  local read: { string }, written: { string } = {}, {}
+  for name, element in reads do
+    pass[name] = shader.storage(element)
+    table.insert(read, name)
+  end
+
+  for name, element in writes do
+    pass[name] = shader.storage(element, 'readWrite')
+    table.insert(written, name)
+  end
+
+  if at then
+    pass.at = shader.vec4u
+  end
+
+  table.sort(read)
+  table.sort(written)
+  return {
+    key = key,
+    build = function()
+      return shader.compute {
+        workgroupSize = workgroupSize,
+        pass = pass,
+        compute = function(input)
+          local pass = input.pass
+          local where = if at then pass.at else shader.vec4u(uint(0), uint(0), uint(0), uint(0))
+          body { pass = pass, at = where, id = input.builtin.globalInvocationId }
+        end,
+      }
+    end,
+    at = at,
+    reads = read,
+    writes = written,
+    workgroups = workgroups,
+  }
+end
+
+--- What holds a row of `columns` activations: vectors where they fill whole ones.
+local function elementOf(columns: number): ShaderType
+  return if columns % 4 == 0 then shader.vec4 else shader.float
+end
+
+--- Four activations from element `index` of a row that starts at `first` (in whichever element the
+--- row is held in), an index counted in fours.
+local function four(place: ShaderExpr, columns: number, first: ShaderExpr, index: ShaderExpr): ShaderExpr
+  if columns % 4 == 0 then
+    return place[first + index]
+  end
+
+  local start = first + index * uint(4)
+  return shader.vec4(place[start], place[start + uint(1)], place[start + uint(2)], place[start + uint(3)])
+end
+
+--- Runs `body` over 0 to `count` - 1, without a loop for one.
+local function each(count: number, body: (index: ShaderExpr) -> ())
+  if count == 1 then
+    body(uint(0))
+  elseif count > 1 then
+    shader.loop(count, body)
+  end
+end
+
+--- Reads `weights` from word `start`, whose blocks begin `parity` halves of a word later.
+local function reader(weights: ShaderExpr, start: ShaderExpr, parity: number): formats.Reader
+  local fetched: { [number]: ShaderExpr } = {}
+  local function fetch(word: number): ShaderExpr
+    local known = fetched[word]
+    if known then
+      return known
+    end
+
+    local value = weights[start + uint(word)]
+    fetched[word] = value
+    return value
+  end
+
+  return {
+    word = function(half)
+      local place = parity + half
+      if place % 2 == 0 then
+        return fetch(place // 2)
+      end
+
+      local first, second = fetch(place // 2), fetch(place // 2 + 1)
+      return shader.bitOr(shader.shiftRight(first, uint(16)), shader.shiftLeft(second, uint(16)))
+    end,
+    half = function(half)
+      local place = parity + half
+      return shader.bitAnd(shader.shiftRight(fetch(place // 2), uint(place % 2 * 16)), uint(0xffff))
+    end,
+  }
+end
+
+--- Runs `body` with the word a run of halves starts in and whether it starts in its second half,
+--- which is known where `stride`, what the run's place is a multiple of, is even.
+local function aligned(
+  base: ShaderExpr,
+  phase: number,
+  stride: number,
+  index: ShaderExpr,
+  body: (start: ShaderExpr, parity: number) -> ()
+)
+  if stride % 2 == 0 then
+    body(base + index * uint(stride // 2), phase)
+    return
+  end
+
+  local place = index * uint(stride) + uint(phase)
+  local start = base + shader.shiftRight(place, uint(1))
+  local even = shader.equal(shader.bitAnd(place, uint(1)), uint(0))
+  shader.when(even, function() body(start, 0) end, function() body(start, 1) end)
+end
+
+--- Runs `body` over the blocks of a row, two at a time where a block takes an odd half.
+local function blocks(
+  format: formats.Format,
+  columns: number,
+  weights: ShaderExpr,
+  start: ShaderExpr,
+  parity: number,
+  body: (index: ShaderExpr, read: formats.Reader) -> ()
+)
+  local count = columns // format.elements
+  local together = if format.halves % 2 == 0 then 1 else 2
+  local function run(first: ShaderExpr, size: number)
+    local word = start + first * uint(format.halves * together // 2)
+    for part = 0, size - 1 do
+      local index = if together == 1 then first else first * uint(2) + uint(part)
+      body(index, reader(weights, word, parity + part * format.halves))
+    end
+  end
+
+  each(count // together, function(index) run(index, together) end)
+  if count % together > 0 then
+    run(uint(count // together), count % together)
+  end
+end
+
+--- A matrix times the row of every position. `weights` is `rows` rows of `columns` in a format, and
+--- begins `phase` halves past word `at.x`; the results of these rows start at `at.y` of `total`.
+function kernels.multiply(spec: {
+  format: string,
+  rows: number,
+  columns: number,
+  total: number?,
+  phase: number?,
+  packed: boolean,
+}): Kernel
+  local format, rows, columns = formats.of(spec.format), spec.rows, spec.columns
+  local total, phase = spec.total or rows, spec.phase or 0
+  positive('multiply', { rows = rows, columns = columns })
+  local stride = formats.halves(format, columns)
+  if format.whole and phase ~= 0 then
+    error(`@jess/tensor: {format.name} weights start on a word`)
+  end
+
+  local key = `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed}`
+  return compute(
+    key,
+    { WorkgroupSize },
+    true,
+    { input = elementOf(columns), weights = shader.uint },
+    { output = shader.float },
+    function(frame)
+      local input, weights = frame.pass.input, frame.pass.weights
+      local row, position = frame.id.x, frame.id.y
+      shader.when(shader.less(row, uint(rows)), function()
+        local sum = shader.var(0)
+        local first = position * uint(if columns % 4 == 0 then columns // 4 else columns)
+        local function add(value: ShaderExpr) sum:set(sum.value + value) end
+
+        aligned(frame.at.x, phase, stride, row, function(start, parity)
+          if format.elements > 1 then
+            blocks(format, columns, weights, start, parity, function(index, read)
+              local place = index * uint(format.elements // 4)
+              local vectors = 0
+              for _, group in formats.decode(format, read, spec.packed) do
+                local products: ShaderExpr?, plain: ShaderExpr? = nil, nil
+                for _, values in group.values do
+                  local activations = four(input, columns, first, place + uint(vectors))
+                  local product = shader.dot(activations, values)
+                  products = if products then products + product else product
+                  if group.offset then
+                    local whole = shader.dot(activations, shader.vec4(1, 1, 1, 1))
+                    plain = if plain then plain + whole else whole
+                  end
+
+                  vectors += 1
+                end
+
+                local scaled = assert(group.scale) * assert(products)
+                add(if group.offset and plain then scaled - group.offset * plain else scaled)
+              end
+            end)
+
+            return
+          end
+
+          local width = format.halves * 4 // 2
+          local function weight(read: formats.Reader, element: number): ShaderExpr
+            if format.whole then
+              return shader.bitcastFloat(read.word(element * 2))
+            end
+
+            return formats.half(read.half(element), spec.packed)
+          end
+
+          each(columns // 4, function(index)
+            local read = reader(weights, start + index * uint(width), parity)
+            local values = shader.vec4(weight(read, 0), weight(read, 1), weight(read, 2), weight(read, 3))
+            add(shader.dot(four(input, columns, first, index), values))
+          end)
+
+          local whole = columns // 4
+          local read = reader(weights, start + uint(whole * width), parity)
+          for element = 0, columns % 4 - 1 do
+            add(weight(read, element) * input[first + uint(whole * 4 + element)])
+          end
+        end)
+
+        shader.write(frame.pass.output, position * uint(total) + frame.at.y + row, sum.value)
+      end)
+    end,
+    function(positions) return { groups(rows), positions } end
+  )
+end
+
+--- The rows of a matrix that `indices` names, one a position. `weights` holds `rows` of its rows
+--- from row `at.y`, and begins `phase` halves past word `at.x`; indices outside them do nothing.
+function kernels.lookup(spec: {
+  format: string,
+  rows: number,
+  columns: number,
+  phase: number?,
+  packed: boolean,
+}): Kernel
+  local format, rows, columns = formats.of(spec.format), spec.rows, spec.columns
+  local phase = spec.phase or 0
+  positive('lookup', { rows = rows, columns = columns })
+  local stride = formats.halves(format, columns)
+  local count = columns // format.elements
+  if format.whole and phase ~= 0 then
+    error(`@jess/tensor: {format.name} weights start on a word`)
+  end
+
+  return compute(
+    `lookup {format.name} {rows}x{columns} +{phase} {spec.packed}`,
+    { WorkgroupSize },
+    true,
+    { indices = shader.uint, weights = shader.uint },
+    { output = shader.float },
+    function(frame)
+      local weights = frame.pass.weights
+      local block, position = frame.id.x, frame.id.y
+      local index = frame.pass.indices[position] - frame.at.y
+      -- An index before the first row wraps to one far past the last.
+      local here = shader.logicalAnd(shader.less(block, uint(count)), shader.less(index, uint(rows)))
+      shader.when(here, function()
+        local place = position * uint(columns) + block * uint(format.elements)
+        local run = index * uint(count) + block
+        if stride == 0 then
+          return
+        end
+
+        aligned(frame.at.x, phase, format.halves, run, function(start, parity)
+          local read = reader(weights, start, parity)
+          if format.whole then
+            shader.write(frame.pass.output, place, shader.bitcastFloat(read.word(0)))
+            return
+          end
+
+          if format.elements == 1 then
+            shader.write(frame.pass.output, place, formats.half(read.half(0), spec.packed))
+            return
+          end
+
+          local element = 0
+          for _, group in formats.decode(format, read, spec.packed) do
+            for _, values in group.values do
+              local scaled = values * assert(group.scale)
+              local result = if group.offset then scaled - group.offset else scaled
+              for part = 1, 4 do
+                local value = result[string.sub('xyzw', part, part)]
+                shader.write(frame.pass.output, place + uint(element), value)
+                element += 1
+              end
+            end
+          end
+        end)
+      end)
+    end,
+    function(positions) return { groups(count), positions } end
+  )
+end
+
+local function one(value: ShaderExpr, vectors: boolean): ShaderExpr
+  return if vectors then shader.vec4(value, value, value, value) else value
+end
+
+--- The steps that take another input or a number.
+local Arithmetic: { [string | number]: boolean } = {
+  add = true,
+  subtract = true,
+  multiply = true,
+  scale = true,
+}
+
+local Activations: { [string | number]: (value: ShaderExpr) -> ShaderExpr } = {
+  relu = function(value) return shader.max(value, value * 0) end,
+  silu = function(value) return value / (shader.exp(-value) + 1) end,
+  sigmoid = function(value) return (value * 0 + 1) / (shader.exp(-value) + 1) end,
+  tanh = function(value) return shader.tanh(value) end,
+  gelu = function(value)
+    local cubed = value * value * value * 0.044715
+    return value * 0.5 * (shader.tanh((value + cubed) * math.sqrt(2 / math.pi)) + 1)
+  end,
+}
+
+--- `steps` over every element, in one program: each takes the result so far, which is `input1` at
+--- first, and for `add`, `subtract`, and `multiply` another input by number, or for `scale` a
+--- number.
+function kernels.chain(spec: { columns: number, inputs: number, steps: { Step } }): Kernel
+  local columns = spec.columns
+  positive('chain', { columns = columns, inputs = spec.inputs })
+  local vectors = columns % 4 == 0
+  local count = if vectors then columns // 4 else columns
+  local reads: { [string]: ShaderType }, names: { string } = {}, {}
+  for index = 1, spec.inputs do
+    reads[`input{index}`] = elementOf(columns)
+  end
+
+  for _, step in spec.steps do
+    local name = step[1]
+    if not Arithmetic[name] and not Activations[name] then
+      error(`@jess/tensor: no step is called {name}`)
+    end
+
+    table.insert(names, `{step[1]}:{step[2] or ''}`)
+  end
+
+  return compute(
+    `chain {columns} of {spec.inputs}: {table.concat(names, ' ')}`,
+    { WorkgroupSize },
+    false,
+    reads,
+    { output = elementOf(columns) },
+    function(frame)
+      shader.when(shader.less(frame.id.x, uint(count)), function()
+        local place = frame.id.y * uint(count) + frame.id.x
+        local function input(number: string | number): ShaderExpr
+          return frame.pass[`input{number}`][place]
+        end
+
+        local result = input(1)
+        for _, step in spec.steps do
+          local name, operand = step[1], step[2]
+          if name == 'add' then
+            result += input(operand)
+          elseif name == 'subtract' then
+            result -= input(operand)
+          elseif name == 'multiply' then
+            result *= input(operand)
+          elseif name == 'scale' then
+            result *= operand :: number
+          else
+            result = Activations[name](result)
+          end
+        end
+
+        shader.write(frame.pass.output, place, result)
+      end)
+    end,
+    function(positions) return { groups(count), positions } end
+  )
+end
+
+--- The sum over a row of what `body` makes of each element.
+local function rowSum(
+  place: ShaderExpr,
+  columns: number,
+  first: ShaderExpr,
+  body: (value: ShaderExpr) -> ShaderExpr
+): ShaderExpr
+  local sum = shader.var(one(shader.float(0), columns % 4 == 0))
+  local count = if columns % 4 == 0 then columns // 4 else columns
+  each(count, function(index) sum:set(sum.value + body(place[first + index])) end)
+  local total = sum.value
+  return if columns % 4 == 0 then shader.dot(total, shader.vec4(1, 1, 1, 1)) else total
+end
+
+--- Each row over the root of its mean square, times `weight`; with `center`, each row less its mean
+--- first, times `weight` plus `bias`.
+function kernels.norm(spec: { columns: number, epsilon: number, center: boolean }): Kernel
+  local columns = spec.columns
+  positive('norm', { columns = columns })
+  local vectors = columns % 4 == 0
+  local count = if vectors then columns // 4 else columns
+  local element = elementOf(columns)
+  local reads: { [string]: ShaderType } = { input = element, weight = element }
+  if spec.center then
+    reads.bias = element
+  end
+
+  return compute(
+    `norm {columns} {spec.epsilon} {spec.center}`,
+    { WorkgroupSize },
+    false,
+    reads,
+    { output = element },
+    function(frame)
+      local input, index = frame.pass.input, frame.id.x
+      shader.when(shader.less(index, uint(count)), function()
+        local first = frame.id.y * uint(count)
+        local mean: ShaderExpr? = nil
+        if spec.center then
+          mean = one(rowSum(input, columns, first, function(value) return value end) / columns, vectors)
+        end
+
+        local squares = rowSum(input, columns, first, function(value)
+          local centered = if mean then value - mean else value
+          return centered * centered
+        end)
+
+        local scale = shader.inverseSqrt(squares / columns + spec.epsilon)
+        local value = input[first + index]
+        local centered = if mean then value - mean else value
+        local result = centered * scale * frame.pass.weight[index]
+        if spec.center then
+          result += frame.pass.bias[index]
+        end
+
+        shader.write(frame.pass.output, first + index, result)
+      end)
+    end,
+    function(positions) return { groups(count), positions } end
+  )
+end
+
+--- Each row as probabilities: `columns` of them, or with `causal` the first `at.x` + position + 1
+--- of them, `heads` rows a position, the rest left as they were.
+function kernels.softmax(spec: { columns: number, heads: number?, causal: boolean? }): Kernel
+  local columns, heads = spec.columns, spec.heads or 1
+  positive('softmax', { columns = columns, heads = heads })
+  local causal = spec.causal == true
+  return compute(
+    `softmax {columns} {heads} {causal}`,
+    { 1 },
+    causal,
+    {},
+    { values = shader.float },
+    function(frame)
+      local values = frame.pass.values
+      local first = (frame.id.y * uint(heads) + frame.id.x) * uint(columns)
+      local count = uint(columns)
+      if causal then
+        count = shader.min(frame.at.x + frame.id.y + uint(1), count)
+      end
+
+      local most, sum = shader.var(values[first]), shader.var(0)
+      shader.loop(count, function(index) most:set(shader.max(most.value, values[first + index])) end)
+      shader.loop(count, function(index)
+        local value = shader.exp(values[first + index] - most.value)
+        sum:set(sum.value + value)
+        shader.write(values, first + index, value)
+      end)
+
+      shader.loop(count, function(index)
+        shader.write(values, first + index, values[first + index] / sum.value)
+      end)
+    end,
+    function(positions) return { heads, positions } end
+  )
+end
+
+--- Turns every head's row to its position, `at.x` + position: `turns` holds the cosine and sine of
+--- each pair's angle, `dimensions` numbers a position. A pair is two neighbors, or with `halves` an
+--- element of the first half and the same one of the second.
+function kernels.rotate(spec: { heads: number, dimensions: number, halves: boolean? }): Kernel
+  local heads, dimensions = spec.heads, spec.dimensions
+  positive('rotate', { heads = heads, ['half of its dimensions'] = dimensions / 2 })
+  local pairs, halves = dimensions // 2, spec.halves == true
+  return compute(
+    `rotate {heads}x{dimensions} {halves}`,
+    { WorkgroupSize },
+    true,
+    { input = shader.float, turns = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, turns = frame.pass.input, frame.pass.turns
+      shader.when(shader.less(frame.id.x, uint(heads * pairs)), function()
+        local head, pair = frame.id.x / uint(pairs), frame.id.x % uint(pairs)
+        local row = (frame.id.y * uint(heads) + head) * uint(dimensions)
+        local first = row + (if halves then pair else pair * uint(2))
+        local second = first + uint(if halves then pairs else 1)
+        local turn = (frame.at.x + frame.id.y) * uint(dimensions) + pair * uint(2)
+        local cosine, sine = turns[turn], turns[turn + uint(1)]
+        local left, right = input[first], input[second]
+        shader.write(frame.pass.output, first, left * cosine - right * sine)
+        shader.write(frame.pass.output, second, left * sine + right * cosine)
+      end)
+    end,
+    function(positions) return { groups(heads * pairs), positions } end
+  )
+end
+
+--- Puts every position's row into a cache of rows, from row `at.x`.
+function kernels.store(spec: { columns: number }): Kernel
+  local columns = spec.columns
+  positive('store', { columns = columns })
+  local element = elementOf(columns)
+  local count = if columns % 4 == 0 then columns // 4 else columns
+  return compute(
+    `store {columns}`,
+    { WorkgroupSize },
+    true,
+    { input = element },
+    { cache = element },
+    function(frame)
+      shader.when(shader.less(frame.id.x, uint(count)), function()
+        local value = frame.pass.input[frame.id.y * uint(count) + frame.id.x]
+        shader.write(frame.pass.cache, (frame.at.x + frame.id.y) * uint(count) + frame.id.x, value)
+      end)
+    end,
+    function(positions) return { groups(count), positions } end
+  )
+end
+
+--- How well each head's query at each position matches the keys a cache of `capacity` rows holds
+--- up to that position, which is `at.x` + position: their dot product over the root of
+--- `dimensions`. Heads share the keys of `sharing` heads, `heads` / `sharing` to a row.
+function kernels.scores(spec: Attention): Kernel
+  local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
+  positive('scores', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity })
+  positive('scores', { ['dimensions over 4'] = dimensions / 4 })
+  local width = dimensions // 4
+  return compute(
+    `scores {heads}/{sharing}x{dimensions} of {capacity}`,
+    { WorkgroupSize },
+    true,
+    { query = shader.vec4, keys = shader.vec4 },
+    { scores = shader.float },
+    function(frame)
+      local query, keys = frame.pass.query, frame.pass.keys
+      local row, head, position = frame.id.x, frame.id.y, frame.id.z
+      local seen = shader.lessEqual(row, frame.at.x + position)
+      shader.when(shader.logicalAnd(seen, shader.less(row, uint(capacity))), function()
+        local asked = (position * uint(heads) + head) * uint(width)
+        local held = (row * uint(heads // sharing) + head / uint(sharing)) * uint(width)
+        local sum = shader.var(0)
+        each(width, function(index)
+          sum:set(sum.value + shader.dot(query[asked + index], keys[held + index]))
+        end)
+
+        local place = (position * uint(heads) + head) * uint(capacity) + row
+        shader.write(frame.pass.scores, place, sum.value * (1 / math.sqrt(dimensions)))
+      end)
+    end,
+    function(positions, length) return { groups(math.min(length, capacity)), heads, positions } end
+  )
+end
+
+--- Each head's answer at each position: the values a cache holds, each times its probability.
+function kernels.mix(spec: Attention): Kernel
+  local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
+  positive('mix', { heads = heads, ['value heads'] = heads / sharing, capacity = capacity })
+  positive('mix', { ['dimensions over 4'] = dimensions / 4 })
+  local width = dimensions // 4
+  return compute(
+    `mix {heads}/{sharing}x{dimensions} of {capacity}`,
+    { WorkgroupSize },
+    true,
+    { scores = shader.float, values = shader.vec4 },
+    { output = shader.vec4 },
+    function(frame)
+      local scores, values = frame.pass.scores, frame.pass.values
+      local part, head, position = frame.id.x, frame.id.y, frame.id.z
+      shader.when(shader.less(part, uint(width)), function()
+        local count = shader.min(frame.at.x + position + uint(1), uint(capacity))
+        local weights = (position * uint(heads) + head) * uint(capacity)
+        local sum = shader.var(shader.vec4(0, 0, 0, 0))
+        shader.loop(count, function(row)
+          local held = (row * uint(heads // sharing) + head / uint(sharing)) * uint(width)
+          sum:set(sum.value + values[held + part] * scores[weights + row])
+        end)
+
+        shader.write(frame.pass.output, (position * uint(heads) + head) * uint(width) + part, sum.value)
+      end)
+    end,
+    function(positions) return { groups(width), heads, positions } end
+  )
+end
+
+--- Whether (`value`, `index`) comes before (`other`, `beside`): larger, or first of equals.
+local function before(
+  value: ShaderExpr,
+  index: ShaderExpr,
+  other: ShaderExpr,
+  beside: ShaderExpr
+): ShaderExpr
+  local earlier = shader.logicalAnd(shader.equal(value, other), shader.less(index, beside))
+  return shader.logicalOr(shader.greater(value, other), earlier)
+end
+
+local Least = -3.4e38
+local Nowhere = 0xffffffff
+
+--- Keeps the best `count` of what `candidates` gives, in order, in `found` from slot `first`: each
+--- an index and the bits of its value.
+local function keepBest(
+  found: ShaderExpr,
+  first: ShaderExpr,
+  count: number,
+  candidates: ShaderExpr,
+  candidate: (index: ShaderExpr) -> (ShaderExpr, ShaderExpr)
+)
+  each(count, function(slot)
+    shader.write(found, first + slot, shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least))))
+  end)
+
+  shader.loop(candidates, function(number)
+    local index, value = candidate(number)
+    local last = found[first + uint(count - 1)]
+    shader.when(before(value, index, shader.bitcastFloat(last.y), last.x), function()
+      local heldIndex, heldValue = shader.var(index), shader.var(value)
+      each(count, function(slot)
+        local other = found[first + slot]
+        local otherValue = shader.bitcastFloat(other.y)
+        shader.when(before(heldValue.value, heldIndex.value, otherValue, other.x), function()
+          local entry = shader.vec2u(heldIndex.value, shader.bitcastUint(heldValue.value))
+          shader.write(found, first + slot, entry)
+          heldIndex:set(other.x)
+          heldValue:set(otherValue)
+        end)
+      end)
+    end)
+  end)
+end
+
+local ChunkSize = 512
+
+--- The best `count` of each 512 of `total` values, to be merged: `found` holds `count` a chunk.
+function kernels.topChunks(spec: { total: number, count: number }): Kernel
+  local total, count = spec.total, spec.count
+  positive('topChunks', { total = total, count = count })
+  local chunks = math.ceil(total / ChunkSize)
+  return compute(
+    `topChunks {count} of {total}`,
+    { WorkgroupSize },
+    false,
+    { input = shader.float },
+    { found = shader.vec2u },
+    function(frame)
+      local input, chunk = frame.pass.input, frame.id.x
+      shader.when(shader.less(chunk, uint(chunks)), function()
+        local first = chunk * uint(ChunkSize)
+        local length = shader.min(uint(total) - first, uint(ChunkSize))
+        keepBest(frame.pass.found, chunk * uint(count), count, length, function(index)
+          return first + index, input[first + index]
+        end)
+      end)
+    end,
+    function() return { groups(chunks) } end
+  )
+end
+
+--- The best `count` of `total` values, from the best of each chunk: an index and the bits of its
+--- value each, in order, and an index of 4294967295 where there are fewer.
+function kernels.topMerge(spec: { total: number, count: number }): Kernel
+  local total, count = spec.total, spec.count
+  positive('topMerge', { total = total, count = count })
+  local candidates = math.ceil(total / ChunkSize) * count
+  return compute(
+    `topMerge {count} of {total}`,
+    { 1 },
+    false,
+    { found = shader.vec2u },
+    { best = shader.vec2u },
+    function(frame)
+      local found = frame.pass.found
+      keepBest(frame.pass.best, uint(0), count, uint(candidates), function(index)
+        local one = found[index]
+        return one.x, shader.bitcastFloat(one.y)
+      end)
+    end,
+    function() return { 1 } end
+  )
+end
+
+--- How many entries `topChunks` writes.
+function kernels.topCandidates(total: number, count: number): number
+  return math.ceil(total / ChunkSize) * count
+end
+
+return table.freeze(kernels)

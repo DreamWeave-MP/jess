@@ -1,0 +1,111 @@
+--!strict
+-- @jess/tensor's parts that need no GPU: its formats' sizes, and its references held to numbers
+-- worked out by hand. The kernels' own cases are gpu.jsl.
+local formats = require '../../src/tensor/formats'
+local oracle = require '../../src/tensor/oracle'
+local tensor = require '@jess/tensor'
+local test = require '@jess/test'
+local expect = test.expect
+local suite = test.new()
+
+local One = 0x3c00
+
+local function block(format: string, scales: { number }): buffer
+  local bytes = buffer.create(oracle.bytes(format, formats.of(format).elements))
+  for _, offset in scales do
+    buffer.writeu16(bytes, offset, One)
+  end
+
+  return bytes
+end
+
+suite.describe('@jess/tensor', function()
+  suite.it('knows how many bytes each format takes', function()
+    local sizes: { [string]: number } = {
+      f32 = 4096,
+      f16 = 2048,
+      q8_0 = 1088,
+      q4_0 = 576,
+      q4_K = 576,
+      q6_K = 840,
+    }
+
+    for format, size in sizes do
+      expect(tensor.bytes(format, { 4, 256 })).toBe(size)
+      expect(oracle.bytes(format, 1024)).toBe(size)
+    end
+
+    expect(function() formats.of('q9') end).toThrow('no format is called q9: there are f16, f32, q4_0')
+    expect(function() tensor.bytes('q4_0', { 2, 48 }) end).toThrow('48 elements aren\'t whole q4_0 blocks of 32')
+    expect(function() tensor.bytes('f32', { 2, 0 }) end).toThrow('a shape is whole numbers of at least 1, not 2×0')
+  end)
+
+  suite.it('reads a half as a float', function()
+    local bytes = buffer.create(2)
+    local halves: { { number } } = {
+      { 0x3c00, 1 },
+      { 0xc000, -2 },
+      { 0x0001, 2 ^ -24 },
+      { 0x03ff, 1023 * 2 ^ -24 },
+      { 0x7bff, 65504 },
+      { 0x7c00, math.huge },
+    }
+
+    for _, pair in halves do
+      buffer.writeu16(bytes, 0, pair[1])
+      expect((oracle.element('f16', bytes, 0, 0))).toBe(pair[2])
+    end
+  end)
+
+  suite.it('reads each packed format where its layout puts an element', function()
+    local q8 = block('q8_0', { 0 })
+    buffer.writei8(q8, 2 + 31, -7)
+    expect((oracle.element('q8_0', q8, 0, 31))).toBe(-7)
+
+    -- Low nibbles are the first half of a block, and high ones the second; both less 8.
+    local q4 = block('q4_0', { 0 })
+    buffer.writeu8(q4, 2 + 3, 0xf1)
+    expect((oracle.element('q4_0', q4, 0, 3))).toBe(-7)
+    expect((oracle.element('q4_0', q4, 0, 19))).toBe(7)
+
+    -- Group 5's scale is 0x2a: 0xa in the low bits of byte 9, and 2 at the top of byte 1. Its
+    -- minimum is 0x1b: 0xb in the high bits of byte 9, and 1 at the top of byte 5.
+    local q4K = block('q4_K', { 0, 2 })
+    buffer.writeu8(q4K, 4 + 9, 0xba)
+    buffer.writeu8(q4K, 4 + 1, 0x80)
+    buffer.writeu8(q4K, 4 + 5, 0x40)
+    buffer.writeu8(q4K, 16 + 64 + 4, 0x30)
+    expect((oracle.element('q4_K', q4K, 0, 5 * 32 + 4))).toBe(0x2a * 3 - 0x1b)
+
+    -- Element 128 + 32 * 3 + 5: the second part's last quarter, high nibble and top two bits.
+    local q6K = block('q6_K', { 208 })
+    buffer.writeu8(q6K, 64 + 32 + 5, 0x90)
+    buffer.writeu8(q6K, 128 + 32 + 5, 0xc0)
+    buffer.writei8(q6K, 192 + 14, -3)
+    expect((oracle.element('q6_K', q6K, 0, 128 + 96 + 5))).toBe(-3 * (9 + 48 - 32))
+  end)
+
+  suite.it('has references that agree with arithmetic', function()
+    local halfRoot = oracle.rmsNorm({ 3, 4 }, 2, 0, { 1, 2 })
+    expect(halfRoot[2] / halfRoot[1]).toBeCloseTo(8 / 3, 1e-12)
+    expect(oracle.layerNorm({ 1, 3 }, 2, 0, { 1, 1 }, { 10, 10 })).toEqual { 9, 11 }
+    local even = oracle.softmax { 2, 2, 2, 2 }
+    expect(even).toEqual { 0.25, 0.25, 0.25, 0.25 }
+    expect(oracle.rotate({ 1, 0, 1, 0 }, 0, 10000, false)).toEqual { 1, 0, 1, 0 }
+    local turned = oracle.rotate({ 1, 0 }, math.pi / 2, 10000, false)
+    expect(turned[2]).toBeCloseTo(1, 1e-12)
+    expect(oracle.attend({ 0, 0 }, { { 1, 2 }, { 3, 4 } }, { { 2, 0 }, { 4, 8 } })).toEqual { 3, 4 }
+    expect(oracle.top({ 1, 5, 5, 2 }, 3)).toEqual { 1, 2, 3 }
+    expect(oracle.chain({ { 'add', 2 }, { 'scale', 3 } }, { 1, 2 })).toBe(9)
+  end)
+
+  suite.it('makes the turns of each position', function()
+    local turns = tensor.turns(2, 4, 100)
+    expect(buffer.readf32(turns, 0)).toBe(1)
+    expect(buffer.readf32(turns, 4)).toBe(0)
+    expect(buffer.readf32(turns, 16)).toBeCloseTo(math.cos(1), 1e-7)
+    expect(buffer.readf32(turns, 28)).toBeCloseTo(math.sin(0.1), 1e-7)
+  end)
+end)
+
+return suite

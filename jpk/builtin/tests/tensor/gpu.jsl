@@ -1,0 +1,609 @@
+--!strict
+-- @jess/tensor's kernels on a GPU, each held to its reference over a sweep of shapes. Run by
+-- jess's own tests (tests/lua/tensor.rs), which skip it on a machine with no GPU.
+--
+-- A result may differ from the reference by what rounding allows whatever order it sums in. `Unit`
+-- is a float's spacing at 1, the most one operation is off by (WGSL doesn't say how it rounds); a
+-- sum of n products is off by at most about n of them times the sum of the products' sizes.
+local oracle = require '../../src/tensor/oracle'
+local tensor = require '@jess/tensor'
+local test = require '@jess/test'
+local expect = test.expect
+local suite = test.new()
+
+local Unit = 2 ^ -23
+
+local device = jess.gpu.device()
+local engine = tensor.engine(device)
+-- One dispatch can't read and write one buffer, so each tensor gets a buffer of its own.
+local arena = engine:arena(16)
+
+local function floats(values: { number }): buffer
+  local bytes = buffer.create(#values * 4)
+  for index, value in values do
+    buffer.writef32(bytes, (index - 1) * 4, value)
+  end
+
+  return bytes
+end
+
+--- `count` floats between -`size` and `size`, as a float holds them.
+local function random(count: number, size: number): { number }
+  local bytes = buffer.create(4)
+  local values = table.create(count, 0)
+  for index = 1, count do
+    buffer.writef32(bytes, 0, (math.random() * 2 - 1) * size)
+    values[index] = buffer.readf32(bytes, 0)
+  end
+
+  return values
+end
+
+--- `values` as floats hold them.
+local function exactly(values: { number }): { number }
+  local bytes = floats(values)
+  local held = table.create(#values, 0)
+  for index in values do
+    held[index] = buffer.readf32(bytes, (index - 1) * 4)
+  end
+
+  return held
+end
+
+--- A tensor of `values`, or of `count` zeros.
+local function held(values: { number }?, count: number?): tensor.Tensor
+  local size = count or #assert(values)
+  local made = arena:tensor('f32', { size })
+  made.buffer:write(made.offset, if values then floats(values) else buffer.create(size * 4))
+  return made
+end
+
+local function read(from: tensor.Tensor, count: number): { number }
+  local bytes = from.buffer:read(from.offset, count * 4)
+  local values = table.create(count, 0)
+  for index = 1, count do
+    values[index] = buffer.readf32(bytes, (index - 1) * 4)
+  end
+
+  return values
+end
+
+--- Checks `got` against `expected`, each within its bound, and says where the first isn't.
+local function within(name: string, got: { number }, expected: { number }, bound: (index: number) -> number)
+  expect(#got).toBe(#expected)
+  for index, value in expected do
+    local allowed = bound(index)
+    if not (math.abs(got[index] - value) <= allowed) then
+      error(`{name}: element {index} is {got[index]}, not {value} within {allowed}`)
+    end
+  end
+end
+
+--- Where each half-precision float of a block is.
+local Halves: { [string]: { number } } = {
+  f16 = { 0 },
+  q8_0 = { 0 },
+  q4_0 = { 0 },
+  q4_K = { 0, 2 },
+  q6_K = { 208 },
+}
+
+--- `count` elements of `format` at byte `offset`, every bit random but a half's exponent, which
+--- stops at 4: some are 0 and some subnormal. `padding` bytes of ones follow.
+local function weights(format: string, count: number, offset: number): buffer
+  local size = oracle.bytes(format, count)
+  local bytes = buffer.create(math.ceil((offset + size + 4) / 16) * 16)
+  for index = 0, buffer.len(bytes) - 1 do
+    buffer.writeu8(bytes, index, math.random(0, 255))
+  end
+
+  if format == 'f32' then
+    buffer.copy(bytes, offset, floats(random(count, 2)))
+    return bytes
+  end
+
+  local halves = tensor.formats.halves(tensor.formats.of(format), tensor.formats.of(format).elements)
+  for base = offset, offset + size - 1, halves * 2 do
+    for _, half in Halves[format] do
+      buffer.writeu16(bytes, base + half, math.random(0, 1) * 0x8000 + math.random(0, 0x4400))
+    end
+  end
+
+  return bytes
+end
+
+local function loaded(bytes: buffer): GpuBuffer
+  local target = device:buffer(buffer.len(bytes), 'storage')
+  target:write(0, bytes)
+  return target
+end
+
+type Shape = { format: string, rows: number, columns: number }
+
+local Shapes: { Shape } = {
+  { format = 'f32', rows = 1, columns = 1 },
+  { format = 'f32', rows = 5, columns = 7 },
+  { format = 'f32', rows = 64, columns = 64 },
+  { format = 'f32', rows = 65, columns = 12 },
+  { format = 'f16', rows = 1, columns = 1 },
+  { format = 'f16', rows = 5, columns = 7 },
+  { format = 'f16', rows = 130, columns = 10 },
+  { format = 'f16', rows = 3, columns = 8 },
+  { format = 'q8_0', rows = 1, columns = 32 },
+  { format = 'q8_0', rows = 67, columns = 96 },
+  { format = 'q8_0', rows = 4, columns = 64 },
+  { format = 'q4_0', rows = 1, columns = 32 },
+  { format = 'q4_0', rows = 67, columns = 96 },
+  { format = 'q4_0', rows = 4, columns = 64 },
+  { format = 'q4_K', rows = 1, columns = 256 },
+  { format = 'q4_K', rows = 66, columns = 512 },
+  { format = 'q6_K', rows = 1, columns = 256 },
+  { format = 'q6_K', rows = 3, columns = 768 },
+  { format = 'q6_K', rows = 65, columns = 512 },
+}
+
+local function described(shape: Shape): string return `{shape.format} {shape.rows}×{shape.columns}` end
+
+--- The byte offsets a tensor of `format` may start at, word and half-word.
+local function starts(format: string): { number }
+  return if format == 'f32' then { 0, 4 } else { 0, 2, 4, 6 }
+end
+
+suite.describe('@jess/tensor on a GPU', function()
+  math.randomseed(20261202)
+
+  for _, shape in Shapes do
+    suite.it(`multiplies {described(shape)}`, function()
+      for _, start in starts(shape.format) do
+        local positions = 3
+        local bytes = weights(shape.format, shape.rows * shape.columns, start)
+        local input = random(positions * shape.columns, 1)
+        local expected, sizes =
+          oracle.multiply(shape.format, bytes, start, shape.rows, shape.columns, input)
+        local output = held(nil, positions * shape.rows)
+        local matrix = tensor.view(loaded(bytes), start, shape.format, { shape.rows, shape.columns })
+        local window = tensor.windows(device, matrix)[1]
+        local kernel = tensor.kernels.multiply({
+          packed = device.packedHalves and start < 4,
+          format = shape.format,
+          rows = shape.rows,
+          columns = shape.columns,
+          phase = window.phase,
+        })
+
+        local bound = engine:bind(kernel, { input = held(input), weights = window.range, output = output })
+        bound:at { window.word, 0 }
+        bound:run(positions)
+        within(`{described(shape)} at {start}`, read(output, #expected), expected, function(index)
+          return (shape.columns + 8) * Unit * sizes[index]
+        end)
+      end
+    end)
+
+    suite.it(`looks up rows of {described(shape)}`, function()
+      for _, start in starts(shape.format) do
+        local bytes = weights(shape.format, shape.rows * shape.columns, start)
+        local indices: { number } = { shape.rows - 1, 0, shape.rows // 2 }
+        local words = buffer.create(16)
+        for position, index in indices do
+          buffer.writeu32(words, (position - 1) * 4, index)
+        end
+
+        local expected = oracle.lookup(shape.format, bytes, start, shape.columns, indices)
+        local output = held(nil, #expected)
+        local matrix = tensor.view(loaded(bytes), start, shape.format, { shape.rows, shape.columns })
+        local window = tensor.windows(device, matrix)[1]
+        local kernel = tensor.kernels.lookup({
+          packed = device.packedHalves and start < 4,
+          format = shape.format,
+          rows = shape.rows,
+          columns = shape.columns,
+          phase = window.phase,
+        })
+
+        local bound = engine:bind(kernel, {
+          indices = loaded(words),
+          weights = window.range,
+          output = output,
+        })
+
+        bound:at { window.word, 0 }
+        bound:run(#indices)
+        within(`{described(shape)} at {start}`, read(output, #expected), expected, function(index)
+          local row, column = indices[(index - 1) // shape.columns + 1], (index - 1) % shape.columns
+          local _, made = oracle.element(shape.format, bytes, start, row * shape.columns + column)
+          return 4 * Unit * made
+        end)
+      end
+    end)
+  end
+
+  suite.it('unpacks exactly where a float holds every step', function()
+    for _, format in { 'q8_0', 'q4_0', 'q4_K', 'q6_K' } do
+      local columns = 256
+      local bytes = weights(format, columns, 2)
+      local halves = tensor.formats.halves(tensor.formats.of(format), columns)
+      local size = tensor.formats.of(format).halves * 2
+      for base = 2, halves * 2, size do
+        for _, half in Halves[format] do
+          -- A power of two from 2^-14 to 2^15.
+          buffer.writeu16(bytes, base + half, math.random(1, 30) * 1024)
+        end
+      end
+
+      for _, packed in { false, device.packedHalves } do
+        local output = held(nil, columns)
+        local matrix = tensor.view(loaded(bytes), 2, format, { 1, columns })
+        local window = tensor.windows(device, matrix)[1]
+        local kernel = tensor.kernels.lookup {
+          packed = packed,
+          format = format,
+          rows = 1,
+          columns = columns,
+          phase = window.phase,
+        }
+
+        local bound = engine:bind(kernel, {
+          indices = loaded(buffer.create(16)),
+          weights = window.range,
+          output = output,
+        })
+
+        bound:at { window.word, 0 }
+        bound:run(1)
+        local got = read(output, columns)
+        for column, value in got do
+          -- A q4_K element is a difference of two, rounded to a float once.
+          local exact = (oracle.element(format, bytes, 2, column - 1))
+          local rounded = buffer.create(4)
+          buffer.writef32(rounded, 0, exact)
+          expect(value).toBe(buffer.readf32(rounded, 0))
+        end
+      end
+    end
+  end)
+
+  suite.it('reads a matrix through windows smaller than it', function()
+    for _, shape in Shapes do
+      local start = if shape.format == 'f32' then 4 else 2
+      local bytes = weights(shape.format, shape.rows * shape.columns, start)
+      local stride = oracle.bytes(shape.format, shape.columns)
+      local matrix = tensor.view(loaded(bytes), start, shape.format, { shape.rows, shape.columns })
+      -- Room for a row or a few past the aligned start.
+      local windows = tensor.windows(device, matrix, stride * 2 + device.limits.storageOffsetAlignment)
+      expect(#windows >= shape.rows // (3 + device.limits.storageOffsetAlignment // stride)).toBe(true)
+      local positions = 2
+      local input = random(positions * shape.columns, 1)
+      local expected, sizes =
+        oracle.multiply(shape.format, bytes, start, shape.rows, shape.columns, input)
+      local output, source, rows = held(nil, #expected), held(input), 0
+      local looked = held(nil, shape.columns)
+      local words = buffer.create(16)
+      buffer.writeu32(words, 0, shape.rows - 1)
+      local indices = loaded(words)
+      for _, window in windows do
+        expect(window.first).toBe(rows)
+        rows += window.rows
+        local multiply = engine:bind(
+          tensor.kernels.multiply({
+            packed = device.packedHalves,
+            format = shape.format,
+            rows = window.rows,
+            columns = shape.columns,
+            total = shape.rows,
+            phase = window.phase,
+          }),
+          { input = source, weights = window.range, output = output }
+        )
+
+        multiply:at { window.word, window.first }
+        multiply:run(positions)
+      end
+
+      -- Last to first: a window that wrote rows past its own would undo the one before it.
+      for index = #windows, 1, -1 do
+        local window = windows[index]
+        local lookup = engine:bind(
+          tensor.kernels.lookup({
+            packed = device.packedHalves,
+            format = shape.format,
+            rows = window.rows,
+            columns = shape.columns,
+            phase = window.phase,
+          }),
+          { indices = indices, weights = window.range, output = looked }
+        )
+
+        lookup:at { window.word, window.first }
+        lookup:run(1)
+      end
+
+      expect(rows).toBe(shape.rows)
+      within(described(shape), read(output, #expected), expected, function(index)
+        return (shape.columns + 8) * Unit * sizes[index]
+      end)
+
+      local row = oracle.lookup(shape.format, bytes, start, shape.columns, { shape.rows - 1 })
+      within(described(shape), read(looked, shape.columns), row, function(index)
+        local _, made =
+          oracle.element(shape.format, bytes, start, (shape.rows - 1) * shape.columns + index - 1)
+        return 4 * Unit * made
+      end)
+    end
+  end)
+
+  for _, columns in { 1, 3, 4, 63, 64, 100 } do
+    suite.it(`chains steps over {columns}`, function()
+      local chains: { { { number | string } } } = {
+        { { 'add', 2 } },
+        { { 'subtract', 2 }, { 'multiply', 3 }, { 'scale', 0.25 } },
+        { { 'relu' } },
+        { { 'silu' }, { 'multiply', 2 } },
+        { { 'sigmoid' } },
+        { { 'tanh' } },
+        { { 'gelu' }, { 'add', 3 }, { 'add', 1 } },
+      }
+
+      local inputs = { random(columns * 2, 6), random(columns * 2, 2), random(columns * 2, 2) }
+      for _, steps in chains do
+        local kernel = tensor.kernels.chain({ columns = columns, inputs = 3, steps = steps })
+        local output = held(nil, columns * 2)
+        local bound = engine:bind(kernel, {
+          input1 = held(inputs[1]),
+          input2 = held(inputs[2]),
+          input3 = held(inputs[3]),
+          output = output,
+        })
+
+        bound:run(2)
+        local expected, sizes: { number } = {}, {}
+        for index in inputs[1] do
+          local values = { inputs[1][index], inputs[2][index], inputs[3][index] }
+          expected[index] = oracle.chain(steps, values)
+          sizes[index] = 1 + math.abs(values[1]) + math.abs(values[2]) + math.abs(values[3])
+        end
+
+        -- An exponential of x is off by up to 3 + 2|x| of its own spacings.
+        within(kernel.key, read(output, columns * 2), expected, function(index)
+          return 4 * Unit * sizes[index] ^ 2
+        end)
+      end
+    end)
+
+    suite.it(`normalizes {columns}`, function()
+      local input, weight, bias = random(columns * 2, 3), random(columns, 2), random(columns, 2)
+      for _, center in { false, true } do
+        local kernel = tensor.kernels.norm({ columns = columns, epsilon = 1e-2, center = center })
+        local output = held(nil, columns * 2)
+        local buffers: { [string]: tensor.Bindable } = {
+          input = held(input),
+          weight = held(weight),
+          output = output,
+        }
+
+        if center then
+          buffers.bias = held(bias)
+        end
+
+        engine:bind(kernel, buffers):run(2)
+        local expected = if center
+          then oracle.layerNorm(input, columns, 1e-2, weight, bias)
+          else oracle.rmsNorm(input, columns, 1e-2, weight)
+        -- Off by the rounding of a sum of them, over the least a root can be; a value is at most 3.
+        local spread = (columns + 16) * Unit
+        within(kernel.key, read(output, columns * 2), expected, function(index)
+          local given = weight[(index - 1) % columns + 1]
+          return if center
+            then spread * (30 * math.abs(given) + math.abs(expected[index]) + 4)
+            else spread * math.abs(expected[index])
+        end)
+      end
+    end)
+
+    suite.it(`makes probabilities of {columns}`, function()
+      local input = random(columns * 2, 5)
+      -- A row whose exponentials a float can't hold.
+      for index = columns + 1, columns * 2 do
+        input[index] += 200
+      end
+
+      input = exactly(input)
+      local values = held(input)
+      engine:bind(tensor.kernels.softmax({ columns = columns }), { values = values }):run(2)
+      local expected = oracle.softmax(table.move(input, 1, columns, 1, {}))
+      local second = oracle.softmax(table.move(input, columns + 1, columns * 2, 1, {}))
+      table.move(second, 1, columns, columns + 1, expected)
+      within(`softmax {columns}`, read(values, columns * 2), expected, function(index)
+        return (columns + 32) * Unit * expected[index]
+      end)
+    end)
+  end
+
+  for _, halves in { false, true } do
+    suite.it(`turns rows to their positions, {if halves then 'by halves' else 'by neighbors'}`, function()
+      for _, dimensions in { 2, 6, 64 } do
+        local heads, first, positions, base = 3, 5, 4, 10000
+        local input = random(heads * dimensions * positions, 1)
+        local output = held(nil, #input)
+        local kernel = tensor.kernels.rotate({ heads = heads, dimensions = dimensions, halves = halves })
+        local bound = engine:bind(kernel, {
+          input = held(input),
+          turns = loaded(tensor.turns(first + positions, dimensions, base)),
+          output = output,
+        })
+
+        bound:at { first }
+        bound:run(positions)
+        local expected: { number } = {}
+        for row = 0, heads * positions - 1 do
+          local values = table.move(input, row * dimensions + 1, (row + 1) * dimensions, 1, {})
+          local turned = oracle.rotate(values, first + row // heads, base, halves)
+          table.move(turned, 1, dimensions, #expected + 1, expected)
+        end
+
+        within(kernel.key, read(output, #input), expected, function() return 8 * Unit end)
+      end
+    end)
+  end
+
+  suite.it('attends over a cache it fills, one position or many at a time', function()
+    local heads, sharing, dimensions, capacity = 4, 2, 8, 70
+    local shape = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
+    local shared = heads // sharing
+    local rowsHeld = capacity * shared * dimensions
+    local keys, values = held(nil, rowsHeld), held(nil, rowsHeld)
+    local rows: { { number } }, answers: { { number } } = {}, {}
+    local position = 0
+    for _, positions in { 1, 3, 1, 60, 5 } do
+      local key = random(positions * shared * dimensions, 2)
+      local value = random(positions * shared * dimensions, 2)
+      local query = random(positions * heads * dimensions, 2)
+      for row = 0, positions * shared - 1 do
+        table.insert(rows, table.move(key, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
+        table.insert(answers, table.move(value, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
+      end
+
+      local store = tensor.kernels.store({ columns = shared * dimensions })
+      for _, pair in { { held(key), keys }, { held(value), values } } do
+        local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
+        bound:at { position }
+        bound:run(positions)
+      end
+
+      local scores, output = held(nil, positions * heads * capacity), held(nil, #query)
+      local steps = {
+        engine:bind(tensor.kernels.scores(shape), { query = held(query), keys = keys, scores = scores }),
+        engine:bind(
+          tensor.kernels.softmax({ columns = capacity, heads = heads, causal = true }),
+          { values = scores }
+        ),
+        engine:bind(tensor.kernels.mix(shape), { scores = scores, values = values, output = output }),
+      }
+
+      for _, bound in steps do
+        bound:at { position }
+        bound:run(positions, position + positions)
+      end
+
+      local expected: { number } = {}
+      for row = 0, positions * heads - 1 do
+        local seen, group = position + row // heads + 1, row % heads // sharing
+        local asked = table.move(query, row * dimensions + 1, (row + 1) * dimensions, 1, {})
+        local known, told: { { number } } = {}, {}
+        for index = 0, seen - 1 do
+          known[index + 1] = rows[index * shared + group + 1]
+          told[index + 1] = answers[index * shared + group + 1]
+        end
+
+        table.move(oracle.attend(asked, known, told), 1, dimensions, #expected + 1, expected)
+      end
+
+      -- A score is at most 4·8/√8, so each is off by 16 of its spacings, and a probability by that
+      -- twice over, its exponential, and the sum of as many as there are; a value is at most 2.
+      within(`attention at {position}`, read(output, #query), expected, function()
+        return (2 * 16 * 12 + 2 * capacity + 64) * Unit * 2
+      end)
+
+      position += positions
+    end
+  end)
+
+  suite.it('finds the largest, in order, the first of equals first', function()
+    for _, case in { { 1, 1 }, { 7, 3 }, { 512, 8 }, { 513, 4 }, { 3000, 40 }, { 3, 8 } } do
+      local total, count = case[1], case[2]
+      local input = random(total, 100)
+      for index = 1, total, 5 do
+        input[index] = math.ceil(input[index] / 25) * 25
+      end
+
+      -- All below 0, so nothing past the end could be among the largest.
+      for index, value in input do
+        input[index] = value - 200
+      end
+
+      input = exactly(input)
+
+      local found = arena:tensor('u32', { tensor.kernels.topCandidates(total, count) * 2 })
+      local best = arena:tensor('u32', { count * 2 })
+      local shape = { total = total, count = count }
+      engine:bind(tensor.kernels.topChunks(shape), { input = held(input), found = found }):run(1)
+      engine:bind(tensor.kernels.topMerge(shape), { found = found, best = best }):run(1)
+      local bytes = best.buffer:read(best.offset, count * 8)
+      local expected = oracle.top(input, count)
+      for slot = 1, count do
+        local index = buffer.readu32(bytes, (slot - 1) * 8)
+        expect(index).toBe(expected[slot] or 0xffffffff)
+        if expected[slot] then
+          expect(buffer.readf32(bytes, (slot - 1) * 8 + 4)).toBe(input[index + 1])
+        end
+      end
+    end
+  end)
+
+  suite.it('makes nothing the second time a kernel runs', function()
+    local bytes = weights('q4_K', 1024, 0)
+    local kernel = tensor.kernels.multiply {
+      packed = device.packedHalves,
+      format = 'q4_K',
+      rows = 4,
+      columns = 256,
+    }
+
+    local output = held(nil, 4)
+    local bound = engine:bind(kernel, {
+      input = held(random(256, 1)),
+      weights = loaded(bytes),
+      output = output,
+    })
+
+    bound:at { 0, 0 }
+    bound:run(1)
+    local first, made = read(output, 4), device.made
+    for _ = 1, 3 do
+      local again = tensor.kernels.multiply {
+        packed = device.packedHalves,
+        format = 'q4_K',
+        rows = 4,
+        columns = 256,
+      }
+
+      expect(again.key).toBe(kernel.key)
+      expect(engine:pipeline(again) == engine:pipeline(kernel)).toBe(true)
+      bound:at { 0, 0 }
+      bound:run(1)
+    end
+
+    expect(device.made).toEqual(made)
+    expect(read(output, 4)).toEqual(first)
+  end)
+
+  suite.it('runs nothing over no positions', function()
+    local output = held({ 5, 6, 7, 8 })
+    local kernel = tensor.kernels.chain({ columns = 4, inputs = 1, steps = { { 'scale', 2 } } })
+    engine:bind(kernel, { input1 = held { 1, 2, 3, 4 }, output = output }):run(0)
+    expect(read(output, 4)).toEqual { 5, 6, 7, 8 }
+  end)
+
+  suite.it('refuses shapes that hold nothing and weights that end inside a block', function()
+    expect(function()
+      tensor.kernels.multiply({ packed = false, format = 'f32', rows = 0, columns = 4 })
+    end).toThrow('multiply\'s rows is a whole number of at least 1, not 0')
+
+    expect(function()
+      tensor.kernels.multiply({ packed = false, format = 'q4_K', rows = 4, columns = 128 })
+    end).toThrow('128 elements aren\'t whole q4_K blocks of 256')
+
+    expect(function()
+      tensor.kernels.chain({ columns = 4, inputs = 1, steps = { { 'spin' } } })
+    end).toThrow('no step is called spin')
+
+    expect(function()
+      engine:bind(tensor.kernels.store({ columns = 4 }), { input = held { 1, 2, 3, 4 } })
+    end).toThrow('binds cache, which isn\'t given')
+
+    local small = held { 1, 2, 3, 4 }
+    expect(function() tensor.view(small.buffer, 1, 'f16', { 1, 1 }) end).toThrow('aren\'t a multiple of 2')
+  end)
+end)
+
+return suite

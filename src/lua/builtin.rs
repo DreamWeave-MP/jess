@@ -72,6 +72,19 @@ pub const FILES: &[(&str, &str)] = &[
     ("src/style/init.jsl", include_str!("../../jpk/builtin/src/style/init.jsl")),
     ("src/style/rules.jsl", include_str!("../../jpk/builtin/src/style/rules.jsl")),
     (
+        "src/tensor/formats.jsl",
+        include_str!("../../jpk/builtin/src/tensor/formats.jsl"),
+    ),
+    ("src/tensor/init.jsl", include_str!("../../jpk/builtin/src/tensor/init.jsl")),
+    (
+        "src/tensor/kernels.jsl",
+        include_str!("../../jpk/builtin/src/tensor/kernels.jsl"),
+    ),
+    (
+        "src/tensor/oracle.jsl",
+        include_str!("../../jpk/builtin/src/tensor/oracle.jsl"),
+    ),
+    (
         "src/websocket/init.jsl",
         include_str!("../../jpk/builtin/src/websocket/init.jsl"),
     ),
@@ -113,6 +126,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("tests/render/run.jsl", include_str!("../../jpk/builtin/tests/render/run.jsl")),
     ("tests/sse/run.jsl", include_str!("../../jpk/builtin/tests/sse/run.jsl")),
     ("tests/style/run.jsl", include_str!("../../jpk/builtin/tests/style/run.jsl")),
+    ("tests/tensor/gpu.jsl", include_str!("../../jpk/builtin/tests/tensor/gpu.jsl")),
+    ("tests/tensor/run.jsl", include_str!("../../jpk/builtin/tests/tensor/run.jsl")),
 ];
 
 /// What `require` needs from the manifest: the version, for chunk names, and the modules.

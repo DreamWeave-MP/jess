@@ -1,0 +1,202 @@
+--!strict
+-- @jess/tensor's number formats: how many elements a block holds, how many bytes it takes, and
+-- how a shader reads one. The packed layouts are GGUF's, as ggml-quants.c of llama.cpp reads them
+-- (dequantize_row_* and get_scale_min_k4, at commit ee46715).
+--
+-- A block starts on a word or two bytes past one, so everything here counts in halves of a word.
+local shader = jess.shader
+
+export type Format = {
+  name: string,
+  --- Elements a block holds, and the halves of a word it takes.
+  elements: number,
+  halves: number,
+  --- Whether a number is one whole word, as activations are.
+  whole: boolean,
+}
+
+--- Part of a block: `values` are whole numbers, four to a vector in element order. Each stands for
+--- `scale * value - offset`, without `offset` for `scale * value`.
+export type Group = { scale: ShaderExpr?, offset: ShaderExpr?, values: { ShaderExpr } }
+
+--- Reads the weights of one row: `word(half)` is the word that starts at that half of the block,
+--- and `half(half)` the 16 bits there, low in a `UInt`.
+export type Reader = { word: (half: number) -> ShaderExpr, half: (half: number) -> ShaderExpr }
+
+local Formats: { [string]: Format } = {
+  f32 = { name = 'f32', elements = 1, halves = 2, whole = true },
+  u32 = { name = 'u32', elements = 1, halves = 2, whole = true },
+  f16 = { name = 'f16', elements = 1, halves = 1, whole = false },
+  q8_0 = { name = 'q8_0', elements = 32, halves = 17, whole = false },
+  q4_0 = { name = 'q4_0', elements = 32, halves = 9, whole = false },
+  q4_K = { name = 'q4_K', elements = 256, halves = 72, whole = false },
+  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false },
+}
+
+local formats = {}
+
+--- The format called `name`.
+function formats.of(name: string): Format
+  local format = Formats[name]
+  if not format then
+    local names: { string } = {}
+    for known in Formats do
+      table.insert(names, known)
+    end
+
+    table.sort(names)
+    error(`@jess/tensor: no format is called {name}: there are {table.concat(names, ', ')}`)
+  end
+
+  return format
+end
+
+--- How many halves of a word `count` elements take.
+function formats.halves(format: Format, count: number): number
+  if count % format.elements ~= 0 then
+    error(`@jess/tensor: {count} elements aren't whole {format.name} blocks of {format.elements}`)
+  end
+
+  return count // format.elements * format.halves
+end
+
+local function uint(value: number): ShaderExpr return shader.uint(value) end
+
+--- A half-precision float from the 16 bits low in `bits`, exactly, on any device.
+local function portableHalf(bits: ShaderExpr): ShaderExpr
+  local sign = shader.shiftLeft(shader.bitAnd(bits, uint(0x8000)), uint(16))
+  local exponent = shader.bitAnd(shader.shiftRight(bits, uint(10)), uint(31))
+  local mantissa = shader.bitAnd(bits, uint(1023))
+  -- A float's exponent is biased by 112 more, and an infinity or a NaN has every bit of it set.
+  local grown = shader.select(shader.equal(exponent, uint(31)), uint(255), exponent + uint(112))
+  local normal = shader.bitOr(shader.shiftLeft(grown, uint(23)), shader.shiftLeft(mantissa, uint(13)))
+  -- A subnormal is a whole number of 2^-24, which a float holds as a normal number.
+  local small = shader.bitcastUint(shader.float(mantissa) * 2 ^ -24)
+  local magnitude = shader.select(shader.equal(exponent, uint(0)), small, normal)
+  return shader.bitcastFloat(shader.bitOr(sign, magnitude))
+end
+
+--- The float the 16 bits low in `bits` are, by the device's own function where it has it.
+function formats.half(bits: ShaderExpr, packed: boolean): ShaderExpr
+  if packed then
+    return shader.unpack2x16float(bits).x
+  end
+
+  return portableHalf(bits)
+end
+
+local function signedBytes(word: ShaderExpr): ShaderExpr return shader.vec4(shader.unpack4xI8(word)) end
+
+local function unsignedBytes(word: ShaderExpr): ShaderExpr return shader.vec4(shader.unpack4xU8(word)) end
+
+local function low(word: ShaderExpr): ShaderExpr return shader.bitAnd(word, uint(0x0f0f0f0f)) end
+
+local function high(word: ShaderExpr): ShaderExpr return low(shader.shiftRight(word, uint(4))) end
+
+local function q8(read: Reader, packed: boolean): { Group }
+  local values: { ShaderExpr } = {}
+  for index = 0, 7 do
+    values[index + 1] = signedBytes(read.word(1 + index * 2))
+  end
+
+  return { { scale = formats.half(read.half(0), packed), values = values } }
+end
+
+local function q4(read: Reader, packed: boolean): { Group }
+  local values: { ShaderExpr } = {}
+  for index = 0, 3 do
+    local word = read.word(1 + index * 2)
+    values[index + 1] = unsignedBytes(low(word)) - 8
+    values[index + 5] = unsignedBytes(high(word)) - 8
+  end
+
+  return { { scale = formats.half(read.half(0), packed), values = values } }
+end
+
+local function q4K(read: Reader, packed: boolean): { Group }
+  local scale, least = formats.half(read.half(0), packed), formats.half(read.half(1), packed)
+  local words = { read.word(2), read.word(4), read.word(6) }
+  -- The six-bit scales and minimums of groups 0 to 3, then of 4 to 7: their low four bits are the
+  -- last four bytes', and their high two the top of the first eight's.
+  local six, two = uint(0x3f3f3f3f), uint(0x30303030)
+  local function upper(word: ShaderExpr): ShaderExpr
+    return shader.bitAnd(shader.shiftRight(word, uint(2)), two)
+  end
+
+  local scales = {
+    unsignedBytes(shader.bitAnd(words[1], six)),
+    unsignedBytes(shader.bitOr(low(words[3]), upper(words[1]))),
+  }
+
+  local leasts = {
+    unsignedBytes(shader.bitAnd(words[2], six)),
+    unsignedBytes(shader.bitOr(high(words[3]), upper(words[2]))),
+  }
+
+  local groups: { Group } = {}
+  for index = 0, 7 do
+    local component = string.sub('xyzw', index % 4 + 1, index % 4 + 1)
+    local values: { ShaderExpr } = {}
+    for part = 0, 7 do
+      local word = read.word(8 + (index // 2 * 8 + part) * 2)
+      values[part + 1] = unsignedBytes(if index % 2 == 0 then low(word) else high(word))
+    end
+
+    groups[index + 1] = {
+      scale = scale * scales[index // 4 + 1][component],
+      offset = least * leasts[index // 4 + 1][component],
+      values = values,
+    }
+  end
+
+  return groups
+end
+
+local function q6K(read: Reader, packed: boolean): { Group }
+  local scale = formats.half(read.half(104), packed)
+  local scales: { ShaderExpr } = {}
+  for index = 0, 3 do
+    scales[index + 1] = signedBytes(read.word(96 + index * 2))
+  end
+
+  local groups: { Group } = {}
+  for index = 0, 15 do
+    -- 128 elements at a time: 64 bytes of low bits, whose low nibbles are its first 64 elements
+    -- and whose high nibbles its last, beside 32 bytes of high bits, two bits for each quarter.
+    local half, quarter, piece = index // 8, index % 8 // 2, index % 2
+    local values: { ShaderExpr } = {}
+    for part = 0, 3 do
+      local bytes = piece * 4 + part
+      local word = read.word((half * 16 + quarter % 2 * 8 + bytes) * 2)
+      local bits = read.word(64 + (half * 8 + bytes) * 2)
+      local top = shader.shiftRight(bits, uint(quarter * 2))
+      local upper = shader.shiftLeft(shader.bitAnd(top, uint(0x03030303)), uint(4))
+      local lower = if quarter < 2 then low(word) else high(word)
+      values[part + 1] = unsignedBytes(shader.bitOr(lower, upper)) - 32
+    end
+
+    local component = string.sub('xyzw', index % 4 + 1, index % 4 + 1)
+    groups[index + 1] = { scale = scale * scales[index // 4 + 1][component], values = values }
+  end
+
+  return groups
+end
+
+local Decoders: { [string]: (Reader, boolean) -> { Group } } = {
+  q8_0 = q8,
+  q4_0 = q4,
+  q4_K = q4K,
+  q6_K = q6K,
+}
+
+--- The elements of one block, in order. `packed` says the device unpacks halves itself.
+function formats.decode(format: Format, read: Reader, packed: boolean): { Group }
+  local decode = Decoders[format.name]
+  if not decode then
+    error(`@jess/tensor: {format.name} has no blocks to decode`)
+  end
+
+  return decode(read, packed)
+end
+
+return table.freeze(formats)
