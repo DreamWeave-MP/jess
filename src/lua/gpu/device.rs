@@ -24,6 +24,8 @@ use crate::lua::{error, push_table};
 pub struct LuaGpuDevice {
     pub(crate) gpu: Arc<Gpu>,
     pub(crate) sets: Arc<DrawSets>,
+    /// Whether the runtime's plan grants reading files: what a load asks outside any domain.
+    pub(crate) reads: bool,
 }
 
 // SAFETY: an `Rc` to plain Rust state; the destructor never touches the Lua API.
@@ -68,9 +70,10 @@ pub struct Opened(Rc<RefCell<Option<LuaGpuDevice>>>);
 impl Opened {
     /// The runtime's device, opened on the first call on the adapter `power` prefers (low power
     /// without one): the domain's, under a domain that shares one, and the runtime's own
-    /// otherwise. Its draw sets are the runtime's either way. Asking an open device for another
+    /// otherwise. Its draw sets are the runtime's either way. `reads` says whether the runtime's
+    /// plan grants reading files. Asking an open device for another
     /// adapter than it was opened on is an error, not a quiet second best.
-    pub fn device(&self, power: Option<Power>) -> l3i::Result<Owned<LuaGpuDevice>> {
+    pub fn device(&self, power: Option<Power>, reads: bool) -> l3i::Result<Owned<LuaGpuDevice>> {
         let mut opened = self.0.borrow_mut();
         if let Some(device) = &*opened {
             return same(device.gpu.as_ref(), power).map(|()| Owned(device.clone()));
@@ -84,6 +87,7 @@ impl Opened {
         let device = LuaGpuDevice {
             gpu,
             sets: Arc::new(DrawSets::new()),
+            reads,
         };
         *opened = Some(device.clone());
         Ok(Owned(device))

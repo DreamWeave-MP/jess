@@ -19,6 +19,7 @@ mod commit;
 mod compute;
 mod draw_set;
 mod live;
+mod load;
 mod pass;
 mod pipeline;
 mod plan;
@@ -41,6 +42,7 @@ pub use commit::{BYTES, CHANGES, Room};
 pub use compute::ComputePipeline;
 pub use draw_set::{DrawRange, DrawSet, DrawSetDesc, DrawSets};
 pub use live::{LiveBytes, LiveCounts};
+pub use load::{CHUNK as LOAD_CHUNK, FileLoad, STAGING as LOAD_STAGING};
 pub use pass::{Draw, IndexFormat, Resolve, Target};
 pub use pipeline::{Blend, ColorState, Cull, DepthBias, DepthState, PipelineState, RenderPipeline, Topology};
 pub(crate) use pipeline::{Group, Slot};
@@ -225,6 +227,8 @@ pub struct Gpu {
     frame: Mutex<()>,
     /// How many commits applied anything.
     commits: AtomicU64,
+    /// The thread that loads files, once one is loaded.
+    loader: Mutex<Option<load::Loader>>,
 }
 
 impl fmt::Debug for Gpu {
@@ -374,6 +378,7 @@ impl Gpu {
             pending: Mutex::default(),
             frame: Mutex::default(),
             commits: AtomicU64::new(0),
+            loader: Mutex::default(),
         })
     }
 
@@ -407,14 +412,7 @@ impl Gpu {
     /// Runs `work` inside error scopes for validation and memory, turning what they catch into a
     /// [`GpuError::Backend`].
     fn checked<T>(&self, work: impl FnOnce() -> T) -> Result<T, GpuError> {
-        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let value = work();
-        let caught = block_on(validation.pop()).or_else(|| block_on(memory.pop()));
-        if let Some(error) = caught {
-            return Err(GpuError::Backend(error.to_string()));
-        }
-        Ok(value)
+        checked_on(&self.device, work)
     }
 
     /// Copies `size` bytes of `source` from `offset` into a buffer the CPU can read, and reads it.
@@ -425,6 +423,18 @@ impl Gpu {
     ) -> Result<Vec<u8>, GpuError> {
         self.read_later(size, None, copy)?.into_bytes()
     }
+}
+
+/// Runs `work` as [`Gpu::checked`] does, on `device`.
+fn checked_on<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, GpuError> {
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let value = work();
+    let caught = block_on(validation.pop()).or_else(|| block_on(memory.pop()));
+    if let Some(error) = caught {
+        return Err(GpuError::Backend(error.to_string()));
+    }
+    Ok(value)
 }
 
 /// What `jess.gpu` calls the API wgpu reaches an adapter through.

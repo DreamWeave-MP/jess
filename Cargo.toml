@@ -68,7 +68,7 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std", "parki
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# Only for restoring SIGPIPE, which Windows lacks.
+# Restoring SIGPIPE, and opening a file to load without waiting on a pipe, which Windows lacks.
 libc = "^0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]

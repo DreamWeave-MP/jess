@@ -696,6 +696,7 @@ declare extern type GpuBuffer with
   size: number
   usage: { GpuBufferUsage }
   function write(self, offset: number, bytes: buffer | string, from: number?, length: number?): ()
+  function writeFile(self, offset: number, path: string, fileOffset: number?, length: number?): GpuLoad
   function read(self, offset: number?, length: number?): buffer
   function readLater(self, offset: number?, length: number?): GpuRead
   __tostring: (self: GpuBuffer) -> string
@@ -710,6 +711,17 @@ declare extern type GpuRead with
   function poll(self): buffer?
   function wait(self): buffer
   __tostring: (self: GpuRead) -> string
+end
+
+--- A file's bytes on their way to the GPU, from `writeFile`: `poll` says whether they are all there
+--- without waiting, `wait` waits until they are, and either raises what went wrong. `loaded` of
+--- `size` bytes have been given to the GPU. `tostring` gives `GpuLoad(4194304 of 8388608 bytes)`.
+declare extern type GpuLoad with
+  size: number
+  loaded: number
+  function poll(self): boolean
+  function wait(self): ()
+  __tostring: (self: GpuLoad) -> string
 end
 
 --- An image on the GPU. `write` replaces every texel of one mip `level` of one `layer` (an array's
@@ -2534,6 +2546,7 @@ A name the table doesn't take is an error listing the ones it does, so `layer = 
 | `size` | Its size in bytes. |
 | `usage` | What it is for, in the order `vertex`, `index`, `uniform`, `storage`, `indirect`. |
 | `write` | Copies `bytes` (or `length` of them from `from`) into the buffer at `offset`, at the next [commit](#commits). |
+| `writeFile` | Starts putting `length` bytes of the file at `path` from `fileOffset` (by default the whole file) into the buffer at `offset`, and returns a [load](#gpuload). It needs `filesystem.read`, and reads the path as `@dream/fs` does. The offset and length are multiples of 4; a range past the end of the file or the buffer, and a path that can't be opened, raise at once. |
 | `read` | Commits pending changes and returns `length` bytes from `offset` as a new `buffer`, waiting for submitted work when the length is nonzero. The offset defaults to zero and the length to the remainder. |
 | `readLater` | Commits pending changes and submits a copy without waiting for GPU completion; the [read](#gpuread) supplies the bytes when ready. |
 
@@ -2604,6 +2617,23 @@ Bytes on their way back from the GPU, from `readLater`. They are what the submit
 | `ready` | Whether the last `poll` or `wait` found them. |
 
 Once there, the same bytes come back every time. `tostring(read)` is `GpuRead(waiting)` or `GpuRead(ready)`.
+
+## GpuLoad
+
+A file's bytes on their way into a buffer, from `GpuBuffer:writeFile`. A thread of the device's reads the file and gives it to the GPU, so the script carries on and its windows keep drawing.
+
+{{ api_symbol(value="GpuLoad") }}
+
+| Member | Does |
+| --- | --- |
+| `poll()` | Whether every byte is there for work submitted from now on. It never waits. A file that couldn't be read, or that ended early, raises. |
+| `wait()` | Waits until every byte is there, or raises as `poll` does. |
+| `size` | How many bytes it loads. |
+| `loaded` | How many of them the GPU has been given. |
+
+- **Memory:** A device loads one file at a time, in the order they were asked for, through two staging buffers of 4 MiB and 4 MiB of the host's memory. Nothing passes through Luau's heap, and `device.room` doesn't change.
+- **Order:** The bytes land as they are read, not at a commit. Work submitted before `poll` gives `true` may see some of them.
+- **Keeping it:** A load nobody holds is abandoned, part of it written. Keep the handle until it finishes.
 
 ## GpuSampler
 
