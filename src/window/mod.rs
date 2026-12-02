@@ -145,6 +145,9 @@ pub struct WindowDesc {
     pub key: Option<String>,
     /// Whether it opens over a whole display, and how.
     pub fullscreen: Fullscreen,
+    /// Whether it asks to open maximized: a window among windows, as large as the window system
+    /// lets one be. The window system may not do it.
+    pub maximized: bool,
 }
 
 /// How much of a display a window takes.
@@ -489,6 +492,7 @@ impl Default for WindowDesc {
             closes: true,
             key: None,
             fullscreen: Fullscreen::Windowed,
+            maximized: false,
         }
     }
 }
@@ -983,7 +987,8 @@ pub fn open(gpu: &Arc<Gpu>, desc: &WindowDesc) -> Result<Window, WindowError> {
         let attributes = WindowAttributes::default()
             .with_title(desc.title.clone())
             .with_inner_size(PhysicalSize::new(desc.width.max(1), desc.height.max(1)))
-            .with_resizable(desc.resizable);
+            .with_resizable(desc.resizable)
+            .with_maximized(desc.maximized);
         let mut handler = Handler {
             windows: &system.windows,
             opening: Some(attributes),
