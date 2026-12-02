@@ -28,12 +28,13 @@ unsafe impl Userdata for LuaGpuWindow {
     const NAME: &'static str = "jess.gpu.Window";
 }
 
-const WINDOW_KEYS: [&str; 9] = [
+const WINDOW_KEYS: [&str; 10] = [
     "closes",
     "format",
     "fullscreen",
     "height",
     "key",
+    "maximized",
     "resizable",
     "title",
     "vsync",
@@ -80,7 +81,7 @@ pub fn monitors(call: &Call<'_>) -> l3i::Result<StackResults> {
 
 const AREA_KEYS: [&str; 4] = ["height", "width", "x", "y"];
 
-/// `jess.gpu.window(device, { title, width, height, resizable, vsync, format })`.
+/// `jess.gpu.window(device, { title, width, height, maximized, resizable, vsync, format })`.
 pub fn open(call: &Call<'_>, device: ValueView<'_>, desc: Option<ValueView<'_>>) -> l3i::Result<Owned<LuaGpuWindow>> {
     const FUNCTION: &str = "jess.gpu.window";
     let Some(device) = receiver::<LuaGpuDevice>(device) else {
@@ -111,6 +112,7 @@ pub fn open(call: &Call<'_>, device: ValueView<'_>, desc: Option<ValueView<'_>>)
             )?;
             wanted.resizable = flag(frame, FUNCTION, &fields, "resizable", true)?;
             wanted.closes = flag(frame, FUNCTION, &fields, "closes", true)?;
+            wanted.maximized = flag(frame, FUNCTION, &fields, "maximized", false)?;
             let fullscreen = fields.raw_get(frame, "fullscreen")?;
             if !fullscreen.is_nil() {
                 wanted.fullscreen = fullscreen_of(FUNCTION, fullscreen)?;
