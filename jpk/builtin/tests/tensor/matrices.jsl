@@ -15,6 +15,9 @@ local Unit, Half, Least = 2 ^ -23, 2 ^ -11, 2 ^ -24
 local device = jess.gpu.device { power = 'high', matrices = true }
 local engine = tensor.engine(device)
 
+-- The rows a graph looks up.
+local Indices = 24
+
 local function floats(values: { number }): GpuBuffer
   local bytes = buffer.create(#values * 4)
   for index, value in values do
@@ -97,8 +100,8 @@ suite.describe('matrices', function()
             format = 'q4_K',
             rows = rows,
             columns = columns,
-            -- Two more rows before and after, as another window of the matrix would be.
-            total = rows + 4,
+            -- Four more rows before and after, as another window of the matrix would be.
+            total = rows + 8,
             phase = 0,
             positions = positions,
             packed = device.packedHalves,
@@ -111,7 +114,7 @@ suite.describe('matrices', function()
           })
 
           convert:run(positions)
-          local total = rows + 4
+          local total = rows + 8
           local output = floats(table.create(positions * total, 7))
           local count = device:buffer(16, 'storage')
           local counted = buffer.create(16)
@@ -126,7 +129,7 @@ suite.describe('matrices', function()
             output = output,
           })
 
-          bound:at { 0, 2 }
+          bound:at { 0, 4 }
           bound:run(now)
           local found = output:read(0, positions * total * 4)
           for position = 0, positions - 1 do
@@ -134,12 +137,12 @@ suite.describe('matrices', function()
             local ran = position < math.ceil(now / 16) * 16
             for row = 0, total - 1 do
               local value = buffer.readf32(found, (position * total + row) * 4)
-              if not ran or row < 2 or row >= rows + 2 then
+              if not ran or row < 4 or row >= rows + 4 then
                 expect(value).toBe(7)
                 continue
               end
 
-              local index = position * rows + row - 1
+              local index = position * rows + row - 3
               local size = sizes[index]
               local allowed = size * (2 * Half + Half * Half + (columns + 8) * Unit)
                 + columns * Least * 8
@@ -154,6 +157,91 @@ suite.describe('matrices', function()
     end)
   end
 
+  -- A graph of two multiplies of one input, so both read the same halves.
+  local function graphOf(positions: number, slices: number, rows: buffer): (tensor.Model, buffer, buffer)
+    local columns = 256
+    local embedding = device:buffer(buffer.len(rows), 'storage')
+    embedding:write(0, rows)
+    local function matrix(): (buffer, tensor.Tensor)
+      local bytes = weights(32, columns)
+      local held = device:buffer(buffer.len(bytes), 'storage')
+      held:write(0, bytes)
+      return bytes, tensor.view(held, 0, 'q4_K', { 32, columns })
+    end
+
+    local left, leftTensor = matrix()
+    local right, rightTensor = matrix()
+    local graph = engine:graph { positions = positions, capacity = positions, slices = slices }
+    local count = buffer.len(rows) // (columns * 4)
+    local state = graph:lookup('embedding', tensor.view(embedding, 0, 'f32', { count, columns }))
+    graph:keep(graph:multiply('left', state, leftTensor))
+    graph:keep(graph:multiply('right', state, rightTensor))
+    return graph:compile(), left, right
+  end
+
+  local function embeddings(largest: number): buffer
+    local bytes = buffer.create(Indices * 256 * 4)
+    for index = 0, Indices * 256 - 1 do
+      buffer.writef32(bytes, index * 4, math.random(-1024, 1024) / 1000)
+    end
+
+    buffer.writef32(bytes, 0, largest)
+    return bytes
+  end
+
+  suite.it('multiply in a graph, whatever runs came before', function()
+    local rows = embeddings(0.5)
+    local values: { { number } } = {}
+    for index = 1, Indices do
+      values[index] = {}
+      for column = 1, 256 do
+        values[index][column] = buffer.readf32(rows, ((index - 1) * 256 + column - 1) * 4)
+      end
+    end
+
+    for _, positions in { 64, 80 } do
+      for _, slices in { 1, 3 } do
+        local model, left, right = graphOf(positions, slices, rows)
+        for _, now in { 2, 1, 17, positions } do
+          local indices: { number } = {}
+          for position = 1, now do
+            indices[position] = math.random(0, Indices - 1)
+          end
+
+          model:run(indices, 0)
+          local matrices: { [string]: buffer } = { left = left, right = right }
+          for name, bytes in matrices do
+            local found = model:read(name)
+            for position, index in indices do
+              local expected, sizes = oracle.multiply('q4_K', bytes, 0, 32, 256, values[index + 1])
+              for row = 1, 32 do
+                local value = buffer.readf32(found, ((position - 1) * 32 + row - 1) * 4)
+                local allowed = sizes[row] * (2 * Half + Half * Half + 264 * Unit) + 256 * Least * 8
+                if not (math.abs(value - expected[row]) <= allowed) then
+                  error(`{name}, {position} of {now} of {positions}: {value}, not {expected[row]} within {allowed}`)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
+
+  suite.it('give no number for what halves don\'t hold', function()
+    for _, case in { { 65504, true }, { 65519, true }, { 65536, false }, { -70000, false }, { math.huge, false } } do
+      local largest, fits = case[1] :: number, case[2] :: boolean
+      local model = graphOf(64, 1, embeddings(largest))
+      -- The first index is the one that has it.
+      model:run({ 1, 0, 2 }, 0)
+      local found = model:read 'left'
+      for position = 0, 2 do
+        local value = buffer.readf32(found, position * 32 * 4)
+        expect(value == value and math.abs(value) < math.huge).toBe(fits or position ~= 1)
+      end
+    end
+  end)
+
   suite.it('move back inside what holds them', function()
     local pipeline = device:pipeline(program(32, 256, 0))
     local input, output = device:buffer(512, 'storage'), device:buffer(1024, 'storage')
@@ -166,7 +254,8 @@ suite.describe('matrices', function()
     end
 
     input:write(0, numbers)
-    for _, at in { { 0, 16, 0, 16 }, { 9, 16, 9, 16 }, { 2 ^ 32 - 1, 2 ^ 32 - 1, 2 ^ 32 - 1, 2 ^ 32 - 1 } } do
+    -- Places and strides that aren't multiples go down to one.
+    for _, at in { { 0, 16, 0, 16 }, { 9, 16, 9, 16 }, { 7, 23, 3, 19 }, { 2 ^ 32 - 1, 2 ^ 32 - 1, 2 ^ 32 - 1, 2 ^ 32 - 1 } } do
       local uniform = device:buffer(16, 'uniform')
       local where = buffer.create(16)
       for index, value in at do
@@ -187,8 +276,10 @@ suite.describe('matrices', function()
   suite.it('are refused where they are badly made', function()
     expect(function() device:pipeline(program(16, 256, 0)) end).toThrow('expected a multiple of 32')
     expect(function() program(32, 255, 0) end).toThrow('expected at least 256')
-    expect(function() program(32, 256, 1) end).toThrow('half 256 is past the end of 256 shared halves')
-    expect(function() program(32, 8193, 0) end).toThrow('a workgroup shares 8193 halves')
+    expect(function() program(32, 256, 8) end).toThrow('half 263 is past the end of 256 shared halves')
+    expect(function() program(32, 256, 1) end).toThrow('expected a multiple of 8')
+    expect(function() program(32, 1.5, 0) end).toThrow('shader.halves takes a whole number from 1 to 8192')
+    expect(function() program(32, 8193, 0) end).toThrow('shader.halves takes a whole number from 1 to 8192, not 8193')
   end)
 end)
 

@@ -411,8 +411,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - `multiplyHalves` is `multiply` on a device whose `matrices` is true, and `halves` makes the input it
   reads. Both sides are rounded to halves, which hold 11 bits and nothing past 65504, so it is faster
   and less exact. It takes what `tensor.kernels.multipliesHalves` says it does: `q4_K` rows and
-  positions in whole sixteens. A graph uses it for runs of at least 64 positions on such a device, so
-  a device opened without `matrices` gives the exact answers. It writes up to the next sixteen
+  positions in whole sixteens. An activation past 65504 becomes a NaN, and so does what it is
+  multiplied into. A graph with room for at least 64 positions uses it on such a device for any run of
+  more than one, so a device opened without `matrices` gives the exact answers. It writes up to the next sixteen
   positions past a run's last.
 - `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and
   `{ 'multiply', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
@@ -423,7 +424,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - Attention is `rotate`, `store` for keys and for values, `scores`, `softmax` with `causal` over the
   cache's `capacity`, and `mix`. A position sees itself and those before it.
 - `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, the
-  largest first, the first of equals first. `tensor.kernels.topCandidates` is how many `found` holds.
+  largest first, the first of equals first, and at most 512 of them. `tensor.kernels.topCandidates` is how many `found` holds.
 
 {{ api_symbol(value="@jess/tensor.turns") }}
 
@@ -442,7 +443,8 @@ values of each attention, stay from run to run.
 A graph has room for `positions` a run and takes any number up to that, and a run makes nothing once
 there has been one like it. A matrix is multiplied by several positions at once, which is slower for
 one, so a run of one position has plans of its own, `model.single`, over the same kept buffers.
-`limits` bounds what a graph from a file may ask for, and one past it is refused as it is built.
+Every index is a whole number below the rows of what it is looked up in: a run of any other is refused.
+A graph compiles once. `limits` bounds what a graph from a file may ask for, and one past it is refused as it is built.
 
 {{ api_symbol(value="@jess/tensor.Model") }}
 

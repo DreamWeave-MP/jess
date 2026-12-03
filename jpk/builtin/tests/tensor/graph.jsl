@@ -406,7 +406,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
 
     expect(function() engine:graph { positions = 1, capacity = 1, slices = 0 } end).toThrow(
-      'is cut into at least 1 slice, not 0'
+      'is cut into 1 to 16384 slices, not 0'
     )
   end)
 
@@ -485,6 +485,53 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')
     expect(function() model:run({ 1, 2, 3 }, 0) end).toThrow('not 3 from 0')
     expect(function() model:run({ 1, 2 }, 3) end).toThrow('not 2 from 3')
+  end)
+
+  suite.it('refuses an index that isn\'t a row, and leaves the model as it was', function()
+    local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
+    model:run({ 1 }, 0)
+    local before = buffer.tostring(model:read 'logits')
+    for _, index in { Vocabulary, 2 ^ 32 + 1, -1, 1.5, 0 / 0, math.huge } do
+      expect(function() model:run({ 1, index }, 0) end).toThrow('looks up whole numbers from 0 to 95')
+      expect(function() model:run({ index }, 0) end).toThrow('looks up whole numbers from 0 to 95')
+    end
+
+    model:run({ 1 }, 0)
+    expect(buffer.tostring(model:read 'logits')).toBe(before)
+    model:run({ Vocabulary - 1 }, 0)
+  end)
+
+  suite.it('compiles once', function()
+    local graph = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 })
+    graph:compile()
+    expect(function() graph:compile() end).toThrow('small is compiled already')
+  end)
+
+  suite.it('refuses what no kernel can do', function()
+    local given = network 'f32'
+    local graph = engine:graph { name = 'small', positions = 2, capacity = 4 }
+    local state = graph:lookup('embedding', given.embedding.tensor)
+    for number, epsilon in { 0, -1, 0 / 0, 1e-300, 2 } do
+      expect(function() graph:norm(`norm {number}`, state, given.norm.tensor, epsilon) end).toThrow('its epsilon is')
+    end
+
+    for number, base in { 0, -1, 0 / 0, 1e300 } do
+      expect(function()
+        graph:attention(`attention {number}`, state, state, state, {
+          heads = Heads,
+          dimensions = Dimensions,
+          base = base,
+        })
+      end).toThrow('its base is at least 1')
+    end
+
+    graph:lookup('seen keys', given.embedding.tensor)
+    expect(function()
+      graph:attention('seen', state, state, state, { heads = Heads, dimensions = Dimensions })
+    end).toThrow('another node has its name')
+    local final = graph:last('final', state)
+    expect(function() graph:top('best', final, 513) end).toThrow('at most 512')
+    expect(function() engine:graph { positions = 1, capacity = 4, slices = 2 ^ 40 } end).toThrow('slices')
   end)
 end)
 

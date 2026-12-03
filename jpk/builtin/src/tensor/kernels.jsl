@@ -209,13 +209,12 @@ local function blocks(
   end
 end
 
---- A matrix times the row of every position. `weights` is `rows` rows of `columns` in a format, and
---- begins `phase` halves past word `at.x`; the results of these rows start at `at.y` of `total`.
----
---- With `together` above 1 an invocation reads a row's weights once for so many positions, and
---- `count` holds how many positions the run has, which decides what is written. One position costs
---- as much as that many, so a run of one wants a kernel without.
---- Activations as halves, two to a word, for `multiplyHalves`. One past 65504 doesn't fit.
+-- What rounds to the largest half is under this, and the bits of a half that is no number.
+local LargestHalf, HalfNaN = 65520, 0x7e00
+
+--- Activations as halves, two to a word, for `multiplyHalves`. One that is past 65504 doesn't fit, and
+--- WGSL says nothing of what it would become: it is written as a NaN, which what it is multiplied by
+--- becomes too, so that an answer it spoils is not mistaken for one.
 function kernels.halves(spec: { columns: number }): Kernel
   local columns = spec.columns
   positive('halves', { columns = columns })
@@ -236,8 +235,20 @@ function kernels.halves(spec: { columns: number }): Kernel
         local place = frame.id.y * uint(fours) + at
         local value = shader.var(frame.pass.input[place]).value
         local output = frame.pass.output
-        shader.write(output, place * uint(2), shader.pack2x16float(value.xy))
-        shader.write(output, place * uint(2) + uint(1), shader.pack2x16float(value.zw))
+        local function pack(pair: ShaderExpr): ShaderExpr
+          local low = shader.less(shader.abs(pair.x), LargestHalf)
+          local high = shader.less(shader.abs(pair.y), LargestHalf)
+          local held = shader.vec2(shader.select(low, pair.x, 0), shader.select(high, pair.y, 0))
+          local lost = shader.bitOr(
+            shader.select(low, uint(0), uint(HalfNaN)),
+            shader.select(high, uint(0), uint(HalfNaN * 2 ^ 16))
+          )
+
+          return shader.bitOr(shader.pack2x16float(held), lost)
+        end
+
+        shader.write(output, place * uint(2), pack(value.xy))
+        shader.write(output, place * uint(2) + uint(1), pack(value.zw))
       end)
     end,
     function(positions) return { groups(fours), positions } end
@@ -253,12 +264,15 @@ function kernels.multipliesHalves(spec: {
   format: string,
   rows: number,
   columns: number,
+  total: number,
   phase: number,
   positions: number,
 }): boolean
   return spec.format == 'q4_K'
     and spec.phase == 0
     and spec.rows % Side == 0
+    -- Its results start on whole sixteens of bytes, whichever position's they are.
+    and spec.total % 4 == 0
     and spec.columns % 256 == 0
     and spec.positions % Side == 0
 end
@@ -353,6 +367,12 @@ function kernels.multiplyHalves(spec: {
   )
 end
 
+--- A matrix times the row of every position. `weights` is `rows` rows of `columns` in a format, and
+--- begins `phase` halves past word `at.x`; the results of these rows start at `at.y` of `total`.
+---
+--- With `together` above 1 an invocation reads a row's weights once for so many positions, and
+--- `count` holds how many positions the run has, which decides what is written. One position costs
+--- as much as that many, so a run of one wants a kernel without.
 function kernels.multiply(spec: {
   format: string,
   rows: number,
@@ -899,10 +919,21 @@ end
 
 local ChunkSize = 512
 
+--- The most either finds: one invocation puts them in order, which takes it as long as they are many
+--- times what there is to look through.
+local MostFound = 512
+
+local function most(kernel: string, count: number)
+  if count > MostFound then
+    error(`@jess/tensor: {kernel} finds at most {MostFound}, not {count}`)
+  end
+end
+
 --- The best `count` of each 512 of `total` values, to be merged: `found` holds `count` a chunk.
 function kernels.topChunks(spec: { total: number, count: number }): Kernel
   local total, count = spec.total, spec.count
   positive('topChunks', { total = total, count = count })
+  most('topChunks', count)
   local chunks = math.ceil(total / ChunkSize)
   return compute(
     `topChunks {count} of {total}`,
@@ -929,6 +960,7 @@ end
 function kernels.topMerge(spec: { total: number, count: number }): Kernel
   local total, count = spec.total, spec.count
   positive('topMerge', { total = total, count = count })
+  most('topMerge', count)
   local candidates = math.ceil(total / ChunkSize) * count
   return compute(
     `topMerge {count} of {total}`,

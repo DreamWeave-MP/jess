@@ -130,6 +130,8 @@ type Pass = {
 
 -- The fewest positions a run has room for before a device's own matrices multiply them.
 local LeastHalves = 64
+-- The smallest number a float holds in full.
+local Smallest = 2 ^ -126
 local MaximumNodes, MaximumPasses, MaximumBytes = 4096, 16384, 4 * 2 ^ 30
 
 local function whole(value: number): boolean return value >= 1 and value % 1 == 0 end
@@ -138,8 +140,8 @@ local function graph(tools: Tools, options: Options): Graph
   local device, positions, capacity = tools.device, options.positions, options.capacity
   local title = options.name or 'graph'
   local slices = options.slices or 1
-  if not whole(slices) then
-    error(`@jess/tensor: {title} is cut into at least 1 slice, not {slices}`)
+  if not whole(slices) or slices > MaximumPasses then
+    error(`@jess/tensor: {title} is cut into 1 to {MaximumPasses} slices, not {slices}`)
   end
 
   if not whole(positions) or not whole(capacity) or positions > capacity then
@@ -161,6 +163,9 @@ local function graph(tools: Tools, options: Options): Graph
   -- The values that are held as halves too.
   local halved: { [string]: string } = {}
   local nodes, bytes = 0, 0
+  -- The rows of the smallest matrix an index is looked up in.
+  local rowsLeast = math.huge
+  local compiled = false
 
   local function fail(name: string, problem: string): never
     error(`@jess/tensor: {title}'s {name}: {problem}`)
@@ -180,6 +185,10 @@ local function graph(tools: Tools, options: Options): Graph
 
   --- A buffer of `numbers` floats: of `one` of them in a run of one position.
   local function plan(name: string, numbers: number, one: number, kept: boolean?): string
+    if buffers[name] then
+      fail(name, 'another node has its name, or a buffer named after one')
+    end
+
     local size = math.ceil(numbers / 4) * 16
     least[name] = math.ceil(one / 4) * 16
     count(name, size)
@@ -287,6 +296,10 @@ local function graph(tools: Tools, options: Options): Graph
       fail(name, `takes a matrix, not a tensor of {table.concat(matrix.shape, '×')}`)
     end
 
+    if matrix.format == 'u32' then
+      fail(name, 'takes weights that are floats, not u32')
+    end
+
     return matrix.shape[1], matrix.shape[2]
   end
 
@@ -333,7 +346,8 @@ local function graph(tools: Tools, options: Options): Graph
   return {
     lookup = function(_: Graph, name: string, matrix: Weights): Value
       begin(name)
-      local _, columns = shape(name, matrix)
+      local rows, columns = shape(name, matrix)
+      rowsLeast = math.min(rowsLeast, rows)
       plan(name, positions * columns, columns)
       through(name, matrix, true, function(window)
         local kernel = kernels.lookup {
@@ -388,6 +402,8 @@ local function graph(tools: Tools, options: Options): Graph
           device.matrices
           and device.packedHalves
           and room(input) >= LeastHalves
+          -- A matrix is written to a whole number of sixteen bytes.
+          and window.first % 4 == 0
           and kernels.multipliesHalves(wide)
         then
           bindings.halves = asHalves(input)
@@ -445,6 +461,10 @@ local function graph(tools: Tools, options: Options): Graph
     ): Value
       begin(name)
       check(name, input)
+      if not (epsilon >= Smallest and epsilon <= 1) then
+        fail(name, `its epsilon is above 0 and at most 1, not {epsilon}`)
+      end
+
       local bindings: { [string]: Binding } = {
         input = input.name,
         weight = vector(name, weight, input.columns),
@@ -486,12 +506,16 @@ local function graph(tools: Tools, options: Options): Graph
       local asked, known = query.name, key.name
       local base = looking.base
       if base then
+        if not (base >= 1 and base < 2 ^ 64) then
+          fail(name, `its base is at least 1, not {base}`)
+        end
+
         local halves = looking.halves == true
         local turnKey = `{base} {dimensions}`
         local angles = turns[turnKey]
         if not angles then
+          count(name, capacity * dimensions * 4)
           local numbers = tools.turns(capacity, dimensions, base)
-          count(name, buffer.len(numbers))
           angles = device:buffer(buffer.len(numbers), 'storage')
           angles:write(0, numbers)
           turns[turnKey] = angles
@@ -573,6 +597,12 @@ local function graph(tools: Tools, options: Options): Graph
       buffers[value.name].kept = true
     end,
     compile = function(_: Graph): Model
+      -- A run's numbers are in buffers of the graph's, so two models of it would share them.
+      if compiled then
+        error(`@jess/tensor: {title} is compiled already: one graph makes one model`)
+      end
+
+      compiled = true
       -- A pass is in the slice its place among the bytes of weights read says. A pass that reads
       -- none costs as much as a small matrix.
       local total, smallest = 0, 2 ^ 16
@@ -744,9 +774,12 @@ local function graph(tools: Tools, options: Options): Graph
       local reached = 0
 
       local function part()
-        reached += 1
+        local now = reached + 1
+        -- A slice that can't run ends the run.
+        reached = 0
         device:commit()
-        running.plans[reached]:run(running.imports[reached])
+        running.plans[now]:run(running.imports[now])
+        reached = now
       end
 
       local function start(given: { number }, position: number): boolean
@@ -759,6 +792,12 @@ local function graph(tools: Tools, options: Options): Graph
         if not counted or position < 0 or position % 1 ~= 0 or position + now > capacity then
           local allowed = `1 to {positions} positions inside {capacity}`
           error(`@jess/tensor: {title} runs {allowed}, not {now} from {position}`)
+        end
+
+        for _, index in given do
+          if type(index) ~= 'number' or not (index >= 0 and index < rowsLeast and index % 1 == 0) then
+            error(`@jess/tensor: {title} looks up whole numbers from 0 to {rowsLeast - 1}, not {index}`)
+          end
         end
 
         for number, index in given do
