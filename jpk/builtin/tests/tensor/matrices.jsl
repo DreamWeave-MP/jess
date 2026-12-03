@@ -158,18 +158,18 @@ suite.describe('matrices', function()
   end
 
   -- A graph of two multiplies of one input, so both read the same halves.
-  local function graphOf(positions: number, slices: number, rows: buffer): (tensor.Model, buffer, buffer)
+  local function graphOf(positions: number, slices: number, rows: buffer, given: buffer?): (tensor.Model, buffer, buffer)
     local columns = 256
     local embedding = device:buffer(buffer.len(rows), 'storage')
     embedding:write(0, rows)
-    local function matrix(): (buffer, tensor.Tensor)
-      local bytes = weights(32, columns)
+    local function matrix(first: buffer?): (buffer, tensor.Tensor)
+      local bytes = first or weights(32, columns)
       local held = device:buffer(buffer.len(bytes), 'storage')
       held:write(0, bytes)
       return bytes, tensor.view(held, 0, 'q4_K', { 32, columns })
     end
 
-    local left, leftTensor = matrix()
+    local left, leftTensor = matrix(given)
     local right, rightTensor = matrix()
     local graph = engine:graph { positions = positions, capacity = positions, slices = slices }
     local count = buffer.len(rows) // (columns * 4)
@@ -179,13 +179,13 @@ suite.describe('matrices', function()
     return graph:compile(), left, right
   end
 
-  local function embeddings(largest: number): buffer
+  local function embeddings(largest: number, column: number?): buffer
     local bytes = buffer.create(Indices * 256 * 4)
     for index = 0, Indices * 256 - 1 do
       buffer.writef32(bytes, index * 4, math.random(-1024, 1024) / 1000)
     end
 
-    buffer.writef32(bytes, 0, largest)
+    buffer.writef32(bytes, (column or 0) * 4, largest)
     return bytes
   end
 
@@ -231,14 +231,47 @@ suite.describe('matrices', function()
   suite.it('give no number for what halves don\'t hold', function()
     for _, case in { { 65504, true }, { 65519, true }, { 65536, false }, { -70000, false }, { math.huge, false } } do
       local largest, fits = case[1] :: number, case[2] :: boolean
-      local model = graphOf(64, 1, embeddings(largest))
-      -- The first index is the one that has it.
-      model:run({ 1, 0, 2 }, 0)
-      local found = model:read 'left'
-      for position = 0, 2 do
-        local value = buffer.readf32(found, position * 32 * 4)
-        expect(value == value and math.abs(value) < math.huge).toBe(fits or position ~= 1)
+      for column = 0, 3 do
+        local model = graphOf(64, 1, embeddings(largest, column))
+        -- The first index is the one that has it.
+        model:run({ 1, 0, 2 }, 0)
+        local found = model:read 'left'
+        for position = 0, 2 do
+          local value = buffer.readf32(found, position * 32 * 4)
+          expect(value == value and math.abs(value) < math.huge).toBe(fits or position ~= 1)
+        end
       end
+    end
+  end)
+
+  suite.it('give no number for weights that halves don\'t hold', function()
+    -- The scales of a block, the bytes of its groups' scales and values, and whether they fit.
+    for _, case in { { 0x7bff, 0xff, false }, { 0x7800, 0x55, false }, { 0x5000, 0x55, true } } do
+      local bytes = buffer.create(144 * 32)
+      for base = 0, buffer.len(bytes) - 1, 144 do
+        for offset = 4, 143 do
+          buffer.writeu8(bytes, base + offset, case[2] :: number)
+        end
+
+        buffer.writeu16(bytes, base, case[1] :: number)
+      end
+
+      local model = graphOf(64, 1, embeddings(0.5), bytes)
+      model:run({ 0, 1 }, 0)
+      local found = model:read 'left'
+      local right = model:read 'right'
+      for row = 0, 63 do
+        local value, other = buffer.readf32(found, row * 4), buffer.readf32(right, row * 4)
+        expect(value == value).toBe(case[3] :: boolean)
+        expect(other == other).toBe(true)
+      end
+    end
+  end)
+
+  suite.it('aren\'t used where Vulkan has no place for a result', function()
+    for total, fits in { [32] = true, [34] = false, [36] = true } do
+      local spec = { format = 'q4_K', rows = 32, columns = 256, total = total, phase = 0, positions = 64, packed = true }
+      expect(tensor.kernels.multipliesHalves(spec)).toBe(fits)
     end
   end)
 

@@ -501,6 +501,30 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     model:run({ Vocabulary - 1 }, 0)
   end)
 
+  suite.it('refuses a list with a hole, or what isn\'t a list', function()
+    local model = graphOf(network 'f32', { name = 'small', positions = 3, capacity = 4 }):compile()
+    model:run({ 7, 6, 5 }, 0)
+    local hole: { number? } = { 1, 2, 3 }
+    hole[2] = nil
+    if #hole == 3 then
+      expect(function() model:run((hole :: unknown) :: { number }, 0) end).toThrow('not nil')
+    end
+
+    local named = setmetatable({ 1, 2 }, {
+      __iter = function() return next, {} end,
+    })
+    model:run({ 1, 2 }, 0)
+    local expected = buffer.tostring(model:read 'logits')
+    model:run({ 7, 6 }, 0)
+    model:run((named :: unknown) :: { number }, 0)
+    expect(buffer.tostring(model:read 'logits')).toBe(expected)
+    local key: { [number]: number } = { 1, 2 }
+    key[2.25] = 5
+    model:run({ 7, 6 }, 0)
+    model:run(key, 0)
+    expect(buffer.tostring(model:read 'logits')).toBe(expected)
+  end)
+
   suite.it('compiles once', function()
     local graph = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 })
     graph:compile()
@@ -525,6 +549,10 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       end).toThrow('its base is at least 1')
     end
 
+    local whole = device:buffer(Vocabulary * Width * 4, 'storage')
+    expect(function()
+      graph:lookup('whole', tensor.view(whole, 0, 'u32', { Vocabulary, Width }))
+    end).toThrow('takes weights that are floats')
     graph:lookup('seen keys', given.embedding.tensor)
     expect(function()
       graph:attention('seen', state, state, state, { heads = Heads, dimensions = Dimensions })

@@ -210,7 +210,8 @@ local function blocks(
 end
 
 -- What rounds to the largest half is under this, and the bits of a half that is no number.
-local LargestHalf, HalfNaN = 65520, 0x7e00
+-- And of a float.
+local LargestHalf, HalfNaN, FloatNaN = 65520, 0x7e00, 0x7fc00000
 
 --- Activations as halves, two to a word, for `multiplyHalves`. One that is past 65504 doesn't fit, and
 --- WGSL says nothing of what it would become: it is written as a NaN, which what it is multiplied by
@@ -323,6 +324,7 @@ function kernels.multiplyHalves(spec: {
         end
       end
 
+      local spoiled = shader.var(uint(0))
       each(count, function(block)
         local row = (first + mine) * uint(count) + block
         local start = frame.at.x + row * uint(format.halves // 2)
@@ -333,8 +335,18 @@ function kernels.multiplyHalves(spec: {
           local place = side * format.elements // 2
           for number = side * size + 1, (side + 1) * size do
             local group = groups[number]
+            -- A value of a group is at most 15. A row with a weight that doesn't fit a half gives
+            -- NaNs, as `halves` has it.
+            local scale = assert(group.scale)
+            local largest = shader.abs(scale) * 15
+            if group.offset then
+              largest += shader.abs(group.offset)
+            end
+
+            local lost = shader.select(shader.less(largest, LargestHalf), uint(0), uint(FloatNaN))
+            spoiled:set(shader.bitOr(spoiled.value, lost))
             for _, values in group.values do
-              local scaled = values * assert(group.scale)
+              local scaled = values * scale
               local weights = if group.offset then scaled - group.offset else scaled
               tile:write(mine * uint(format.elements) + uint(place), weights)
               place += 4
@@ -361,6 +373,17 @@ function kernels.multiplyHalves(spec: {
 
       eachSum(function(sum, from)
         sum:write(pass.output, from * uint(total) + frame.at.y + first, uint(total))
+      end)
+      -- Over what the matrices wrote. Halves can't carry a NaN there: a float that is one is written
+      -- as any half the driver likes.
+      shader.barrier()
+      shader.when(shader.notEqual(spoiled.value, uint(0)), function()
+        each(together, function(number)
+          shader.when(shader.less(number, shader.bitAnd(left + uint(Side - 1), uint(0xfffffff0))), function()
+            local place = (position + number) * uint(total) + frame.at.y + first + mine
+            shader.write(pass.output, place, shader.bitcastFloat(spoiled.value))
+          end)
+        end)
       end)
     end,
     function(positions) return { rows // Side, math.ceil(positions / together) } end

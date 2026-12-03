@@ -602,7 +602,6 @@ local function graph(tools: Tools, options: Options): Graph
         error(`@jess/tensor: {title} is compiled already: one graph makes one model`)
       end
 
-      compiled = true
       -- A pass is in the slice its place among the bytes of weights read says. A pass that reads
       -- none costs as much as a small matrix.
       local total, smallest = 0, 2 ^ 16
@@ -737,24 +736,24 @@ local function graph(tools: Tools, options: Options): Graph
 
           local number = #made.plans + 1
           local named = if slices == 1 then title else `{title} {number}`
-          local compiled = device:plan {
+          local plan = device:plan {
             name = if alone then `{named} alone` else named,
             buffers = declared,
             passes = described,
           }
 
-          made.plans[number], made.imports[number] = compiled, given
+          made.plans[number], made.imports[number] = plan, given
           for name in used do
-            made.owner[name] = compiled
+            made.owner[name] = plan
           end
 
           for _, pass in part do
-            if pass.each and table.find(compiled.order, pass.name) then
+            if pass.each and table.find(plan.order, pass.name) then
               local kernel = kernelOf(pass, alone)
               table.insert(made.moving, {
                 pass = pass,
                 kernel = kernel,
-                plan = compiled,
+                plan = plan,
                 workgroups = kernel.workgroups(most, capacity),
               })
             end
@@ -794,13 +793,13 @@ local function graph(tools: Tools, options: Options): Graph
           error(`@jess/tensor: {title} runs {allowed}, not {now} from {position}`)
         end
 
-        for _, index in given do
+        for number = 1, now do
+          local index: unknown = given[number]
           if type(index) ~= 'number' or not (index >= 0 and index < rowsLeast and index % 1 == 0) then
-            error(`@jess/tensor: {title} looks up whole numbers from 0 to {rowsLeast - 1}, not {index}`)
+            local allowed = `whole numbers from 0 to {rowsLeast - 1}`
+            error(`@jess/tensor: {title} looks up {allowed}, not {tostring(index)}`)
           end
-        end
 
-        for number, index in given do
           buffer.writeu32(indexNumbers, (number - 1) * 4, index)
         end
 
@@ -842,6 +841,7 @@ local function graph(tools: Tools, options: Options): Graph
         return reached == 0
       end
 
+      compiled = true
       local model: Model = {
         plans = full.plans,
         single = single.plans,
