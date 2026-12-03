@@ -6,6 +6,7 @@
 -- A graph has room for `positions` positions a run and is run over as many or fewer, so reading a
 -- prompt and decoding after it are one plan: how many workgroups a pass runs and the first position
 -- are data.
+local formats = require './formats'
 local kernels = require './kernels'
 
 --- A run of rows an operation gives: one for each position, or one alone.
@@ -168,6 +169,8 @@ local function graph(tools: Tools, options: Options): Graph
   local step = device:buffer(16, 'uniform')
   local final = device:buffer(16, 'uniform')
   local indices = device:buffer(math.ceil(positions / 4) * 16, 'storage')
+  -- How many positions it has.
+  local runCount = device:buffer(16, 'storage')
 
   local function begin(name: string)
     if values[name] then
@@ -315,6 +318,8 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       plan(name, room(input) * rows)
+      -- What holds less than that at once would only ever leave positions over.
+      local together = math.min(formats.of(matrix.format).together, room(input))
       through(name, matrix, input.each, function(window)
         local kernel = kernels.multiply {
           format = matrix.format,
@@ -322,10 +327,16 @@ local function graph(tools: Tools, options: Options): Graph
           columns = columns,
           total = rows,
           phase = window.phase,
+          together = together,
           packed = device.packedHalves,
         }
 
-        return kernel, { input = input.name, output = name }
+        local bindings: { [string]: Binding } = { input = input.name, output = name }
+        if together > 1 then
+          bindings.count = runCount
+        end
+
+        return kernel, bindings
       end)
 
       return made(name, rows, input.each)
@@ -627,6 +638,7 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       local stepNumbers, finalNumbers = buffer.create(16), buffer.create(16)
+      local countNumbers = buffer.create(16)
       local indexNumbers = buffer.create(positions * 4)
       -- The slice a run has reached, 0 between runs.
       local reached = 0
@@ -657,6 +669,8 @@ local function graph(tools: Tools, options: Options): Graph
         buffer.writeu32(finalNumbers, 4, now - 1)
         step:write(0, stepNumbers)
         final:write(0, finalNumbers)
+        buffer.writeu32(countNumbers, 0, now)
+        runCount:write(0, countNumbers)
         indices:write(0, indexNumbers, 0, now * 4)
         for _, one in moving do
           local workgroups = one.pass.kernel.workgroups(now, position + now)

@@ -180,6 +180,53 @@ suite.describe('@jess/tensor on a GPU', function()
       end
     end)
 
+    suite.it(`multiplies several positions at once by {described(shape)}`, function()
+      local together = tensor.formats.of(shape.format).together
+      local start = if shape.format == 'f32' then 4 else 2
+      local bytes = weights(shape.format, shape.rows * shape.columns, start)
+      local matrix = tensor.view(loaded(bytes), start, shape.format, { shape.rows, shape.columns })
+      local window = tensor.windows(device, matrix)[1]
+      local kernel = tensor.kernels.multiply({
+        packed = device.packedHalves,
+        format = shape.format,
+        rows = shape.rows,
+        columns = shape.columns,
+        phase = window.phase,
+        together = together,
+      })
+
+      for _, positions in { 1, 2, together - 1, together, together + 1, together * 2 } do
+        local input = random(positions * shape.columns, 1)
+        local expected, sizes =
+          oracle.multiply(shape.format, bytes, start, shape.rows, shape.columns, input)
+        -- A group's other positions have room, so that writing them would show.
+        local whole = math.ceil(positions / together) * together * shape.rows
+        local output = held(table.create(whole, 7))
+        local count = arena:tensor('u32', { 4 })
+        local counted = buffer.create(16)
+        buffer.writeu32(counted, 0, positions)
+        count.buffer:write(count.offset, counted)
+        local bound = engine:bind(kernel, {
+          input = held(input),
+          weights = window.range,
+          output = output,
+          count = count,
+        })
+
+        bound:at { window.word, 0 }
+        bound:run(positions)
+        local got = read(output, whole)
+        for index = #expected + 1, whole do
+          expect(got[index]).toBe(7)
+          got[index] = nil
+        end
+
+        within(`{described(shape)}, {positions} positions`, got, expected, function(index)
+          return (shape.columns + 8) * Unit * sizes[index]
+        end)
+      end
+    end)
+
     suite.it(`looks up rows of {described(shape)}`, function()
       for _, start in starts(shape.format) do
         local bytes = weights(shape.format, shape.rows * shape.columns, start)

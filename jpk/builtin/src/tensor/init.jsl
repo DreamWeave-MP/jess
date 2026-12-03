@@ -390,7 +390,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 
 | Kernel | Spec | Reads | Writes | `at` |
 |---|---|---|---|---|
-| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `packed` | `input`, `weights` | `output` | first word, first row |
+| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed` | `input`, `weights`, `count` | `output` | first word, first row |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps` | `input1` and on | `output` | |
 | `norm` | `columns`, `epsilon`, `center` | `input`, `weight`, `bias` | `output` | |
@@ -403,7 +403,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `topMerge` | `total`, `count` | `found` | `best` | |
 
 - `multiply` is a matrix times the row of each position. `packed` is the device's `packedHalves`; no
-  other feature of a device is ever used.
+  other feature of a device is ever used. With `together` above 1, weights are read once for that
+  many positions, and `count` is a buffer that starts with how many positions the run has.
+  `tensor.formats.of(format).together` is what a graph uses.
 - `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and
   `{ 'multiply', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
   `tanh`, and `gelu` (its `tanh` approximation) nothing.

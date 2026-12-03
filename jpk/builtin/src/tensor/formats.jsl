@@ -13,6 +13,9 @@ export type Format = {
   halves: number,
   --- Whether a number is one whole word, as activations are.
   whole: boolean,
+  --- How many positions a matrix of it is multiplied by at once, which is what was fastest where it
+  --- was measured: unpacked weights cost little to hold, and packed ones crowd out the sums.
+  together: number,
 }
 
 --- Part of a block: `values` are whole numbers, four to a vector in element order. Each stands for
@@ -24,13 +27,13 @@ export type Group = { scale: ShaderExpr?, offset: ShaderExpr?, values: { ShaderE
 export type Reader = { word: (half: number) -> ShaderExpr, half: (half: number) -> ShaderExpr }
 
 local Formats: { [string]: Format } = {
-  f32 = { name = 'f32', elements = 1, halves = 2, whole = true },
-  u32 = { name = 'u32', elements = 1, halves = 2, whole = true },
-  f16 = { name = 'f16', elements = 1, halves = 1, whole = false },
-  q8_0 = { name = 'q8_0', elements = 32, halves = 17, whole = false },
-  q4_0 = { name = 'q4_0', elements = 32, halves = 9, whole = false },
-  q4_K = { name = 'q4_K', elements = 256, halves = 72, whole = false },
-  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false },
+  f32 = { name = 'f32', elements = 1, halves = 2, whole = true, together = 16 },
+  u32 = { name = 'u32', elements = 1, halves = 2, whole = true, together = 16 },
+  f16 = { name = 'f16', elements = 1, halves = 1, whole = false, together = 16 },
+  q8_0 = { name = 'q8_0', elements = 32, halves = 17, whole = false, together = 8 },
+  q4_0 = { name = 'q4_0', elements = 32, halves = 9, whole = false, together = 4 },
+  q4_K = { name = 'q4_K', elements = 256, halves = 72, whole = false, together = 4 },
+  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false, together = 4 },
 }
 
 local formats = {}

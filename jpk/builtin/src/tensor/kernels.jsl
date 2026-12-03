@@ -197,90 +197,144 @@ end
 
 --- A matrix times the row of every position. `weights` is `rows` rows of `columns` in a format, and
 --- begins `phase` halves past word `at.x`; the results of these rows start at `at.y` of `total`.
+---
+--- With `together` above 1 an invocation reads a row's weights once for so many positions, and
+--- `count` holds how many positions the run has, which decides what is written. A position left
+--- alone is done as it is without.
 function kernels.multiply(spec: {
   format: string,
   rows: number,
   columns: number,
   total: number?,
   phase: number?,
+  together: number?,
   packed: boolean,
 }): Kernel
   local format, rows, columns = formats.of(spec.format), spec.rows, spec.columns
-  local total, phase = spec.total or rows, spec.phase or 0
-  positive('multiply', { rows = rows, columns = columns })
+  local total, phase, together = spec.total or rows, spec.phase or 0, spec.together or 1
+  positive('multiply', { rows = rows, columns = columns, together = together })
   local stride = formats.halves(format, columns)
   if format.whole and phase ~= 0 then
     error(`@jess/tensor: {format.name} weights start on a word`)
   end
 
-  local key = `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed}`
-  return compute(
-    key,
-    { WorkgroupSize },
-    true,
-    { input = elementOf(columns), weights = shader.uint },
-    { output = shader.float },
-    function(frame)
-      local input, weights = frame.pass.input, frame.pass.weights
-      local row, position = frame.id.x, frame.id.y
-      shader.when(shader.less(row, uint(rows)), function()
-        local sum = shader.var(0)
-        local first = position * uint(if columns % 4 == 0 then columns // 4 else columns)
-        local function add(value: ShaderExpr) sum:set(sum.value + value) end
+  local reads: { [string]: ShaderType } = { input = elementOf(columns), weights = shader.uint }
+  if together > 1 then
+    reads.count = shader.uint
+  end
 
-        aligned(frame.at.x, phase, stride, row, function(start, parity)
-          if format.elements > 1 then
-            blocks(format, columns, weights, start, parity, function(index, read)
-              local place = index * uint(format.elements // 4)
-              local vectors = 0
-              for _, group in formats.decode(format, read, spec.packed) do
-                local products: ShaderExpr?, plain: ShaderExpr? = nil, nil
-                for _, values in group.values do
-                  local activations = four(input, columns, first, place + uint(vectors))
-                  local product = shader.dot(activations, values)
-                  products = if products then products + product else product
-                  if group.offset then
-                    local whole = shader.dot(activations, shader.vec4(1, 1, 1, 1))
-                    plain = if plain then plain + whole else whole
-                  end
+  --- Multiplies `size` positions from `position` by row `row`, and writes those before `left`.
+  local function run(
+    frame: Frame,
+    row: ShaderExpr,
+    position: ShaderExpr,
+    size: number,
+    left: ShaderExpr?
+  )
+    local input, weights = frame.pass.input, frame.pass.weights
+    local sums: { ShaderVar }, firsts: { ShaderExpr } = {}, {}
+    for number = 1, size do
+      local place = if size == 1 then position else position + uint(number - 1)
+      sums[number] = shader.var(0)
+      firsts[number] = place * uint(if columns % 4 == 0 then columns // 4 else columns)
+    end
 
-                  vectors += 1
+    local function add(value: (first: ShaderExpr) -> ShaderExpr)
+      for number, sum in sums do
+        sum:set(sum.value + value(firsts[number]))
+      end
+    end
+
+    aligned(frame.at.x, phase, stride, row, function(start, parity)
+      if format.elements > 1 then
+        blocks(format, columns, weights, start, parity, function(index, read)
+          local place = index * uint(format.elements // 4)
+          local vectors = 0
+          for _, group in formats.decode(format, read, spec.packed) do
+            local before = vectors
+            vectors += #group.values
+            add(function(first)
+              local products: ShaderExpr?, plain: ShaderExpr? = nil, nil
+              for number, values in group.values do
+                local activations = four(input, columns, first, place + uint(before + number - 1))
+                local product = shader.dot(activations, values)
+                products = if products then products + product else product
+                if group.offset then
+                  local whole = shader.dot(activations, shader.vec4(1, 1, 1, 1))
+                  plain = if plain then plain + whole else whole
                 end
-
-                local scaled = assert(group.scale) * assert(products)
-                add(if group.offset and plain then scaled - group.offset * plain else scaled)
               end
+
+              local scaled = assert(group.scale) * assert(products)
+              return if group.offset and plain then scaled - group.offset * plain else scaled
             end)
-
-            return
-          end
-
-          local width = format.halves * 4 // 2
-          local function weight(read: formats.Reader, element: number): ShaderExpr
-            if format.whole then
-              return shader.bitcastFloat(read.word(element * 2))
-            end
-
-            return formats.half(read.half(element), spec.packed)
-          end
-
-          each(columns // 4, function(index)
-            local read = reader(weights, start + index * uint(width), parity)
-            local values = shader.vec4(weight(read, 0), weight(read, 1), weight(read, 2), weight(read, 3))
-            add(shader.dot(four(input, columns, first, index), values))
-          end)
-
-          local whole = columns // 4
-          local read = reader(weights, start + uint(whole * width), parity)
-          for element = 0, columns % 4 - 1 do
-            add(weight(read, element) * input[first + uint(whole * 4 + element)])
           end
         end)
 
-        shader.write(frame.pass.output, position * uint(total) + frame.at.y + row, sum.value)
+        return
+      end
+
+      local width = format.halves * 4 // 2
+      local function weight(read: formats.Reader, element: number): ShaderExpr
+        if format.whole then
+          return shader.bitcastFloat(read.word(element * 2))
+        end
+
+        return formats.half(read.half(element), spec.packed)
+      end
+
+      each(columns // 4, function(index)
+        local read = reader(weights, start + index * uint(width), parity)
+        local values = shader.vec4(weight(read, 0), weight(read, 1), weight(read, 2), weight(read, 3))
+        add(function(first) return shader.dot(four(input, columns, first, index), values) end)
+      end)
+
+      local whole = columns // 4
+      local read = reader(weights, start + uint(whole * width), parity)
+      for element = 0, columns % 4 - 1 do
+        local value = weight(read, element)
+        add(function(first) return value * input[first + uint(whole * 4 + element)] end)
+      end
+    end)
+
+    for number, sum in sums do
+      local function write()
+        local place = if size == 1 then position else position + uint(number - 1)
+        shader.write(frame.pass.output, place * uint(total) + frame.at.y + row, sum.value)
+      end
+
+      if left then
+        shader.when(shader.less(uint(number - 1), left), write)
+      else
+        write()
+      end
+    end
+  end
+
+  return compute(
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed} by {together}`,
+    { WorkgroupSize },
+    true,
+    reads,
+    { output = shader.float },
+    function(frame)
+      local row = frame.id.x
+      shader.when(shader.less(row, uint(rows)), function()
+        if together == 1 then
+          run(frame, row, frame.id.y, 1)
+          return
+        end
+
+        local position = frame.id.y * uint(together)
+        local left = frame.pass.count[uint(0)] - position
+        shader.when(
+          shader.equal(left, uint(1)),
+          function() run(frame, row, position, 1) end,
+          function() run(frame, row, position, together, left) end
+        )
       end)
     end,
-    function(positions) return { groups(rows), positions } end
+    function(positions) return { groups(rows), math.ceil(positions / together) } end
   )
 end
 
