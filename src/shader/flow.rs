@@ -2,6 +2,7 @@
 //! is computed, so a value is read only where it exists and derivatives only where every fragment
 //! agrees on the path.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::shader::expression::{Builtin, Expression, ExpressionId, Place, PlaceRoot, SourceOrigin};
@@ -420,35 +421,148 @@ pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool]) -> Vec
     uniform
 }
 
-/// Which locals every invocation of `stage` agrees on: none that one stores a differing value into,
-/// or stores into on a path they disagree about, and no loop index whose count differs.
+/// What the search for non-uniform locals goes through: each local and each block of a body.
+#[derive(Clone, Copy)]
+enum Reached {
+    Expression(usize),
+    Local(usize),
+    Block(usize),
+}
+
+/// What turns non-uniform with each expression, local and block.
+#[derive(Default)]
+struct Spread {
+    /// The locals a value is stored into, and the blocks it decides the path to.
+    stored: HashMap<usize, Vec<usize>>,
+    decided: HashMap<usize, Vec<usize>>,
+    /// The locals stored into in a block, and the blocks in it.
+    blocks: Vec<(Vec<usize>, Vec<usize>)>,
+    /// Locals that differ whatever is stored.
+    varying: Vec<usize>,
+}
+
+impl Spread {
+    fn block(&mut self, body: &[Statement]) -> usize {
+        let block = self.blocks.len();
+        self.blocks.push((Vec::new(), Vec::new()));
+        for statement in body {
+            match statement {
+                Statement::Store { local, value, .. } => self.store(block, *local, *value),
+                Statement::Atomic { result, value, .. } => {
+                    // What it gives back differs between invocations, whatever its value.
+                    self.store(block, *result, *value);
+                    self.varying.push(result.index());
+                }
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                    ..
+                } => {
+                    self.inner(block, *condition, accept);
+                    self.inner(block, *condition, reject);
+                }
+                Statement::Loop { index, count, body, .. } => {
+                    self.store(block, *index, *count);
+                    self.inner(block, *count, body);
+                }
+                Statement::Emit(_)
+                | Statement::Write { .. }
+                | Statement::Barrier { .. }
+                | Statement::SharedWrite { .. }
+                | Statement::MatrixClear { .. }
+                | Statement::MatrixAdd { .. }
+                | Statement::MatrixWrite { .. }
+                | Statement::Discard { .. } => {}
+            }
+        }
+        block
+    }
+
+    fn store(&mut self, block: usize, local: LocalId, value: ExpressionId) {
+        self.stored.entry(value.index()).or_default().push(local.index());
+        self.blocks[block].0.push(local.index());
+    }
+
+    fn inner(&mut self, block: usize, decides: ExpressionId, body: &[Statement]) {
+        let inner = self.block(body);
+        self.decided.entry(decides.index()).or_default().push(inner);
+        self.blocks[block].1.push(inner);
+    }
+}
+
+/// Which expressions and locals every invocation of `stage` agrees on: no local that one stores a
+/// differing value into, or stores into on a path they disagree about, and no loop index whose count
+/// differs. What differs is followed to what it makes differ, each thing once: a program's size is
+/// its author's to choose.
 pub fn uniform_locals(program: &Program, stage: Stage, reachable: &[bool]) -> (Vec<bool>, Vec<bool>) {
     let mut locals = vec![true; program.locals.len()];
-    // Each pass can only turn locals non-uniform, so this ends within one pass per local.
-    loop {
-        let uniform = uniformity(program, reachable, &locals);
-        let mut changed = false;
-        let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
-        walk(&program.bodies[stage as usize], &known, &mut |statement, agreed| {
-            // What an atomic update gives back differs between invocations, whatever its value.
-            let (local, value, varies) = match statement {
-                Statement::Store { local, value, .. } => (*local, *value, false),
-                Statement::Loop { index, count, .. } => (*index, *count, false),
-                Statement::Atomic { result, value, .. } => (*result, *value, true),
-                _ => return,
-            };
-            if let Some(slot) = locals.get_mut(local.index())
-                && *slot
-                && (varies || !(agreed && known(value)))
-            {
-                *slot = false;
-                changed = true;
+    let mut uniform = uniformity(program, reachable, &locals);
+    let mut spread = Spread::default();
+    spread.block(&program.bodies[stage as usize]);
+
+    // What each expression is computed into, and where each local is read.
+    let mut computed: Vec<Vec<usize>> = vec![Vec::new(); uniform.len()];
+    let mut read: Vec<Vec<usize>> = vec![Vec::new(); locals.len()];
+    for (index, expression) in program.expressions.iter().enumerate() {
+        if !reachable[index] {
+            continue;
+        }
+        if let Expression::Local(local) = expression
+            && let Some(reads) = read.get_mut(local.index())
+        {
+            reads.push(index);
+        }
+        for operand in expression.operands().iter() {
+            if let Some(into) = computed.get_mut(operand.index()) {
+                into.push(index);
             }
-        });
-        if !changed {
-            return (uniform, locals);
         }
     }
+
+    let mut waiting: Vec<Reached> = (0..uniform.len())
+        .filter(|index| !uniform[*index])
+        .map(Reached::Expression)
+        .chain(spread.varying.iter().copied().map(Reached::Local))
+        .collect();
+    let mut apart = vec![false; spread.blocks.len()];
+    while let Some(reached) = waiting.pop() {
+        match reached {
+            Reached::Expression(index) => {
+                let stored = spread.stored.get(&index).into_iter().flatten();
+                let decided = spread.decided.get(&index).into_iter().flatten();
+                waiting.extend(stored.copied().map(Reached::Local));
+                waiting.extend(decided.copied().map(Reached::Block));
+                for into in std::mem::take(&mut computed[index]) {
+                    if std::mem::replace(&mut uniform[into], false) {
+                        waiting.push(Reached::Expression(into));
+                    }
+                }
+            }
+            Reached::Local(index) => {
+                let Some(agreed) = locals.get_mut(index) else {
+                    continue;
+                };
+                if !std::mem::replace(agreed, false) {
+                    continue;
+                }
+                for into in &read[index] {
+                    if std::mem::replace(&mut uniform[*into], false) {
+                        waiting.push(Reached::Expression(*into));
+                    }
+                }
+            }
+            Reached::Block(index) => {
+                if std::mem::replace(&mut apart[index], true) {
+                    continue;
+                }
+                let (stored, inner) = &spread.blocks[index];
+                waiting.extend(stored.iter().copied().map(Reached::Local));
+                waiting.extend(inner.iter().copied().map(Reached::Block));
+            }
+        }
+    }
+    (uniform, locals)
 }
 
 /// What a derivative-taking expression is called, and what to do instead where fragments may
@@ -465,5 +579,98 @@ pub fn derivative(expression: &Expression) -> Option<(&'static str, &'static str
             Some((function.name(), "take it before the shader.when or shader.loop"))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::build::{Site, Value};
+    use crate::shader::{BinaryOperator, ProgramBuilder};
+
+    /// What [`uniform_locals`] finds, by going over the whole program until nothing changes.
+    fn slowly(program: &Program, stage: Stage, reachable: &[bool]) -> (Vec<bool>, Vec<bool>) {
+        let mut locals = vec![true; program.locals.len()];
+        loop {
+            let uniform = uniformity(program, reachable, &locals);
+            let before = locals.clone();
+            let known = |expression: ExpressionId| uniform[expression.index()];
+            walk(
+                &program.bodies[stage as usize],
+                &known,
+                &mut |statement, agreed| match statement {
+                    Statement::Store { local, value, .. } => locals[local.index()] &= agreed && known(*value),
+                    Statement::Loop { index, count, .. } => locals[index.index()] &= agreed && known(*count),
+                    Statement::Atomic { result, .. } => locals[result.index()] = false,
+                    _ => {}
+                },
+            );
+            if locals == before {
+                return (uniform, locals);
+            }
+        }
+    }
+
+    struct Numbers(u32);
+
+    impl Numbers {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as usize % limit
+        }
+    }
+
+    /// A few statements over `vars`, some in blocks of their own.
+    fn body(site: &mut Site<'_>, numbers: &mut Numbers, vars: &[LocalId], seeds: [Value; 2], depth: usize) {
+        for _ in 0..=numbers.below(4) {
+            let from = match numbers.below(4) {
+                0 => seeds[numbers.below(2)],
+                _ => site.read_local(vars[numbers.below(vars.len())]).expect("a read"),
+            };
+            match numbers.below(if depth == 0 { 2 } else { 4 }) {
+                0 => site.store(vars[numbers.below(vars.len())], from).expect("a store"),
+                1 => {
+                    let other = site.read_local(vars[numbers.below(vars.len())]).expect("a read");
+                    let sum = site.add(from, other).expect("a sum");
+                    site.store(vars[numbers.below(vars.len())], sum).expect("a store");
+                }
+                2 => {
+                    let limit = site.uint(3);
+                    let less = site.binary(BinaryOperator::Less, from, limit).expect("a condition");
+                    site.begin_if(less).expect("an if");
+                    body(site, numbers, vars, seeds, depth - 1);
+                    if numbers.below(2) == 0 {
+                        site.begin_else().expect("an else");
+                        body(site, numbers, vars, seeds, depth - 1);
+                    }
+                    site.end_if().expect("its end");
+                }
+                _ => {
+                    site.begin_loop(from).expect("a loop");
+                    body(site, numbers, vars, seeds, depth - 1);
+                    site.end_loop().expect("its end");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locals_are_uniform_exactly_where_a_whole_search_says() {
+        let mut mixed = 0;
+        for seed in 0..3000 {
+            let mut numbers = Numbers(seed);
+            let mut builder = ProgramBuilder::compute([4, 1, 1]);
+            let mut site = builder.site();
+            site.enter(Stage::Compute).expect("the stage");
+            let seeds = [site.uint(2), site.builtin(Builtin::LocalInvocationIndex)];
+            let vars: Vec<LocalId> = (0..6).map(|_| site.var(seeds[0]).expect("a var")).collect();
+            body(&mut site, &mut numbers, &vars, seeds, 4);
+            let program = builder.program();
+            let reachable = vec![true; program.expressions.len()];
+            let found = uniform_locals(program, Stage::Compute, &reachable);
+            assert_eq!(found, slowly(program, Stage::Compute, &reachable), "program {seed}");
+            mixed += usize::from(found.1.contains(&true) && found.1.contains(&false));
+        }
+        assert!(mixed > 500, "{mixed} programs had locals of both kinds");
     }
 }
