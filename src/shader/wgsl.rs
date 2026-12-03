@@ -515,7 +515,7 @@ impl Lowering<'_> {
                     self.statements(body, bit, depth + 1);
                     emit!(self, "{indent}}}\n");
                 }
-                Statement::Barrier { .. } => emit!(self, "{indent}workgroupBarrier();\n"),
+                Statement::Barrier { .. } => emit!(self, "{indent}workgroupBarrier();\n{indent}storageBarrier();\n"),
                 Statement::MatrixClear { matrix, .. } => {
                     emit!(self, "{indent}l{} = coop_mat16x16<f32, C>();\n", matrix.index());
                 }

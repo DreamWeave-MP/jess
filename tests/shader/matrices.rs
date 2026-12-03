@@ -48,6 +48,7 @@ fn a_product_lowers_to_matrices_kept_inside_what_holds_them() {
         "var<workgroup> h0: array<f16, 256>;",
         "var<storage, read> b_pass_input: array<f16>;",
         "workgroupBarrier();",
+        "storageBarrier();",
         "l0 = coop_mat16x16<f32, C>();",
         "let left = max(min(16u, (256u - 16u) / 15u), 0u) / 8u * 8u;",
         "let left_at = min(0u, 256u - 16u - 15u * left) / 8u * 8u;",

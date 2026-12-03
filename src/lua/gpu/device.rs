@@ -253,7 +253,9 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     device
         .getter("room", |this: &LuaGpuDevice, call: &Call<'_>| -> l3i::Result<StackResults> {
             let room = this.gpu.room();
-            push_table(call, 0, 2, |frame, table| {
+            let loads = u32::try_from(this.gpu.room_for_loads()).unwrap_or(u32::MAX);
+            push_table(call, 0, 3, |frame, table| {
+                table.raw_set_value(frame, "loads", &f64::from(loads))?;
                 // The room left is at most a few hundred million: well below 2^53.
                 #[allow(clippy::cast_precision_loss)]
                 {

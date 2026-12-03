@@ -177,6 +177,14 @@ impl Drop for Loader {
 }
 
 impl Gpu {
+    /// How many more loads may start now.
+    #[must_use]
+    pub fn room_for_loads(&self) -> usize {
+        let loader = self.loader.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = loader.as_ref().map_or(0, |running| running.waiting.load(Ordering::Acquire));
+        WAITING.saturating_sub(waiting)
+    }
+
     /// Puts `size` bytes of `file` from `from` into `buffer` at `to`, on the device's loading
     /// thread. They land as they are read, outside the changes a commit applies: work submitted
     /// before the load finishes may see some of them.
@@ -485,6 +493,7 @@ mod tests {
         let running = gpu.start_loader().unwrap();
         running.waiting.store(WAITING, Ordering::Release);
         *gpu.loader.lock().unwrap() = Some(running);
+        assert_eq!(gpu.room_for_loads(), 0);
         let file = || File::open(std::env::current_exe().unwrap()).unwrap();
         let refused = gpu.load_file(&job.buffer, 0, file(), 0, 16).unwrap_err();
         assert_eq!(

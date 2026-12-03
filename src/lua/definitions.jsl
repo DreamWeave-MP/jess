@@ -1376,7 +1376,7 @@ declare extern type GpuDevice with
   function render(self, pass: GpuPass): ()
   function dispatch(self, work: GpuDispatch): ()
   sets: GpuDrawSets
-  room: { changes: number, bytes: number }
+  room: { changes: number, bytes: number, loads: number }
   function commit(self): boolean
   function drawSet(self, desc: GpuDrawSetDesc): GpuDrawSet
   function drawSets(self): GpuDrawSets
@@ -2533,7 +2533,7 @@ A commit happens at the end of every frame under an application's host, at `jess
 | Member | Does |
 | --- | --- |
 | `commit()` | Applies everything changed since the last commit, saying whether there was anything. |
-| `room` | How much more fits before the next commit: 65 536 changes carrying 256 MiB of data a frame. A change that doesn't fit is refused, naming what waits; commit, or change less. |
+| `room` | How much more fits before the next commit: 65 536 changes carrying 256 MiB of data a frame. A change that doesn't fit is refused, naming what waits; commit, or change less. `loads` is how many more `writeFile`s may start now, of the 64 that may be going at once. |
 
 ## Resources
 
@@ -4279,7 +4279,7 @@ shader.program {
 Some GPUs multiply small matrices with hardware made for it. A compute program reaches it with these three, on a device whose `matrices` is true:
 
 - **`shader.halves(length)`** is memory one workgroup shares: `length` half-precision floats, zero at first. `:write(index, value)` stores a `Float`, or a `Vec4f` at four indices in a row, rounding to halves. A program shares at most 8192 of them.
-- **`shader.barrier()`** waits for the whole workgroup, so that everyone sees what was written to shared halves before it. It and everything about a matrix run where every invocation of the workgroup agrees to: one inside a `shader.when` or `shader.loop` decided by an invocation's own place is refused.
+- **`shader.barrier()`** waits for the whole workgroup, so that everyone sees what the workgroup wrote to shared halves and storage buffers before it. It and everything about a matrix run where every invocation of the workgroup agrees to: one inside a `shader.when` or `shader.loop` decided by an invocation's own place is refused.
 - **`shader.matrix()`** is a 16×16 matrix of floats, zero where it is made. `:add(left, leftFirst, leftStride, right, rightFirst, rightStride)` adds a product to it: `left` is shared halves, whose rows start `leftStride` apart, and `right` a `read` storage buffer of `UInt`s, two halves each, whose columns start `rightStride` apart, all counted in halves. `:write(buffer, first, stride)` writes it to a `readWrite` storage buffer of `Float`s, each column `stride` after the one before.
 
 Every invocation of the workgroup gives a matrix the same numbers, which is checked, and the workgroup has 32 invocations or a multiple. Where a matrix begins and its stride are multiples of 8 halves where it is read and of 4 floats where it is written, by a stride of at least 4: a constant that isn't is refused, and any other is rounded down to one. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.
