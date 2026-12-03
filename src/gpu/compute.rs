@@ -49,11 +49,10 @@ impl Gpu {
         workgroup_size: [u32; 3],
     ) -> Result<ComputePipeline, GpuError> {
         let groups = self.groups(program, &module.layout.groups, wgpu::ShaderStages::COMPUTE)?;
-        let compile = || {
-            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(module.source.as_str().into()),
-            });
+        let compile = |source| {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
             let layouts: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Group::raw_layout).collect();
             let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
@@ -70,8 +69,8 @@ impl Gpu {
             })
         };
         let raw = with_stack(|| {
-            compiles(&module.source)?;
-            self.checked(compile)
+            let source = compiles(&module.source, self.info.packed_halves)?;
+            self.checked(|| compile(source))
         })?;
         Ok(ComputePipeline {
             raw: Contained::new(raw),

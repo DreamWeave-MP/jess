@@ -283,11 +283,10 @@ impl Gpu {
                 })
             })
             .collect();
-        let compile = || {
-            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(module.source.as_str().into()),
-            });
+        let compile = |source| {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
             let layouts: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Group::raw_layout).collect();
             let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
@@ -331,8 +330,8 @@ impl Gpu {
             })
         };
         let raw = with_stack(|| {
-            compiles(&module.source)?;
-            self.checked(compile)
+            let source = compiles(&module.source, self.info.packed_halves)?;
+            self.checked(|| compile(source))
         })?;
         Ok(RenderPipeline {
             raw: Contained::new(raw),
@@ -456,17 +455,30 @@ impl Gpu {
 /// nothing of the device's is half done, and the device is as good as before. What it refuses
 /// without panicking is left for wgpu to refuse. A backend with a compiler of its own is under
 /// [`guarded`](super::guarded) alone.
-pub fn compiles(source: &str) -> Result<(), GpuError> {
+///
+/// Gives what wgpu is to make the program of: what was parsed, if every device takes it (`packed`
+/// says the device unpacks halves), and otherwise the text. wgpu has no text to show beside what it
+/// refuses of a parsed program, and panics looking for it, so it is given none it might refuse.
+pub fn compiles(source: &str, packed: bool) -> Result<wgpu::ShaderSource<'_>, GpuError> {
     std::panic::catch_unwind(|| {
         #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         use wgpu::naga::back;
         use wgpu::naga::front;
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+        let text = || wgpu::ShaderSource::Wgsl(source.into());
         let Ok(module) = front::wgsl::parse_str(source) else {
-            return;
+            return text();
         };
-        let Ok(info) = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module) else {
-            return;
+        let mut common = Capabilities::empty();
+        common.set(Capabilities::SHADER_FLOAT16_IN_FLOAT32, packed);
+        let plain = Validator::new(ValidationFlags::all(), common).validate(&module).ok();
+        let anywhere = plain.is_some();
+        let Some(info) = plain.or_else(|| {
+            Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .ok()
+        }) else {
+            return text();
         };
         #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         {
@@ -478,6 +490,11 @@ pub fn compiles(source: &str) -> Result<(), GpuError> {
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
         drop(info);
+        if anywhere {
+            wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module))
+        } else {
+            text()
+        }
     })
     .map_err(|payload| {
         GpuError::Backend(format!(

@@ -595,13 +595,30 @@ mod tests {
             }";
         #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         {
-            let failed = pipeline::compiles(source).unwrap_err().to_string();
+            let failed = pipeline::compiles(source, true).unwrap_err().to_string();
             assert!(
                 failed.starts_with("the GPU refused it: the GPU library can't compile the program: "),
                 "{failed}"
             );
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-        pipeline::compiles(source).unwrap();
+        pipeline::compiles(source, true).unwrap();
+    }
+
+    #[test]
+    fn a_program_is_given_parsed_where_every_device_takes_it_and_as_text_elsewhere() {
+        let parsed = |source: &str, packed| {
+            let given = pipeline::compiles(source, packed).unwrap();
+            matches!(given, wgpu::ShaderSource::Naga(_))
+        };
+        let plain = "@compute @workgroup_size(1) fn main() {}";
+        let halves = "@group(0) @binding(0) var<storage, read_write> to: array<vec2<f32>>;
+            @compute @workgroup_size(1) fn main() { to[0] = unpack2x16float(arrayLength(&to)); }";
+        let special = "enable f16; @compute @workgroup_size(1) fn main() { var half = 1h; half += 1h; }";
+        assert!(parsed(plain, false));
+        assert!(parsed(halves, true));
+        assert!(!parsed(halves, false));
+        assert!(!parsed(special, true));
+        assert!(!parsed("not a program", true));
     }
 }
