@@ -75,6 +75,7 @@ pub const FILES: &[(&str, &str)] = &[
         "src/tensor/formats.jsl",
         include_str!("../../jpk/builtin/src/tensor/formats.jsl"),
     ),
+    ("src/tensor/graph.jsl", include_str!("../../jpk/builtin/src/tensor/graph.jsl")),
     ("src/tensor/init.jsl", include_str!("../../jpk/builtin/src/tensor/init.jsl")),
     (
         "src/tensor/kernels.jsl",
@@ -127,6 +128,10 @@ pub const FILES: &[(&str, &str)] = &[
     ("tests/sse/run.jsl", include_str!("../../jpk/builtin/tests/sse/run.jsl")),
     ("tests/style/run.jsl", include_str!("../../jpk/builtin/tests/style/run.jsl")),
     ("tests/tensor/gpu.jsl", include_str!("../../jpk/builtin/tests/tensor/gpu.jsl")),
+    (
+        "tests/tensor/graph.jsl",
+        include_str!("../../jpk/builtin/tests/tensor/graph.jsl"),
+    ),
     ("tests/tensor/run.jsl", include_str!("../../jpk/builtin/tests/tensor/run.jsl")),
 ];
 

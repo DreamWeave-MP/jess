@@ -562,7 +562,7 @@ function kernels.rotate(spec: { heads: number, dimensions: number, halves: boole
   )
 end
 
---- Puts every position's row into a cache of rows, from row `at.x`.
+--- Puts rows of `input`, from row `at.y`, into a cache of rows, from row `at.x`.
 function kernels.store(spec: { columns: number }): Kernel
   local columns = spec.columns
   positive('store', { columns = columns })
@@ -576,7 +576,7 @@ function kernels.store(spec: { columns: number }): Kernel
     { cache = element },
     function(frame)
       shader.when(shader.less(frame.id.x, uint(count)), function()
-        local value = frame.pass.input[frame.id.y * uint(count) + frame.id.x]
+        local value = frame.pass.input[(frame.at.y + frame.id.y) * uint(count) + frame.id.x]
         shader.write(frame.pass.cache, (frame.at.x + frame.id.y) * uint(count) + frame.id.x, value)
       end)
     end,

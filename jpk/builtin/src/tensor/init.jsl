@@ -5,10 +5,16 @@
 -- A tensor is a range of a buffer, a shape, and a format; none of its elements is ever in Luau.
 -- A kernel is a compute program written for one shape, and is made once.
 local formats = require '@self/formats'
+local makeGraph = require '@self/graph'
 local kernels = require '@self/kernels'
 
 export type Kernel = kernels.Kernel
 export type Step = kernels.Step
+export type Graph = makeGraph.Graph
+export type Model = makeGraph.Model
+export type Value = makeGraph.Value
+export type GraphOptions = makeGraph.Options
+export type Looking = makeGraph.Looking
 
 --- A tensor: `shape` from the slowest dimension to the fastest, `bytes` bytes from `offset`.
 export type Tensor = {
@@ -50,6 +56,8 @@ export type Engine = {
   --- Binds buffers by the names the kernel's program gives them.
   bind: (self: Engine, kernel: Kernel, buffers: { [string]: Bindable }) -> Bound,
   arena: (self: Engine, block: number?) -> Arena,
+  --- A graph to add nodes to and compile.
+  graph: (self: Engine, options: GraphOptions) -> Graph,
 }
 
 local tensor = {}
@@ -269,6 +277,17 @@ function tensor.engine(device: GpuDevice): Engine
     bind = function(_: Engine, kernel: Kernel, buffers: { [string]: Bindable }): Bound
       return bind(kernel, buffers)
     end,
+    graph = function(_: Engine, options: GraphOptions): Graph
+      local tools: makeGraph.Tools = {
+        device = device,
+        pipeline = function(kernel) return make(kernel).pipeline end,
+        numbers = function(kernel) return make(kernel).numbers end,
+        windows = function(matrix) return tensor.windows(device, matrix) end,
+        turns = tensor.turns,
+      }
+
+      return makeGraph(tools, options)
+    end,
     arena = function(_: Engine, block: number?): Arena return arena(device, block or 64 * 2 ^ 20) end,
   }
 end
@@ -397,6 +416,76 @@ has four whole numbers a run can change without a pipeline or a bind group being
   largest first, the first of equals first. `tensor.kernels.topCandidates` is how many `found` holds.
 
 {{ api_symbol(value="@jess/tensor.turns") }}
+
+## Graphs
+
+{{ api_symbol(value="@jess/tensor.GraphOptions") }}
+
+{{ api_symbol(value="@jess/tensor.Graph") }}
+
+`engine:graph` starts a graph: nodes with static shapes, checked as they are added, whose errors name
+the node. `compile` makes one [`GpuPlan`](@/docs/api/gpu.md) of it, a compute pass a kernel, so a
+forward pass is one submission and `model.plan:timings()` names every kernel. Weights stay the
+buffers they are. Activations are the plan's, and share memory; what `keep` names, and the keys and
+values of each attention, stay from run to run.
+
+One plan reads a prompt and decodes after it: a graph has room for `positions` a run and takes any
+number up to that, and a run makes nothing. `limits` bounds what a graph from a file may ask for,
+and one past it is refused as it is built.
+
+{{ api_symbol(value="@jess/tensor.Model") }}
+
+A model of one layer, with random weights, decoding a few positions:
+
+```luau
+--!strict
+local tensor = require '@jess/tensor'
+
+local Vocabulary, Width = 64, 32
+local device = jess.gpu.device()
+local engine = tensor.engine(device)
+local arena = engine:arena()
+
+local function random(shape: { number }): tensor.Tensor
+  local made = arena:tensor('f32', shape)
+  local bytes = buffer.create(made.bytes)
+  for offset = 0, made.bytes - 4, 4 do
+    buffer.writef32(bytes, offset, math.random() - 0.5)
+  end
+
+  made.buffer:write(made.offset, bytes)
+  return made
+end
+
+local embedding = random { Vocabulary, Width }
+local query, key = random { Width, Width }, random { Width, Width }
+local value, scale = random { Width, Width }, random { Width }
+
+local graph = engine:graph { name = 'small', positions = 4, capacity = 64 }
+local state = graph:lookup('embedding', embedding)
+local normal = graph:norm('norm', state, scale, 1e-5)
+local seen = graph:attention(
+  'attention',
+  graph:multiply('query', normal, query),
+  graph:multiply('key', normal, key),
+  graph:multiply('value', normal, value),
+  { heads = 4, dimensions = 8, base = 10000 }
+)
+
+local sum = graph:chain('sum', { state, seen }, { { 'add', 2 } })
+local logits = graph:multiply('logits', graph:last('last', sum), embedding)
+local best = graph:top('best', logits, 1)
+graph:keep(best)
+
+local model = graph:compile()
+local indices, position = { 1, 2, 3 }, 0
+for _ = 1, 5 do
+  model:run(indices, position)
+  position += #indices
+  indices = { buffer.readu32(model:read 'best', 0) }
+  print(indices[1])
+end
+```
 
 ## How close a result is
 
