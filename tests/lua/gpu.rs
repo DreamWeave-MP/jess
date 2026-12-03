@@ -2524,6 +2524,43 @@ fn a_plan_without_a_viewport_changes_its_workgroups() {
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
+/// A plan with no viewport copies what its compute pass wrote.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_plan_without_a_viewport_copies() {
+    let Some(runtime) = gpu_runtime("a_plan_without_a_viewport_copies") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{COUNTING_PLAN}{}",
+            r"
+            local copying = device:plan({
+              buffers = { { name = 'counts', size = 64, kept = true }, { name = 'copied', size = 32, kept = true } },
+              passes = {
+                {
+                  name = 'count',
+                  kind = 'compute',
+                  pipeline = count,
+                  pass = { [0] = 'counts' },
+                  storage = { { buffer = 'counts', load = true } },
+                  workgroups = 3,
+                },
+                { name = 'copy', kind = 'copy', from = { buffer = 'counts', offset = 32 }, to = 'copied', size = 32 },
+              },
+            })
+            assert(copying.viewport == nil)
+            copying:run()
+            copying:run()
+            local copied = copying:read('copied')
+            for index = 0, 7 do
+              assert(buffer.readu32(copied, index * 4) == (if index < 4 then 2 else 0))
+            end
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
 /// What a plan with no viewport, and `setWorkgroups`, refuse.
 #[cfg(feature = "gpu")]
 #[test]
