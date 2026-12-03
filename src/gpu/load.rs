@@ -180,8 +180,12 @@ impl Gpu {
     /// How many more loads may start now.
     #[must_use]
     pub fn room_for_loads(&self) -> usize {
-        let loader = self.loader.lock().unwrap_or_else(PoisonError::into_inner);
-        let waiting = loader.as_ref().map_or(0, |running| running.waiting.load(Ordering::Acquire));
+        let waiting = self
+            .loader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |running| running.waiting.load(Ordering::Acquire));
         WAITING.saturating_sub(waiting)
     }
 
