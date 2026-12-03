@@ -815,8 +815,8 @@ local function graph(tools: Tools, options: Options): Graph
           local workgroups = one.kernel.workgroups(now, position + now)
           local before = one.workgroups
           if workgroups[1] ~= before[1] or workgroups[2] ~= before[2] or workgroups[3] ~= before[3] then
-            one.workgroups = workgroups
             one.plan:setWorkgroups(one.pass.name, workgroups)
+            one.workgroups = workgroups
           end
         end
 

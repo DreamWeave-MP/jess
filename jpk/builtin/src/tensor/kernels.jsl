@@ -952,6 +952,10 @@ local function most(kernel: string, count: number)
   end
 end
 
+--- The most `topMerge` may take: its candidates, each beside every one it keeps. One invocation does
+--- it all, and a GPU that is busy too long is reset by its driver.
+local MostMerged = 2 ^ 26
+
 --- The best `count` of each 512 of `total` values, to be merged: `found` holds `count` a chunk.
 function kernels.topChunks(spec: { total: number, count: number }): Kernel
   local total, count = spec.total, spec.count
@@ -985,6 +989,10 @@ function kernels.topMerge(spec: { total: number, count: number }): Kernel
   positive('topMerge', { total = total, count = count })
   most('topMerge', count)
   local candidates = math.ceil(total / ChunkSize) * count
+  if candidates * count > MostMerged then
+    error(`@jess/tensor: topMerge can't find {count} of {total}: that is too much for one pass`)
+  end
+
   return compute(
     `topMerge {count} of {total}`,
     { 1 },
@@ -996,6 +1004,11 @@ function kernels.topMerge(spec: { total: number, count: number }): Kernel
       keepBest(frame.pass.best, uint(0), count, uint(candidates), function(index)
         local one = found[index]
         return one.x, shader.bitcastFloat(one.y)
+      end)
+      -- A buffer is whole vectors, so one for an odd count has an entry to spare.
+      shader.when(shader.less(uint(count), shader.arrayLength(frame.pass.best)), function()
+        local spare = shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
+        shader.write(frame.pass.best, uint(count), spare)
       end)
     end,
     function() return { 1 } end

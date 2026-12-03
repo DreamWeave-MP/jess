@@ -150,6 +150,15 @@ local function graphOf(given: Network, options: tensor.GraphOptions): tensor.Gra
   return graph
 end
 
+local function words(values: { number }): buffer
+  local bytes = buffer.create(#values * 4)
+  for index, value in values do
+    buffer.writef32(bytes, (index - 1) * 4, value)
+  end
+
+  return bytes
+end
+
 local function multiply(by: Matrix, input: Row): Row
   local values, sizes = oracle.multiply(by.format, by.bytes, 0, by.rows, by.columns, input.values)
   local errors = table.create(by.rows, 0)
@@ -487,6 +496,54 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     expect(function() model:run({ 1, 2 }, 3) end).toThrow('not 2 from 3')
   end)
 
+  suite.it('gives no more candidates than it was asked for', function()
+    -- Every score is below 0, so the zeros of an entry nothing wrote would be the best of all.
+    local embedding = matrix('f32', 1, 4, 1)
+    for index = 0, 3 do
+      embedding.tensor.buffer:write(embedding.tensor.offset + index * 4, words { if index == 2 then -1 else -5 })
+    end
+
+    local graph = engine:graph { positions = 1, capacity = 1 }
+    graph:keep(graph:top('best', graph:last('last', graph:lookup('rows', embedding.tensor)), 1))
+    local model = graph:compile()
+    model:run({ 0 }, 0)
+    local best = model:read 'best'
+    expect(buffer.readu32(best, 0)).toBe(2)
+    for at = 8, buffer.len(best) - 8, 8 do
+      expect(buffer.readu32(best, at)).toBe(0xffffffff)
+    end
+  end)
+
+  suite.it('runs every position after a run that found no room for its changes', function()
+    local embedding = matrix('f32', 8, 4, 1)
+    for index = 0, 7 do
+      local value = index + 1
+      embedding.tensor.buffer:write(embedding.tensor.offset + index * 16, words { value, value, value, value })
+    end
+
+    local graph = engine:graph { positions = 4, capacity = 4 }
+    graph:keep(graph:lookup('rows', embedding.tensor))
+    local model = graph:compile()
+    model:run({ 0, 1 }, 0)
+    device:commit()
+    local other = device:buffer(16, 'storage')
+    -- Room for the run's four buffers, and not for its workgroups.
+    while device.room.changes > 4 do
+      other:write(0, words { 0 })
+    end
+
+    expect(function() model:run({ 4, 5, 6, 7 }, 0) end).toThrow('no room for another change')
+    device:commit()
+    model:run({ 4, 5, 6, 7 }, 0)
+    local rows = model:read 'rows'
+    local found: { number } = {}
+    for position = 0, 3 do
+      found[position + 1] = buffer.readf32(rows, position * 16)
+    end
+
+    expect(found).toEqual { 5, 6, 7, 8 }
+  end)
+
   suite.it('refuses an index that isn\'t a row, and leaves the model as it was', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     model:run({ 1 }, 0)
@@ -559,6 +616,9 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end).toThrow('another node has its name')
     local final = graph:last('final', state)
     expect(function() graph:top('best', final, 513) end).toThrow('at most 512')
+    expect(function()
+      tensor.kernels.topMerge { total = 2 ^ 21, count = 512 }
+    end).toThrow('too much for one pass')
     expect(function() engine:graph { positions = 1, capacity = 4, slices = 2 ^ 40 } end).toThrow('slices')
   end)
 end)
