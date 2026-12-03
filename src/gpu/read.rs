@@ -27,6 +27,8 @@ pub struct PendingRead {
     /// A texture's rows: their bytes, and how far apart the copy laid them.
     rows: Option<(usize, usize)>,
     bytes: Option<Vec<u8>>,
+    /// Why there will be no bytes, once that is known.
+    failed: Option<GpuError>,
 }
 
 impl PendingRead {
@@ -37,6 +39,7 @@ impl PendingRead {
     /// The device lost, or the copy failed.
     pub fn poll(&mut self) -> Result<Option<&[u8]>, GpuError> {
         if self.bytes.is_none() {
+            self.failed.clone().map_or(Ok(()), Err)?;
             polled(&self.device, wgpu::PollType::Poll)?;
             self.take()?;
         }
@@ -50,6 +53,7 @@ impl PendingRead {
     /// The device lost, or the copy failed.
     pub fn wait(&mut self) -> Result<&[u8], GpuError> {
         if self.bytes.is_none() {
+            self.failed.clone().map_or(Ok(()), Err)?;
             polled(&self.device, wgpu::PollType::wait_indefinitely())?;
             // The GPU has finished, and the loading thread's poll may be what hears of it.
             let (mapped, reported) = &*self.mapped;
@@ -85,6 +89,12 @@ impl PendingRead {
 
     /// The bytes out of the mapped staging buffer, if the mapping finished.
     fn take(&mut self) -> Result<(), GpuError> {
+        let taken = self.copied();
+        self.failed = taken.as_ref().err().cloned();
+        taken
+    }
+
+    fn copied(&mut self) -> Result<(), GpuError> {
         let finished = self.mapped.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Some(finished) = finished else {
             return Ok(());
@@ -148,6 +158,7 @@ impl Gpu {
             mapped,
             rows,
             bytes: None,
+            failed: None,
         })
     }
 

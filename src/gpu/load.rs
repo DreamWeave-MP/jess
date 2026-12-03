@@ -136,8 +136,14 @@ struct Job {
 }
 
 impl Job {
+    /// Ends the load, once: who waits for it may start another as soon as it is told.
     fn finish(&self, outcome: Result<(), GpuError>) {
-        self.state.lock().get_or_insert(outcome);
+        let mut ended = self.state.lock();
+        if ended.is_none() {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+            *ended = Some(outcome);
+        }
+        drop(ended);
         self.state.finished.notify_all();
     }
 }
@@ -147,7 +153,6 @@ impl Drop for Job {
     /// panicked or stopped first, failed.
     fn drop(&mut self) {
         self.finish(Err(GpuError::Backend("the device's loading thread stopped".to_owned())));
-        self.waiting.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -269,16 +274,22 @@ struct Worker {
 }
 
 impl Worker {
+    /// Serves until there is nothing more to. What it and a job hold is the driver's, and goes
+    /// inside it, after a panic too.
     fn run(mut self, waiting: &Receiver<Job>) {
-        self.serve(waiting);
-        // What it holds is the driver's too.
+        let mut job = None;
+        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.serve(waiting, &mut job);
+        })));
         let _inside = inside_driver();
+        drop(job);
         drop(self);
     }
 
-    fn serve(&mut self, waiting: &Receiver<Job>) {
+    /// Runs loads, with the one that is running in `now`.
+    fn serve(&mut self, waiting: &Receiver<Job>, now: &mut Option<Job>) {
         loop {
-            let job = match waiting.try_recv() {
+            let job = now.insert(match waiting.try_recv() {
                 Ok(job) => job,
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {
@@ -289,8 +300,8 @@ impl Worker {
                     };
                     job
                 }
-            };
-            let outcome = self.load(&job);
+            });
+            let outcome = self.load(job);
             if outcome.is_err() {
                 // One of them may never be mapped again.
                 self.clear();
@@ -298,7 +309,7 @@ impl Worker {
             job.finish(outcome);
             // It may hold the last of its buffer.
             let _inside = inside_driver();
-            drop(job);
+            *now = None;
         }
     }
 
@@ -437,6 +448,18 @@ mod tests {
             Err(GpuError::Backend("the device's loading thread stopped".to_owned()))
         );
         assert!(thread.join().is_err());
+        assert_eq!(waiting.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_load_makes_room_for_another_before_it_ends() {
+        let Some((_gpu, job)) = job("a_load_makes_room") else {
+            return;
+        };
+        job.finish(Ok(()));
+        assert_eq!(job.waiting.load(Ordering::Acquire), 0);
+        let waiting = Arc::clone(&job.waiting);
+        drop(job);
         assert_eq!(waiting.load(Ordering::Acquire), 0);
     }
 
