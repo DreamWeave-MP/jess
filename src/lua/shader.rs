@@ -24,7 +24,7 @@ use std::sync::Arc;
 use crate::shader::layout::{GroupLayout, MemberLayout, StructLayout, VertexBufferLayout};
 use crate::shader::{
     Access, AtomicOp, AttributeId, BinaryOperator, Builtin, DataType, Element, Field, Frequency, Function as ShaderFunction,
-    LocalId, Place, PlaceRoot, Program, ProgramBuilder, Rate, ResourceId, ResourceKind, Scalar, SharedId, Site,
+    LocalId, MOST_SHARED, Place, PlaceRoot, Program, ProgramBuilder, Rate, ResourceId, ResourceKind, Scalar, SharedId, Site,
     SourceOrigin, Stage, Step, StorageId, StructId, Swizzle, Type, UnaryOperator, ValidationError, Value,
 };
 use l3i::Runtime;
@@ -1589,7 +1589,15 @@ fn together(module: &Functions<'_>, shader: &Rc<Shader>) -> l3i::Result<()> {
     let state = shader.clone();
     module.function(
         "halves",
-        move |call: &Call<'_>, length: u32| -> l3i::Result<Owned<LuaShaderHalves>> {
+        move |call: &Call<'_>, length: f64| -> l3i::Result<Owned<LuaShaderHalves>> {
+            if length.fract() != 0.0 || !(1.0..=f64::from(MOST_SHARED)).contains(&length) {
+                return Err(error(format!(
+                    "shader.halves takes a whole number from 1 to {MOST_SHARED}, not {length}"
+                )));
+            }
+            // It was just held to what a u32 holds.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let length = length as u32;
             let build = state.build_for("halves", &[])?;
             let shared = at_site(call, &build, |site, _| site.halves(length).map_err(invalid))?;
             Ok(Owned(LuaShaderHalves { build, shared }))

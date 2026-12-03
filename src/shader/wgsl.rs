@@ -25,7 +25,9 @@ use crate::shader::interface::{
 use crate::shader::layout::{MemberLayout, ProgramLayout, StructLayout, value_extent};
 use crate::shader::program::Program;
 use crate::shader::types::Type;
-use crate::shader::validate::{Analysis, COMPUTE, FRAGMENT, VERTEX, ValidationError, analyze};
+use crate::shader::validate::{
+    Analysis, COMPUTE, FRAGMENT, READ_MULTIPLE, VERTEX, ValidationError, WRITE_MULTIPLE, analyze,
+};
 
 /// The vertex entry point's name.
 pub const VERTEX_ENTRY_POINT: &str = "vertex_main";
@@ -532,9 +534,10 @@ impl Lowering<'_> {
                     let halves = format!("h{}", left.index());
                     let length = format!("{}u", self.program.shared[left.index()].length);
                     emit!(self, "{indent}{{\n");
-                    let left = self.matrix_at("left", &halves, &length, *left_at, &indent);
+                    let left = self.matrix_at("left", &halves, &length, *left_at, READ_MULTIPLE, &indent);
                     let buffer = self.buffer(*right);
-                    let right = self.matrix_at("right", &buffer, &format!("arrayLength(&{buffer})"), *right_at, &indent);
+                    let length = format!("arrayLength(&{buffer})");
+                    let right = self.matrix_at("right", &buffer, &length, *right_at, READ_MULTIPLE, &indent);
                     emit!(
                         self,
                         "{indent}    l{matrix} = coopMultiplyAdd(coopLoadT<coop_mat16x16<f16, A>>({left}), \
@@ -544,7 +547,8 @@ impl Lowering<'_> {
                 Statement::MatrixWrite { matrix, output, at, .. } => {
                     let buffer = self.buffer(*output);
                     emit!(self, "{indent}{{\n");
-                    let to = self.matrix_at("to", &buffer, &format!("arrayLength(&{buffer})"), *at, &indent);
+                    let length = format!("arrayLength(&{buffer})");
+                    let to = self.matrix_at("to", &buffer, &length, *at, WRITE_MULTIPLE, &indent);
                     emit!(
                         self,
                         "{indent}    let sum = l{};\n{indent}    coopStore(sum, {to});\n{indent}}}\n",
@@ -562,23 +566,30 @@ impl Lowering<'_> {
         format!("b_{}_{}", buffer.frequency, buffer.name)
     }
 
-    /// Where a matrix is in `array`, `length` long, moved back inside where it isn't: WGSL checks no
-    /// matrix against what holds it. An array is never shorter than one row: validation and the
-    /// pipeline's smallest binding see to that. Both numbers are named first: naga 30 writes a
-    /// store before what its own statement computes, and panics.
+    /// Where a matrix is in `array`, `length` long, moved back inside where it isn't, and to a
+    /// `multiple`: WGSL checks no matrix against what holds it, nor for what Vulkan asks of a place.
+    /// An array is never shorter than a matrix at the least stride: validation and the pipeline's
+    /// smallest binding see to that. The least stride to read by is 0, and to write by a `multiple`,
+    /// since Vulkan has no matrix written over itself. Both numbers are named first: naga 30 writes
+    /// a store before what its own statement computes, and panics.
     fn matrix_at(
         &mut self,
         name: &str,
         array: &str,
         length: &str,
         [first, stride]: [ExpressionId; 2],
+        multiple: u32,
         indent: &str,
     ) -> String {
         let (first, stride) = (self.operand_text(first), self.operand_text(stride));
-        emit!(self, "{indent}    let {name} = min({stride}, ({length} - 16u) / 15u);\n");
+        let least = if multiple == WRITE_MULTIPLE { multiple } else { 0 };
         emit!(
             self,
-            "{indent}    let {name}_at = min({first}, {length} - 16u - 15u * {name});\n"
+            "{indent}    let {name} = max(min({stride}, ({length} - 16u) / 15u), {least}u) / {multiple}u * {multiple}u;\n"
+        );
+        emit!(
+            self,
+            "{indent}    let {name}_at = min({first}, {length} - 16u - 15u * {name}) / {multiple}u * {multiple}u;\n"
         );
         format!("&{array}[{name}_at], {name}")
     }

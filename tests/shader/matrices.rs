@@ -2,8 +2,8 @@
 
 use jess::shader::wgsl;
 use jess::shader::{
-    Access, Element, Frequency, MatrixProblem, ProgramBuilder, Rate, Site, Stage, StorageId, Type, ValidationError,
-    ValidationErrorKind,
+    Access, BinaryOperator, Builtin, Element, Frequency, LocalId, MatrixProblem, ProgramBuilder, Rate, Site, Stage,
+    StorageId, Swizzle, Type, ValidationError, ValidationErrorKind, Value,
 };
 
 fn buffers(site: &mut Site<'_>) -> [StorageId; 2] {
@@ -49,10 +49,11 @@ fn a_product_lowers_to_matrices_kept_inside_what_holds_them() {
         "var<storage, read> b_pass_input: array<f16>;",
         "workgroupBarrier();",
         "l0 = coop_mat16x16<f32, C>();",
-        "let left = min(16u, (256u - 16u) / 15u);",
-        "let left_at = min(0u, 256u - 16u - 15u * left);",
-        "let right = min(16u, (arrayLength(&b_pass_input) - 16u) / 15u);",
-        "let to_at = min(0u, arrayLength(&b_pass_output) - 16u - 15u * to);",
+        "let left = max(min(16u, (256u - 16u) / 15u), 0u) / 8u * 8u;",
+        "let left_at = min(0u, 256u - 16u - 15u * left) / 8u * 8u;",
+        "let right = max(min(16u, (arrayLength(&b_pass_input) - 16u) / 15u), 0u) / 8u * 8u;",
+        "let to = max(min(16u, (arrayLength(&b_pass_output) - 16u) / 15u), 4u) / 4u * 4u;",
+        "let to_at = min(0u, arrayLength(&b_pass_output) - 16u - 15u * to) / 4u * 4u;",
         "coopStore(sum, &b_pass_output[to_at], to);",
     ] {
         assert!(source.contains(line), "{line}\n{source}");
@@ -71,7 +72,7 @@ fn a_badly_made_matrix_is_refused() {
     let short = site.halves(255).unwrap();
     let (zero, stride) = (site.uint(0), site.uint(16));
     let (one, float) = (site.uint(1), site.float(1.0).unwrap());
-    let end = site.uint(256);
+    let (eight, end) = (site.uint(8), site.uint(256));
     assert_eq!(
         problem(site.write_halves(halves, end, float)),
         MatrixProblem::PastEnd { last: 256, length: 256 }
@@ -91,8 +92,21 @@ fn a_badly_made_matrix_is_refused() {
         MatrixProblem::Short(255)
     );
     assert_eq!(
-        problem(site.add_matrix(matrix, (halves, [one, stride]), (input, at))),
-        MatrixProblem::PastEnd { last: 256, length: 256 }
+        problem(site.add_matrix(matrix, (halves, [eight, stride]), (input, at))),
+        MatrixProblem::PastEnd { last: 263, length: 256 }
+    );
+    for place in [[one, stride], [zero, one]] {
+        let unaligned = MatrixProblem::Unaligned { found: 1, multiple: 8 };
+        assert_eq!(problem(site.add_matrix(matrix, (halves, place), (input, at))), unaligned);
+        assert_eq!(problem(site.add_matrix(matrix, (halves, at), (input, place))), unaligned);
+        assert_eq!(
+            problem(site.write_matrix(matrix, output, place)),
+            MatrixProblem::Unaligned { found: 1, multiple: 4 }
+        );
+    }
+    assert_eq!(
+        problem(site.write_matrix(matrix, output, [zero, zero])),
+        MatrixProblem::Unaligned { found: 0, multiple: 4 }
     );
     assert_eq!(
         problem(site.add_matrix(matrix, (halves, at), (output, at))),
@@ -122,4 +136,87 @@ fn matrices_are_only_in_a_compute_program() {
     assert_eq!(problem(site.halves(256)), MatrixProblem::Stage);
     assert_eq!(problem(site.barrier()), MatrixProblem::Stage);
     assert_eq!(problem(site.matrix()), MatrixProblem::Stage);
+}
+
+/// A compute program whose body has the invocation's own index, its workgroup's, and a matrix.
+fn together(body: impl FnOnce(&mut Site<'_>, Value, Value, LocalId, [StorageId; 2])) -> Vec<MatrixProblem> {
+    let mut builder = ProgramBuilder::compute([32, 1, 1]);
+    let mut site = builder.site();
+    let buffers = buffers(&mut site);
+    site.enter(Stage::Compute).unwrap();
+    let own = site.builtin(Builtin::LocalInvocationIndex);
+    let group = site.builtin(Builtin::WorkgroupId);
+    let group = site.swizzle(group, Swizzle::parse("x").unwrap()).unwrap();
+    let matrix = site.matrix().unwrap();
+    body(&mut site, own, group, matrix, buffers);
+    match builder.finish().and_then(|program| wgsl::lower(&program).map(drop)) {
+        Ok(()) => Vec::new(),
+        Err(errors) => errors
+            .into_iter()
+            .map(|error| match error.kind {
+                ValidationErrorKind::Matrix { problem } => problem,
+                other => panic!("{other:?}"),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn what_a_workgroup_does_together_is_where_all_of_it_is() {
+    let when = |site: &mut Site<'_>, value: Value| {
+        let three = site.uint(3);
+        let condition = site.binary(BinaryOperator::Less, value, three).unwrap();
+        site.begin_if(condition).unwrap();
+    };
+    assert_eq!(
+        together(|site, own, _, _, _| {
+            when(site, own);
+            site.barrier().unwrap();
+            site.end_if().unwrap();
+        }),
+        [MatrixProblem::Alone]
+    );
+    assert_eq!(
+        together(|site, _, group, _, _| {
+            when(site, group);
+            site.barrier().unwrap();
+            site.end_if().unwrap();
+        }),
+        []
+    );
+    assert_eq!(
+        together(|site, own, _, matrix, [_, output]| {
+            when(site, own);
+            let zero = site.uint(0);
+            let stride = site.uint(16);
+            site.write_matrix(matrix, output, [zero, stride]).unwrap();
+            site.end_if().unwrap();
+        }),
+        [MatrixProblem::Alone]
+    );
+    // What decides it through a local is followed.
+    assert_eq!(
+        together(|site, own, _, _, _| {
+            let local = site.var(own).unwrap();
+            let value = site.read_local(local).unwrap();
+            when(site, value);
+            site.barrier().unwrap();
+            site.end_if().unwrap();
+        }),
+        [MatrixProblem::Alone]
+    );
+    assert_eq!(
+        together(|site, own, _, matrix, [_, output]| {
+            let stride = site.uint(16);
+            site.write_matrix(matrix, output, [own, stride]).unwrap();
+        }),
+        [MatrixProblem::Apart]
+    );
+    assert_eq!(
+        together(|site, _, group, matrix, [_, output]| {
+            let stride = site.uint(16);
+            site.write_matrix(matrix, output, [group, stride]).unwrap();
+        }),
+        []
+    );
 }

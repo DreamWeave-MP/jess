@@ -2271,6 +2271,7 @@ fn check_flow(
         check_statements(program, stage, &program.bodies[stage as usize], types, errors);
     }
     check_uniformity(program, stages, errors);
+    check_together(program, stages, errors);
 }
 
 /// What is wrong with a statement about matrices or what a workgroup shares.
@@ -2301,7 +2302,24 @@ pub enum MatrixProblem {
     Short(u32),
     /// Halves of no length, or more than any device shares.
     Length(u32),
+    /// A constant place or stride a matrix can't have.
+    Unaligned {
+        /// What it is.
+        found: u32,
+        /// What it must be a multiple of.
+        multiple: u32,
+    },
+    /// Where an invocation may be without the rest of its workgroup.
+    Alone,
+    /// A place or a stride the invocations of a workgroup may not agree on.
+    Apart,
 }
+
+/// What a place and a stride of a matrix are multiples of: sixteen bytes, as Vulkan has it, in halves
+/// where one is read and in floats where one is written.
+pub const READ_MULTIPLE: u32 = 8;
+/// As [`READ_MULTIPLE`], for what is written.
+pub const WRITE_MULTIPLE: u32 = 4;
 
 /// The most halves a workgroup shares: 16 KiB, what every device has.
 pub const MOST_SHARED: u32 = 8192;
@@ -2340,6 +2358,19 @@ impl fmt::Display for MatrixProblem {
                 formatter,
                 "a workgroup shares {length} halves: expected 1 to {MOST_SHARED} of them in all"
             ),
+            MatrixProblem::Unaligned { found, multiple } => write!(
+                formatter,
+                "a matrix's place or stride is {found}: expected a multiple of {multiple}, and a stride to write \
+                 by of at least that"
+            ),
+            MatrixProblem::Alone => formatter.write_str(
+                "a barrier or a matrix is where some of a workgroup may not be, in a shader.when or shader.loop \
+                 decided by a value that varies per invocation, and it takes them all: move it out",
+            ),
+            MatrixProblem::Apart => formatter.write_str(
+                "a matrix's place or stride may differ between the invocations of a workgroup, and it takes one \
+                 from them all: compute it from constants, uniforms, workgroupId, or what is only read",
+            ),
         }
     }
 }
@@ -2363,6 +2394,13 @@ pub fn matrix_error(
     let constant = |id: &ExpressionId| match program.expression(*id) {
         Some(Expression::Literal(Literal::UInt(value))) => Some(*value),
         _ => None,
+    };
+    let unaligned = |places: &[ExpressionId], multiple: u32| {
+        places
+            .iter()
+            .filter_map(constant)
+            .find(|place| !place.is_multiple_of(multiple))
+            .map(|found| MatrixProblem::Unaligned { found, multiple })
     };
     if stage != Stage::Compute {
         return Some(MatrixProblem::Stage);
@@ -2416,20 +2454,31 @@ pub fn matrix_error(
             let last = constant(&left_at[0])
                 .zip(constant(&left_at[1]))
                 .map(|(first, stride)| stride.saturating_mul(15).saturating_add(15).saturating_add(first));
-            place(left_at).or_else(|| place(right_at)).or_else(|| {
-                last.filter(|last| *last >= declared.length)
-                    .map(|last| MatrixProblem::PastEnd {
-                        last,
-                        length: declared.length,
-                    })
-            })
+            place(left_at)
+                .or_else(|| place(right_at))
+                .or_else(|| unaligned(left_at, READ_MULTIPLE))
+                .or_else(|| unaligned(right_at, READ_MULTIPLE))
+                .or_else(|| {
+                    last.filter(|last| *last >= declared.length)
+                        .map(|last| MatrixProblem::PastEnd {
+                            last,
+                            length: declared.length,
+                        })
+                })
         }
         Statement::MatrixWrite { output, at, .. } => {
             let buffer = program.storage.get(output.index())?;
             if buffer.access != Access::ReadWrite || buffer.element != Element::Value(Type::Float) {
                 return Some(MatrixProblem::Output(buffer.name.clone()));
             }
-            place(at)
+            place(at).or_else(|| unaligned(at, WRITE_MULTIPLE)).or_else(|| {
+                constant(&at[1])
+                    .filter(|stride| *stride == 0)
+                    .map(|found| MatrixProblem::Unaligned {
+                        found,
+                        multiple: WRITE_MULTIPLE,
+                    })
+            })
         }
         _ => None,
     }
@@ -2612,7 +2661,7 @@ fn write_error(
 /// Reports every derivative the fragment body takes where fragments may disagree on the path.
 fn check_uniformity(program: &Program, stages: &[u8], errors: &mut Vec<ValidationError>) {
     let reachable: Vec<bool> = stages.iter().map(|stage| stage & FRAGMENT != 0).collect();
-    let (uniform, _) = flow::uniform_locals(program, &reachable);
+    let (uniform, _) = flow::uniform_locals(program, Stage::Fragment, &reachable);
     let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
     flow::walk(&program.bodies[Stage::Fragment as usize], &known, &mut |statement, agreed| {
         let Statement::Emit(id) = statement else {
@@ -2631,6 +2680,38 @@ fn check_uniformity(program: &Program, stages: &[u8], errors: &mut Vec<Validatio
                 origin: program.origin(*id).cloned(),
             });
         }
+    });
+}
+
+/// Reports every barrier, and everything about a matrix, that an invocation of a workgroup may reach
+/// alone, and every matrix they may place apart: they are only defined for all of them together.
+fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationError>) {
+    let reachable: Vec<bool> = stages.iter().map(|stage| stage & COMPUTE != 0).collect();
+    let (uniform, _) = flow::uniform_locals(program, Stage::Compute, &reachable);
+    let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
+    flow::walk(&program.bodies[Stage::Compute as usize], &known, &mut |statement, agreed| {
+        let (places, origin): (&[&[ExpressionId]], _) = match statement {
+            Statement::Barrier { origin } | Statement::MatrixClear { origin, .. } => (&[], origin),
+            Statement::MatrixAdd {
+                left_at,
+                right_at,
+                origin,
+                ..
+            } => (&[left_at, right_at], origin),
+            Statement::MatrixWrite { at, origin, .. } => (&[at], origin),
+            _ => return,
+        };
+        let problem = if !agreed {
+            MatrixProblem::Alone
+        } else if !places.iter().copied().flatten().copied().all(known) {
+            MatrixProblem::Apart
+        } else {
+            return;
+        };
+        errors.push(ValidationError {
+            kind: ValidationErrorKind::Matrix { problem },
+            origin: origin.clone(),
+        });
     });
 }
 

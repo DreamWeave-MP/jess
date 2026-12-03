@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::shader::expression::{Expression, ExpressionId, Place, PlaceRoot, SourceOrigin};
+use crate::shader::expression::{Builtin, Expression, ExpressionId, Place, PlaceRoot, SourceOrigin};
 use crate::shader::interface::{AtomicOp, StorageId};
 use crate::shader::program::Program;
 use crate::shader::types::Type;
@@ -386,9 +386,10 @@ fn walk_block(
     }
 }
 
-/// Which fragment expressions every fragment of a draw agrees on, given which locals they do:
-/// constants, uniform values, and what is computed only from them. A varying, the fragment's
-/// position or facing, and a local some fragment may store differently are not.
+/// Which expressions every fragment of a draw, or every invocation of a workgroup, agrees on, given
+/// which locals they do: constants, uniform values, and what is computed only from them. A varying,
+/// the fragment's position or facing, the invocation's own place, and a local some of them may
+/// store differently are not.
 pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool]) -> Vec<bool> {
     let mut uniform = vec![true; program.expressions.len()];
     for (index, expression) in program.expressions.iter().enumerate() {
@@ -397,7 +398,7 @@ pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool]) -> Vec
         }
         uniform[index] = match expression {
             Expression::Varying(_) | Expression::Attribute(_) => false,
-            Expression::Builtin(builtin) => builtin.stage() != Stage::Fragment,
+            Expression::Builtin(builtin) => matches!(builtin, Builtin::WorkgroupId | Builtin::NumWorkgroups),
             Expression::Local(local) => locals.get(local.index()).copied().unwrap_or(false),
             // Another invocation may write a readWrite or atomic buffer between any two reads.
             Expression::Load(Place {
@@ -419,16 +420,16 @@ pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool]) -> Vec
     uniform
 }
 
-/// Which locals every fragment agrees on: none that some fragment stores a differing value into,
-/// or stores into on a path fragments disagree about, and no loop index whose count differs.
-pub fn uniform_locals(program: &Program, reachable: &[bool]) -> (Vec<bool>, Vec<bool>) {
+/// Which locals every invocation of `stage` agrees on: none that one stores a differing value into,
+/// or stores into on a path they disagree about, and no loop index whose count differs.
+pub fn uniform_locals(program: &Program, stage: Stage, reachable: &[bool]) -> (Vec<bool>, Vec<bool>) {
     let mut locals = vec![true; program.locals.len()];
     // Each pass can only turn locals non-uniform, so this ends within one pass per local.
     loop {
         let uniform = uniformity(program, reachable, &locals);
         let mut changed = false;
         let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
-        walk(&program.bodies[Stage::Fragment as usize], &known, &mut |statement, agreed| {
+        walk(&program.bodies[stage as usize], &known, &mut |statement, agreed| {
             // What an atomic update gives back differs between invocations, whatever its value.
             let (local, value, varies) = match statement {
                 Statement::Store { local, value, .. } => (*local, *value, false),

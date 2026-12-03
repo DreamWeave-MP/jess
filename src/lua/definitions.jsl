@@ -2586,7 +2586,7 @@ A name the table doesn't take is an error listing the ones it does, so `layer = 
 | `size` | Its size in bytes. |
 | `usage` | What it is for, in the order `vertex`, `index`, `uniform`, `storage`, `indirect`. |
 | `write` | Copies `bytes` (or `length` of them from `from`) into the buffer at `offset`, at the next [commit](#commits). |
-| `writeFile` | Starts putting `length` bytes of the file at `path` from `fileOffset` (by default the whole file) into the buffer at `offset`, and returns a [load](#gpuload). It needs `filesystem.read`, and reads the path as `@dream/fs` does. The offset and length are multiples of 4; a range past the end of the file or the buffer, and a path that can't be opened, raise at once. |
+| `writeFile` | Starts putting `length` bytes of the file at `path` from `fileOffset` (by default the whole file) into the buffer at `offset`, and returns a [load](#gpuload). It needs `filesystem.read`, and reads the path as `@dream/fs` does. The offset and length are multiples of 4; a range past the end of the file or the buffer, a path that can't be opened, and a load while 64 of the device's haven't ended, raise at once. |
 | `read` | Commits pending changes and returns `length` bytes from `offset` as a new `buffer`, waiting for submitted work when the length is nonzero. The offset defaults to zero and the length to the remainder. |
 | `readLater` | Commits pending changes and submits a copy without waiting for GPU completion; the [read](#gpuread) supplies the bytes when ready. |
 
@@ -4279,10 +4279,10 @@ shader.program {
 Some GPUs multiply small matrices with hardware made for it. A compute program reaches it with these three, on a device whose `matrices` is true:
 
 - **`shader.halves(length)`** is memory one workgroup shares: `length` half-precision floats, zero at first. `:write(index, value)` stores a `Float`, or a `Vec4f` at four indices in a row, rounding to halves. A program shares at most 8192 of them.
-- **`shader.barrier()`** waits for the whole workgroup, so that everyone sees what was written to shared halves before it. It and everything about a matrix run where every invocation of the workgroup agrees to: not inside a `shader.when` decided by an invocation's own index.
+- **`shader.barrier()`** waits for the whole workgroup, so that everyone sees what was written to shared halves before it. It and everything about a matrix run where every invocation of the workgroup agrees to: one inside a `shader.when` or `shader.loop` decided by an invocation's own place is refused.
 - **`shader.matrix()`** is a 16×16 matrix of floats, zero where it is made. `:add(left, leftFirst, leftStride, right, rightFirst, rightStride)` adds a product to it: `left` is shared halves, whose rows start `leftStride` apart, and `right` a `read` storage buffer of `UInt`s, two halves each, whose columns start `rightStride` apart, all counted in halves. `:write(buffer, first, stride)` writes it to a `readWrite` storage buffer of `Float`s, each column `stride` after the one before.
 
-Every invocation of the workgroup gives a matrix the same numbers, and the workgroup has 32 invocations or a multiple. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for one row of it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.
+Every invocation of the workgroup gives a matrix the same numbers, which is checked, and the workgroup has 32 invocations or a multiple. Where a matrix begins and its stride are multiples of 8 halves where it is read and of 4 floats where it is written, by a stride of at least 4: a constant that isn't is refused, and any other is rounded down to one. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.
 
 Halves hold 11 bits of a number and nothing past 65504, so this is for work that can spare the precision. The sums are floats.
 
