@@ -43,6 +43,34 @@ Same text as llama.cpp: 24 new ids printed by `llama-simple` for each of the thr
 
 Why no tolerance: llama.cpp does not compute exact arithmetic. Its CPU path turns the inputs of a Q4_K product to 8 bits (`vec_dot_type` is `GGML_TYPE_Q8_K` in `ggml-cpu.c`). Its Vulkan path has shaders for both. `mul_mat_vec_q4_k_f32_f32` uses floats, and `mul_mat_vec_q4_k_q8_1_f32` uses 8-bit inputs where the device multiplies integers. Which one this device ran was not recorded.
 
+## Faster prompts
+
+Two later changes, measured with the same script on the same machine. The build is a verified release of the code in `1a65ad8`, made before its last edits to lints, comments and tests.
+
+- **Shared rows**: a row of weights is unpacked once for 4 to 16 positions. Always on.
+- **Matrix hardware**: `jess.gpu.device { power = 'high', matrices = true }`, for runs of 64 positions or more. Off unless asked for. `bench/speed.jsl` was copied and that option added.
+
+| | Prompt, ids/s | Decoding, ids/s |
+| --- | --- | --- |
+| RTX, before | 52.0 (32 a run), 50.0 (128 a run) | 13.7 |
+| RTX, shared rows | 120.4 (64 a run), 127.2 (128 a run) | 13.6, 13.9 |
+| RTX, matrix hardware | 213.8 (64 a run), 250.7 (128 a run) | 13.9, 13.8 |
+| Intel, before | 4.6 (32 a run) | 3.2 |
+| Intel, shared rows | 8.7 (32 a run) | 3.1 |
+
+In other sessions the RTX decoded 14.1 to 14.4 ids/s before and 13.4 to 13.7 after, so decoding may be a few percent slower. The Intel chip has no matrix hardware. With matrix hardware the buffers at 1024 positions are 2,094,109,712 bytes at 128 a run, 3,342,336 more than without.
+
+Matrix hardware rounds weights and inputs to 16 bits. To check it, each text was read in one run of its first 2 ids, its first 3, and so on to all of them, against the reference above:
+
+| RTX | Results compared | Farthest logit off | Past the allowance | New ids the same |
+| --- | --- | --- | --- | --- |
+| Shared rows | 87 | 0.000093 | 0 | 72 of 72 |
+| Matrix hardware | 87 | 0.116 | 31, by up to 2.27 times | 72 of 72 |
+
+The allowance is for 32-bit arithmetic and was not widened. The closest two ids in these texts were 0.109 apart, so another text could pick a different id.
+
+The matrix kernel was broken on purpose in 12 ways and its tests noticed 11. The one they missed removes a wait between threads, which only goes wrong by timing.
+
 ## One matrix multiply, by weight format
 
 `jess run tools/bench/tensor.jsl high`, verified release at `cf89d75`. Median of 41 runs of `GpuPlan:timings`, milliseconds, RTX 2070 Super then Intel UHD (drivers above). Columns: 1 position, 32 positions. The weights are a fixed byte pattern.
