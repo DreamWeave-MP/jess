@@ -133,8 +133,9 @@ local function each(count: number, body: (index: ShaderExpr) -> ())
   end
 end
 
---- Reads `weights` from word `start`, whose blocks begin `parity` halves of a word later.
-local function reader(weights: ShaderExpr, start: ShaderExpr, parity: number): formats.Reader
+--- Reads `weights` from word `start`, whose blocks begin `parity` halves of a word later, and one
+--- more where `odd` holds, which only the GPU knows.
+local function reader(weights: ShaderExpr, start: ShaderExpr, parity: number, odd: ShaderExpr?): formats.Reader
   local fetched: { [number]: ShaderExpr } = {}
   local function fetch(word: number): ShaderExpr
     local known = fetched[word]
@@ -147,41 +148,45 @@ local function reader(weights: ShaderExpr, start: ShaderExpr, parity: number): f
     return value
   end
 
-  return {
-    word = function(half)
-      local place = parity + half
-      if place % 2 == 0 then
-        return fetch(place // 2)
-      end
+  local function word(place: number): ShaderExpr
+    if place % 2 == 0 then
+      return fetch(place // 2)
+    end
 
-      local first, second = fetch(place // 2), fetch(place // 2 + 1)
-      return shader.bitOr(shader.shiftRight(first, uint(16)), shader.shiftLeft(second, uint(16)))
-    end,
-    half = function(half)
-      local place = parity + half
-      return shader.bitAnd(shader.shiftRight(fetch(place // 2), uint(place % 2 * 16)), uint(0xffff))
-    end,
+    local first, second = fetch(place // 2), fetch(place // 2 + 1)
+    return shader.bitOr(shader.shiftRight(first, uint(16)), shader.shiftLeft(second, uint(16)))
+  end
+
+  local function half(place: number): ShaderExpr
+    return shader.bitAnd(shader.shiftRight(fetch(place // 2), uint(place % 2 * 16)), uint(0xffff))
+  end
+
+  local function either(read: (place: number) -> ShaderExpr, place: number): ShaderExpr
+    return if odd then shader.select(odd, read(place + 1), read(place)) else read(place)
+  end
+
+  return {
+    word = function(place) return either(word, parity + place) end,
+    half = function(place) return either(half, parity + place) end,
   }
 end
 
---- Runs `body` with the word a run of halves starts in and whether it starts in its second half,
---- which is known where `stride`, what the run's place is a multiple of, is even.
+--- The word a run of halves starts in and whether it starts in its second half, which is known where
+--- `stride`, what the run's place is a multiple of, is even, and is otherwise what the last says. One
+--- program that reads either is smaller than one for each, and faster.
 local function aligned(
   base: ShaderExpr,
   phase: number,
   stride: number,
-  index: ShaderExpr,
-  body: (start: ShaderExpr, parity: number) -> ()
-)
+  index: ShaderExpr
+): (ShaderExpr, number, ShaderExpr?)
   if stride % 2 == 0 then
-    body(base + index * uint(stride // 2), phase)
-    return
+    return base + index * uint(stride // 2), phase, nil
   end
 
   local place = index * uint(stride) + uint(phase)
   local start = base + shader.shiftRight(place, uint(1))
-  local even = shader.equal(shader.bitAnd(place, uint(1)), uint(0))
-  shader.when(even, function() body(start, 0) end, function() body(start, 1) end)
+  return start, 0, shader.equal(shader.bitAnd(place, uint(1)), uint(1))
 end
 
 --- Runs `body` over the blocks of a row, two at a time where a block takes an odd half.
@@ -191,6 +196,7 @@ local function blocks(
   weights: ShaderExpr,
   start: ShaderExpr,
   parity: number,
+  odd: ShaderExpr?,
   body: (index: ShaderExpr, read: formats.Reader) -> ()
 )
   local count = columns // format.elements
@@ -199,7 +205,7 @@ local function blocks(
     local word = start + first * uint(format.halves * together // 2)
     for part = 0, size - 1 do
       local index = if together == 1 then first else first * uint(2) + uint(part)
-      body(index, reader(weights, word, parity + part * format.halves))
+      body(index, reader(weights, word, parity + part * format.halves, odd))
     end
   end
 
@@ -440,9 +446,10 @@ function kernels.multiply(spec: {
       end
     end
 
-    aligned(frame.at.x, phase, stride, row, function(start, parity)
+    --- Adds the products of a row of weights to the sums.
+    local function addRow(start: ShaderExpr, parity: number, odd: ShaderExpr?)
       if format.elements > 1 then
-        blocks(format, columns, weights, start, parity, function(index, read)
+        blocks(format, columns, weights, start, parity, odd, function(index, read)
           local place = index * uint(format.elements // 4)
           local vectors = 0
           for _, group in formats.decode(format, read, spec.packed) do
@@ -479,18 +486,20 @@ function kernels.multiply(spec: {
       end
 
       each(columns // 4, function(index)
-        local read = reader(weights, start + index * uint(width), parity)
+        local read = reader(weights, start + index * uint(width), parity, odd)
         local values = shader.vec4(weight(read, 0), weight(read, 1), weight(read, 2), weight(read, 3))
         add(function(first) return shader.dot(four(input, columns, first, index), values) end)
       end)
 
       local whole = columns // 4
-      local read = reader(weights, start + uint(whole * width), parity)
+      local read = reader(weights, start + uint(whole * width), parity, odd)
       for element = 0, columns % 4 - 1 do
         local value = weight(read, element)
         add(function(first) return value * input[first + uint(whole * 4 + element)] end)
       end
-    end)
+    end
+
+    addRow(aligned(frame.at.x, phase, stride, row))
 
     for number, sum in sums do
       local function write()
@@ -566,31 +575,30 @@ function kernels.lookup(spec: {
           return
         end
 
-        aligned(frame.at.x, phase, format.halves, run, function(start, parity)
-          local read = reader(weights, start, parity)
-          if format.whole then
-            shader.write(frame.pass.output, place, shader.bitcastFloat(read.word(0)))
-            return
-          end
+        local start, parity, odd = aligned(frame.at.x, phase, format.halves, run)
+        local read = reader(weights, start, parity, odd)
+        if format.whole then
+          shader.write(frame.pass.output, place, shader.bitcastFloat(read.word(0)))
+          return
+        end
 
-          if format.elements == 1 then
-            shader.write(frame.pass.output, place, formats.half(read.half(0), spec.packed))
-            return
-          end
+        if format.elements == 1 then
+          shader.write(frame.pass.output, place, formats.half(read.half(0), spec.packed))
+          return
+        end
 
-          local element = 0
-          for _, group in formats.decode(format, read, spec.packed) do
-            for _, values in group.values do
-              local scaled = values * assert(group.scale)
-              local result = if group.offset then scaled - group.offset else scaled
-              for part = 1, 4 do
-                local value = result[string.sub('xyzw', part, part)]
-                shader.write(frame.pass.output, place + uint(element), value)
-                element += 1
-              end
+        local element = 0
+        for _, group in formats.decode(format, read, spec.packed) do
+          for _, values in group.values do
+            local scaled = values * assert(group.scale)
+            local result = if group.offset then scaled - group.offset else scaled
+            for part = 1, 4 do
+              local value = result[string.sub('xyzw', part, part)]
+              shader.write(frame.pass.output, place + uint(element), value)
+              element += 1
             end
           end
-        end)
+        end
       end)
     end,
     function(positions) return { groups(count), positions } end
