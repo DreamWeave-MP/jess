@@ -371,13 +371,13 @@ suite.describe('@jess/tensor graphs on a GPU', function()
         local chosen = buffer.readu32(best, 0)
         local gap = row.values[largest + 1] - row.values[chosen + 1]
         expect(gap <= row.errors[largest + 1] + row.errors[chosen + 1]).toBe(true)
-        if made == nil then
+        -- A run of one position and a run of more are plans of their own, each with a first run.
+        if position <= 1 + Positions then
           made = device.made
         end
 
         expect(device.made).toEqual(made)
       end
-
     end)
   end
 

@@ -1,11 +1,11 @@
 --!strict
--- A graph of kernels with static shapes, compiled to one plan: a forward pass is one run and one
+-- A graph of kernels with static shapes, compiled to plans: a forward pass is one run and one
 -- submission. Weights are device buffers the plan's passes bind; activations are the plan's own
 -- buffers, which share memory; a cache, and what is kept, stays from run to run.
 --
--- A graph has room for `positions` positions a run and is run over as many or fewer, so reading a
--- prompt and decoding after it are one plan: how many workgroups a pass runs and the first position
--- are data.
+-- A graph has room for `positions` positions a run and is run over as many or fewer: how many
+-- workgroups a pass runs and the first position are data. A run of one position has plans of its
+-- own, over the same caches, since multiplying several at once is slower for one.
 local formats = require './formats'
 local kernels = require './kernels'
 
@@ -57,9 +57,13 @@ export type Tools = {
 
 --- A compiled graph. `run` runs it over `indices`, the first of them at `position`. `start` runs only
 --- the first of its slices and `step` the next, saying whether that was the last; a run started ends
---- before another begins. `plans` are its slices, the one plan of a graph that isn't cut. `read` and `readLater` read what `keep` named, as the last run left it.
+--- before another begins. `plans` are its slices, the one plan of a graph that isn't cut. A run of
+--- one position is `single` instead where the graph has room for more and multiplies several
+--- positions at once, which is slower for one; else the two are the same. `read` and `readLater` read
+--- what `keep` named, as the last run left it.
 export type Model = {
   plans: { GpuPlan },
+  single: { GpuPlan },
   run: (self: Model, indices: { number }, position: number) -> (),
   start: (self: Model, indices: { number }, position: number) -> boolean,
   step: (self: Model) -> boolean,
@@ -102,9 +106,20 @@ export type Graph = {
 
 type Binding = GpuBuffer | GpuPlanRange | string
 
+--- What a run is made of: its slices, what each imports, what plan has each buffer, and the passes
+--- whose workgroups follow the run.
+type Assembly = {
+  plans: { GpuPlan },
+  imports: { { [string]: GpuBuffer | GpuTexture } },
+  owner: { [string]: GpuPlan },
+  moving: { { pass: Pass, kernel: kernels.Kernel, plan: GpuPlan, workgroups: { number } } },
+}
+
 type Pass = {
   name: string,
   kernel: kernels.Kernel,
+  --- The kernel for a run of one position, if that is another.
+  single: kernels.Kernel?,
   each: boolean,
   bindings: { [string]: Binding },
   writes: { [string]: boolean },
@@ -135,6 +150,8 @@ local function graph(tools: Tools, options: Options): Graph
   local mostBytes = limits.bytes or MaximumBytes
   local values: { [string]: Value } = {}
   local buffers: { [string]: GpuPlanBuffer } = {}
+  -- How much of a buffer a run of one position needs.
+  local least: { [string]: number } = {}
   local order: { string } = {}
   local passes: { Pass } = {}
   local turns: { [string]: GpuBuffer } = {}
@@ -157,8 +174,10 @@ local function graph(tools: Tools, options: Options): Graph
     end
   end
 
-  local function plan(name: string, numbers: number, kept: boolean?): string
+  --- A buffer of `numbers` floats: of `one` of them in a run of one position.
+  local function plan(name: string, numbers: number, one: number, kept: boolean?): string
     local size = math.ceil(numbers / 4) * 16
+    least[name] = math.ceil(one / 4) * 16
     count(name, size)
     buffers[name] = { name = name, size = size, kept = kept or nil }
     table.insert(order, name)
@@ -200,7 +219,8 @@ local function graph(tools: Tools, options: Options): Graph
     kernel: kernels.Kernel,
     each: boolean,
     bindings: { [string]: Binding },
-    at: GpuBuffer?
+    at: GpuBuffer?,
+    single: kernels.Kernel?
   )
     if #passes >= mostPasses then
       fail(name, `the graph has more than {mostPasses} passes`)
@@ -222,6 +242,7 @@ local function graph(tools: Tools, options: Options): Graph
       {
         name = name,
         kernel = kernel,
+        single = single,
         each = each,
         bindings = bindings,
         writes = writes,
@@ -273,11 +294,11 @@ local function graph(tools: Tools, options: Options): Graph
     name: string,
     matrix: Weights,
     each: boolean,
-    make: (window: Window) -> (kernels.Kernel, { [string]: Binding })
+    make: (window: Window) -> (kernels.Kernel, { [string]: Binding }, kernels.Kernel?)
   )
     local windows = tools.windows(matrix)
     for number, window in windows do
-      local kernel, bindings = make(window)
+      local kernel, bindings, single = make(window)
       local range: GpuPlanRange = {
         buffer = window.range.buffer,
         offset = window.range.offset,
@@ -286,7 +307,7 @@ local function graph(tools: Tools, options: Options): Graph
 
       bindings.weights = range
       local passName = if #windows == 1 then name else `{name} {number}`
-      add(passName, kernel, each, bindings, place(window.word, window.first))
+      add(passName, kernel, each, bindings, place(window.word, window.first), single)
     end
   end
 
@@ -294,7 +315,7 @@ local function graph(tools: Tools, options: Options): Graph
     lookup = function(_: Graph, name: string, matrix: Weights): Value
       begin(name)
       local _, columns = shape(name, matrix)
-      plan(name, positions * columns)
+      plan(name, positions * columns, columns)
       through(name, matrix, true, function(window)
         local kernel = kernels.lookup {
           format = matrix.format,
@@ -304,7 +325,7 @@ local function graph(tools: Tools, options: Options): Graph
           packed = device.packedHalves,
         }
 
-        return kernel, { indices = indices, output = name }
+        return kernel, { indices = indices, output = name }, nil
       end)
 
       return made(name, columns, true)
@@ -317,26 +338,29 @@ local function graph(tools: Tools, options: Options): Graph
         fail(name, `a matrix of {rows}×{columns} can't multiply {input.name}, {input.columns} a row`)
       end
 
-      plan(name, room(input) * rows)
+      plan(name, room(input) * rows, rows)
       -- What holds less than that at once would only ever leave positions over.
       local together = math.min(formats.of(matrix.format).together, room(input))
       through(name, matrix, input.each, function(window)
-        local kernel = kernels.multiply {
-          format = matrix.format,
-          rows = window.rows,
-          columns = columns,
-          total = rows,
-          phase = window.phase,
-          together = together,
-          packed = device.packedHalves,
-        }
-
-        local bindings: { [string]: Binding } = { input = input.name, output = name }
-        if together > 1 then
-          bindings.count = runCount
+        local function kernel(size: number): kernels.Kernel
+          return kernels.multiply {
+            format = matrix.format,
+            rows = window.rows,
+            columns = columns,
+            total = rows,
+            phase = window.phase,
+            together = size,
+            packed = device.packedHalves,
+          }
         end
 
-        return kernel, bindings
+        local bindings: { [string]: Binding } = { input = input.name, output = name }
+        if together == 1 then
+          return kernel(1), bindings, nil
+        end
+
+        bindings.count = runCount
+        return kernel(together), bindings, kernel(1)
       end)
 
       return made(name, rows, input.each)
@@ -366,7 +390,7 @@ local function graph(tools: Tools, options: Options): Graph
         end
       end
 
-      plan(name, room(first) * first.columns)
+      plan(name, room(first) * first.columns, first.columns)
       local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps }
       add(name, kernel, first.each, bindings)
       return made(name, first.columns, first.each)
@@ -391,7 +415,7 @@ local function graph(tools: Tools, options: Options): Graph
         bindings.bias = vector(name, bias, input.columns)
       end
 
-      plan(name, room(input) * input.columns)
+      plan(name, room(input) * input.columns, input.columns)
       local kernel = kernels.norm { columns = input.columns, epsilon = epsilon, center = bias ~= nil }
       add(name, kernel, input.each, bindings)
       return made(name, input.columns, input.each)
@@ -433,8 +457,8 @@ local function graph(tools: Tools, options: Options): Graph
           turns[turnKey] = angles
         end
 
-        asked = plan(`{name} query`, positions * heads * dimensions)
-        known = plan(`{name} key`, positions * held)
+        asked = plan(`{name} query`, positions * heads * dimensions, heads * dimensions)
+        known = plan(`{name} key`, positions * held, held)
         add(
           `{name} turn query`,
           kernels.rotate { heads = heads, dimensions = dimensions, halves = halves },
@@ -451,13 +475,13 @@ local function graph(tools: Tools, options: Options): Graph
         )
       end
 
-      local keys = plan(`{name} keys`, capacity * held, true)
-      local answers = plan(`{name} values`, capacity * held, true)
+      local keys = plan(`{name} keys`, capacity * held, capacity * held, true)
+      local answers = plan(`{name} values`, capacity * held, capacity * held, true)
       caches[keys], caches[answers] = true, true
       local store = kernels.store { columns = held }
       add(`{name} store keys`, store, true, { input = known, cache = keys }, step)
       add(`{name} store values`, store, true, { input = value.name, cache = answers }, step)
-      local scores = plan(`{name} scores`, positions * heads * capacity)
+      local scores = plan(`{name} scores`, positions * heads * capacity, heads * capacity)
       local spec = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
       add(
         `{name} score`,
@@ -473,7 +497,7 @@ local function graph(tools: Tools, options: Options): Graph
         { values = scores },
         step
       )
-      plan(name, positions * heads * dimensions)
+      plan(name, positions * heads * dimensions, heads * dimensions)
       add(`{name} mix`, kernels.mix(spec), true, { scores = scores, values = answers, output = name }, step)
       return made(name, heads * dimensions, true)
     end,
@@ -484,7 +508,7 @@ local function graph(tools: Tools, options: Options): Graph
         fail(name, `{input.name} is one row already`)
       end
 
-      plan(name, input.columns)
+      plan(name, input.columns, input.columns)
       local kernel = kernels.store { columns = input.columns }
       add(name, kernel, false, { input = input.name, cache = name }, final)
       return made(name, input.columns, false)
@@ -497,8 +521,9 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       local spec = { total = input.columns, count = most }
-      local found = plan(`{name} found`, kernels.topCandidates(input.columns, most) * 2)
-      plan(name, most * 2)
+      local candidates = kernels.topCandidates(input.columns, most) * 2
+      local found = plan(`{name} found`, candidates, candidates)
+      plan(name, most * 2, most * 2)
       add(`{name} chunks`, kernels.topChunks(spec), false, { input = input.name, found = found })
       add(`{name} merge`, kernels.topMerge(spec), false, { found = found, best = name })
       return made(name, most * 2, false)
@@ -510,9 +535,11 @@ local function graph(tools: Tools, options: Options): Graph
     compile = function(_: Graph): Model
       -- A pass is in the slice its place among the bytes of weights read says. A pass that reads
       -- none costs as much as a small matrix.
-      local total, least = 0, 2 ^ 16
+      local total, smallest = 0, 2 ^ 16
+      local several = false
       for _, pass in passes do
-        total += math.max(pass.cost, least)
+        total += math.max(pass.cost, smallest)
+        several = several or pass.single ~= nil
       end
 
       local sliced: { { Pass } } = {}
@@ -524,7 +551,7 @@ local function graph(tools: Tools, options: Options): Graph
       local crossing: { [string]: GpuBuffer } = {}
       local passed = 0
       for _, pass in passes do
-        local cost = math.max(pass.cost, least)
+        local cost = math.max(pass.cost, smallest)
         local slice = math.min(slices, (passed + cost / 2) * slices // total + 1)
         passed += cost
         table.insert(sliced[slice], pass)
@@ -541,15 +568,32 @@ local function graph(tools: Tools, options: Options): Graph
         end
       end
 
-      local written: { [string]: boolean } = {}
+      -- What outlives a run is the same whichever plans ran.
+      if several then
+        for name, described in buffers do
+          if described.kept and user[name] then
+            crossing[name] = crossing[name] or device:buffer(assert(described.size), 'storage')
+          end
+        end
+      end
 
-      local function describe(pass: Pass): GpuPlanPass
-        local numbers = tools.numbers(pass.kernel)
+      local function kernelOf(pass: Pass, alone: boolean): kernels.Kernel
+        return (alone and pass.single) or pass.kernel
+      end
+
+      local function describe(pass: Pass, alone: boolean, written: { [string]: boolean }): GpuPlanPass
+        local kernel = kernelOf(pass, alone)
+        local numbers = tools.numbers(kernel)
         local bound: { [number]: GpuBuffer | GpuPlanRange | string | GpuTexture | GpuSampler } = {}
         local reads: { GpuPlanLevel }, storage: { GpuPlanStorage } = {}, {}
         local reading: { [string]: boolean } = {}
         for binding, given in pass.bindings do
-          bound[numbers[binding]] = given
+          local number = numbers[binding]
+          if not number then
+            continue
+          end
+
+          bound[number] = given
           if type(given) ~= 'string' then
             continue
           end
@@ -574,69 +618,85 @@ local function graph(tools: Tools, options: Options): Graph
         return {
           name = pass.name,
           kind = 'compute',
-          pipeline = tools.pipeline(pass.kernel),
+          pipeline = tools.pipeline(kernel),
           pass = bound,
           reads = reads,
           storage = storage,
-          workgroups = pass.kernel.workgroups(if pass.each then positions else 1, capacity),
+          workgroups = kernel.workgroups(if pass.each and not alone then positions else 1, capacity),
         }
       end
 
-      local plans: { GpuPlan } = {}
-      local imports: { { [string]: GpuBuffer | GpuTexture } } = {}
-      local owner: { [string]: GpuPlan } = {}
-      local moving: { { pass: Pass, plan: GpuPlan, workgroups: { number } } } = {}
-      for _, part in sliced do
-        local described: { GpuPlanPass } = {}
-        local used: { [string]: boolean } = {}
-        for _, pass in part do
-          table.insert(described, describe(pass))
-          for _, given in pass.bindings do
-            if type(given) == 'string' then
-              used[given] = true
+      --- The plans of a run of `most` positions: all the graph has room for, or one.
+      local function assemble(alone: boolean): Assembly
+        local most = if alone then 1 else positions
+        local written: { [string]: boolean } = {}
+        local made: Assembly = { plans = {}, imports = {}, owner = {}, moving = {} }
+        for _, part in sliced do
+          local described: { GpuPlanPass } = {}
+          local used: { [string]: boolean } = {}
+          for _, pass in part do
+            table.insert(described, describe(pass, alone, written))
+            for _, given in pass.bindings do
+              if type(given) == 'string' then
+                used[given] = true
+              end
+            end
+          end
+
+          if #described == 0 then
+            continue
+          end
+
+          local declared: { GpuPlanBuffer } = {}
+          local given: { [string]: GpuBuffer | GpuTexture } = {}
+          for _, name in order do
+            if not used[name] then
+              continue
+            end
+
+            local shared = crossing[name]
+            if shared then
+              given[name] = shared
+              table.insert(declared, { name = name, size = buffers[name].size, imported = true })
+            elseif alone then
+              table.insert(declared, { name = name, size = least[name], kept = buffers[name].kept })
+            else
+              table.insert(declared, buffers[name])
+            end
+          end
+
+          local number = #made.plans + 1
+          local named = if slices == 1 then title else `{title} {number}`
+          local compiled = device:plan {
+            name = if alone then `{named} alone` else named,
+            buffers = declared,
+            passes = described,
+          }
+
+          made.plans[number], made.imports[number] = compiled, given
+          for name in used do
+            made.owner[name] = compiled
+          end
+
+          for _, pass in part do
+            if pass.each and table.find(compiled.order, pass.name) then
+              local kernel = kernelOf(pass, alone)
+              table.insert(made.moving, {
+                pass = pass,
+                kernel = kernel,
+                plan = compiled,
+                workgroups = kernel.workgroups(most, capacity),
+              })
             end
           end
         end
 
-        if #described == 0 then
-          continue
-        end
-
-        local declared: { GpuPlanBuffer } = {}
-        local given: { [string]: GpuBuffer | GpuTexture } = {}
-        for _, name in order do
-          if not used[name] then
-            continue
-          end
-
-          local shared = crossing[name]
-          if shared then
-            given[name] = shared
-            table.insert(declared, { name = name, size = buffers[name].size, imported = true })
-          else
-            table.insert(declared, buffers[name])
-          end
-        end
-
-        local number = #plans + 1
-        local named = if slices == 1 then title else `{title} {number}`
-        local compiled = device:plan { name = named, buffers = declared, passes = described }
-        plans[number], imports[number] = compiled, given
-        for name in used do
-          owner[name] = compiled
-        end
-
-        for _, pass in part do
-          if pass.each and table.find(compiled.order, pass.name) then
-            table.insert(moving, {
-              pass = pass,
-              plan = compiled,
-              workgroups = pass.kernel.workgroups(positions, capacity),
-            })
-          end
-        end
+        return made
       end
 
+      local full = assemble(false)
+      local single = if several then assemble(true) else full
+      local running = full
       local stepNumbers, finalNumbers = buffer.create(16), buffer.create(16)
       local countNumbers = buffer.create(16)
       local indexNumbers = buffer.create(positions * 4)
@@ -646,7 +706,7 @@ local function graph(tools: Tools, options: Options): Graph
       local function part()
         reached += 1
         device:commit()
-        plans[reached]:run(imports[reached])
+        running.plans[reached]:run(running.imports[reached])
       end
 
       local function start(given: { number }, position: number): boolean
@@ -672,8 +732,9 @@ local function graph(tools: Tools, options: Options): Graph
         buffer.writeu32(countNumbers, 0, now)
         runCount:write(0, countNumbers)
         indices:write(0, indexNumbers, 0, now * 4)
-        for _, one in moving do
-          local workgroups = one.pass.kernel.workgroups(now, position + now)
+        running = if now == 1 then single else full
+        for _, one in running.moving do
+          local workgroups = one.kernel.workgroups(now, position + now)
           local before = one.workgroups
           if workgroups[1] ~= before[1] or workgroups[2] ~= before[2] or workgroups[3] ~= before[3] then
             one.workgroups = workgroups
@@ -682,7 +743,7 @@ local function graph(tools: Tools, options: Options): Graph
         end
 
         part()
-        if #plans == 1 then
+        if #running.plans == 1 then
           reached = 0
         end
 
@@ -695,7 +756,7 @@ local function graph(tools: Tools, options: Options): Graph
         end
 
         part()
-        if reached == #plans then
+        if reached == #running.plans then
           reached = 0
         end
 
@@ -703,7 +764,8 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       local model: Model = {
-        plans = plans,
+        plans = full.plans,
+        single = single.plans,
         start = function(_, given, position) return start(given, position) end,
         step = function(_) return follow() end,
         run = function(_, given, position)
@@ -716,11 +778,11 @@ local function graph(tools: Tools, options: Options): Graph
         end,
         read = function(_, name)
           local shared = crossing[name]
-          return if shared then shared:read() else (owner[name] or plans[1]):read(name)
+          return if shared then shared:read() else (running.owner[name] or running.plans[1]):read(name)
         end,
         readLater = function(_, name)
           local shared = crossing[name]
-          return if shared then shared:readLater() else (owner[name] or plans[1]):readLater(name)
+          return if shared then shared:readLater() else (running.owner[name] or running.plans[1]):readLater(name)
         end,
       }
 

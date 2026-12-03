@@ -404,7 +404,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
 
 - `multiply` is a matrix times the row of each position. `packed` is the device's `packedHalves`; no
   other feature of a device is ever used. With `together` above 1, weights are read once for that
-  many positions, and `count` is a buffer that starts with how many positions the run has.
+  many positions, and `count` is a buffer that starts with how many positions the run has. A run of
+  one position is faster without.
   `tensor.formats.of(format).together` is what a graph uses.
 - `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and
   `{ 'multiply', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
@@ -426,14 +427,15 @@ has four whole numbers a run can change without a pipeline or a bind group being
 {{ api_symbol(value="@jess/tensor.Graph") }}
 
 `engine:graph` starts a graph: nodes with static shapes, checked as they are added, whose errors name
-the node. `compile` makes one [`GpuPlan`](@/docs/api/gpu.md) of it, a compute pass a kernel, so a
+the node. `compile` makes a [`GpuPlan`](@/docs/api/gpu.md) of it, a compute pass a kernel, so a
 forward pass is one submission and `model.plans[1]:timings()` names every kernel. Weights stay the
 buffers they are. Activations are the plan's, and share memory; what `keep` names, and the keys and
 values of each attention, stay from run to run.
 
-One plan reads a prompt and decodes after it: a graph has room for `positions` a run and takes any
-number up to that, and a run makes nothing. `limits` bounds what a graph from a file may ask for,
-and one past it is refused as it is built.
+A graph has room for `positions` a run and takes any number up to that, and a run makes nothing once
+there has been one like it. A matrix is multiplied by several positions at once, which is slower for
+one, so a run of one position has plans of its own, `model.single`, over the same kept buffers.
+`limits` bounds what a graph from a file may ask for, and one past it is refused as it is built.
 
 {{ api_symbol(value="@jess/tensor.Model") }}
 
