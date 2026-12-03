@@ -18,6 +18,9 @@ export type Options = {
   --- The most positions a run takes, and that a cache holds.
   positions: number,
   capacity: number,
+  --- How many parts a run is cut into, each a plan and a submission of its own: 1 by default. What
+  --- goes from one part to another shares no memory, so more parts hold more.
+  slices: number?,
   --- The most the graph may ask for: 4096 nodes, 16384 passes, and 4 GiB by default.
   limits: Limits?,
 }
@@ -51,11 +54,14 @@ export type Tools = {
   turns: (positions: number, dimensions: number, base: number) -> buffer,
 }
 
---- A compiled graph. `run` runs it over `indices`, the first of them at `position`; `read` and
---- `readLater` read what `keep` named, as the last run left it.
+--- A compiled graph. `run` runs it over `indices`, the first of them at `position`. `start` runs only
+--- the first of its slices and `step` the next, saying whether that was the last; a run started ends
+--- before another begins. `plans` are its slices, the one plan of a graph that isn't cut. `read` and `readLater` read what `keep` named, as the last run left it.
 export type Model = {
-  plan: GpuPlan,
+  plans: { GpuPlan },
   run: (self: Model, indices: { number }, position: number) -> (),
+  start: (self: Model, indices: { number }, position: number) -> boolean,
+  step: (self: Model) -> boolean,
   read: (self: Model, name: string) -> buffer,
   readLater: (self: Model, name: string) -> GpuRead,
 }
@@ -102,6 +108,8 @@ type Pass = {
   bindings: { [string]: Binding },
   writes: { [string]: boolean },
   at: GpuBuffer?,
+  --- The bytes of weights it reads, for cutting a run into parts that take about as long.
+  cost: number,
 }
 
 local MaximumNodes, MaximumPasses, MaximumBytes = 4096, 16384, 4 * 2 ^ 30
@@ -111,6 +119,11 @@ local function whole(value: number): boolean return value >= 1 and value % 1 == 
 local function graph(tools: Tools, options: Options): Graph
   local device, positions, capacity = tools.device, options.positions, options.capacity
   local title = options.name or 'graph'
+  local slices = options.slices or 1
+  if not whole(slices) then
+    error(`@jess/tensor: {title} is cut into at least 1 slice, not {slices}`)
+  end
+
   if not whole(positions) or not whole(capacity) or positions > capacity then
     error(`@jess/tensor: {title} takes 1 to its capacity of positions a run, not {positions} of {capacity}`)
   end
@@ -124,6 +137,7 @@ local function graph(tools: Tools, options: Options): Graph
   local order: { string } = {}
   local passes: { Pass } = {}
   local turns: { [string]: GpuBuffer } = {}
+  local caches: { [string]: boolean } = {}
   local nodes, bytes = 0, 0
 
   local function fail(name: string, problem: string): never
@@ -189,6 +203,12 @@ local function graph(tools: Tools, options: Options): Graph
       fail(name, `the graph has more than {mostPasses} passes`)
     end
 
+    local cost = 0
+    local weights = bindings.weights
+    if type(weights) == 'table' then
+      cost = weights.size or 0
+    end
+
     local writes: { [string]: boolean } = {}
     for _, written in kernel.writes do
       writes[written] = true
@@ -196,7 +216,15 @@ local function graph(tools: Tools, options: Options): Graph
 
     table.insert(
       passes,
-      { name = name, kernel = kernel, each = each, bindings = bindings, writes = writes, at = at }
+      {
+        name = name,
+        kernel = kernel,
+        each = each,
+        bindings = bindings,
+        writes = writes,
+        at = at,
+        cost = cost,
+      }
     )
   end
 
@@ -414,6 +442,7 @@ local function graph(tools: Tools, options: Options): Graph
 
       local keys = plan(`{name} keys`, capacity * held, true)
       local answers = plan(`{name} values`, capacity * held, true)
+      caches[keys], caches[answers] = true, true
       local store = kernels.store { columns = held }
       add(`{name} store keys`, store, true, { input = known, cache = keys }, step)
       add(`{name} store values`, store, true, { input = value.name, cache = answers }, step)
@@ -468,9 +497,42 @@ local function graph(tools: Tools, options: Options): Graph
       buffers[value.name].kept = true
     end,
     compile = function(_: Graph): Model
-      local described: { GpuPlanPass } = {}
-      local written: { [string]: boolean } = {}
+      -- A pass is in the slice its place among the bytes of weights read says. A pass that reads
+      -- none costs as much as a small matrix.
+      local total, least = 0, 2 ^ 16
       for _, pass in passes do
+        total += math.max(pass.cost, least)
+      end
+
+      local sliced: { { Pass } } = {}
+      for index = 1, slices do
+        sliced[index] = {}
+      end
+
+      local user: { [string]: number } = {}
+      local crossing: { [string]: GpuBuffer } = {}
+      local passed = 0
+      for _, pass in passes do
+        local cost = math.max(pass.cost, least)
+        local slice = math.min(slices, (passed + cost / 2) * slices // total + 1)
+        passed += cost
+        table.insert(sliced[slice], pass)
+        for _, given in pass.bindings do
+          if type(given) ~= 'string' then
+            continue
+          end
+
+          if user[given] and user[given] ~= slice then
+            crossing[given] = crossing[given] or device:buffer(assert(buffers[given].size), 'storage')
+          end
+
+          user[given] = slice
+        end
+      end
+
+      local written: { [string]: boolean } = {}
+
+      local function describe(pass: Pass): GpuPlanPass
         local numbers = tools.numbers(pass.kernel)
         local bound: { [number]: GpuBuffer | GpuPlanRange | string | GpuTexture | GpuSampler } = {}
         local reads: { GpuPlanLevel }, storage: { GpuPlanStorage } = {}, {}
@@ -484,7 +546,7 @@ local function graph(tools: Tools, options: Options): Graph
           if pass.writes[binding] then
             -- A cache keeps its other rows, a softmax reads what it writes, and the windows of a
             -- matrix each write their own rows.
-            local load = buffers[given].kept == true or written[given] == true
+            local load = caches[given] == true or written[given] == true
             table.insert(storage, { buffer = given, load = load })
             written[given] = true
           elseif not reading[given] then
@@ -498,7 +560,7 @@ local function graph(tools: Tools, options: Options): Graph
           bound[0] = at
         end
 
-        local one: GpuPlanPass = {
+        return {
           name = pass.name,
           kind = 'compute',
           pipeline = tools.pipeline(pass.kernel),
@@ -507,66 +569,145 @@ local function graph(tools: Tools, options: Options): Graph
           storage = storage,
           workgroups = pass.kernel.workgroups(if pass.each then positions else 1, capacity),
         }
-
-        table.insert(described, one)
       end
 
-      local declared: { GpuPlanBuffer } = {}
-      for _, name in order do
-        table.insert(declared, buffers[name])
-      end
+      local plans: { GpuPlan } = {}
+      local imports: { { [string]: GpuBuffer | GpuTexture } } = {}
+      local owner: { [string]: GpuPlan } = {}
+      local moving: { { pass: Pass, plan: GpuPlan, workgroups: { number } } } = {}
+      for _, part in sliced do
+        local described: { GpuPlanPass } = {}
+        local used: { [string]: boolean } = {}
+        for _, pass in part do
+          table.insert(described, describe(pass))
+          for _, given in pass.bindings do
+            if type(given) == 'string' then
+              used[given] = true
+            end
+          end
+        end
 
-      local compiled = device:plan { name = title, buffers = declared, passes = described }
-      local alive: { [string]: boolean } = {}
-      for _, name in compiled.order do
-        alive[name] = true
-      end
+        if #described == 0 then
+          continue
+        end
 
-      local moving: { { pass: Pass, workgroups: { number } } } = {}
-      for _, pass in passes do
-        if pass.each and alive[pass.name] then
-          table.insert(
-            moving,
-            { pass = pass, workgroups = pass.kernel.workgroups(positions, capacity) }
-          )
+        local declared: { GpuPlanBuffer } = {}
+        local given: { [string]: GpuBuffer | GpuTexture } = {}
+        for _, name in order do
+          if not used[name] then
+            continue
+          end
+
+          local shared = crossing[name]
+          if shared then
+            given[name] = shared
+            table.insert(declared, { name = name, size = buffers[name].size, imported = true })
+          else
+            table.insert(declared, buffers[name])
+          end
+        end
+
+        local number = #plans + 1
+        local named = if slices == 1 then title else `{title} {number}`
+        local compiled = device:plan { name = named, buffers = declared, passes = described }
+        plans[number], imports[number] = compiled, given
+        for name in used do
+          owner[name] = compiled
+        end
+
+        for _, pass in part do
+          if pass.each and table.find(compiled.order, pass.name) then
+            table.insert(moving, {
+              pass = pass,
+              plan = compiled,
+              workgroups = pass.kernel.workgroups(positions, capacity),
+            })
+          end
         end
       end
 
       local stepNumbers, finalNumbers = buffer.create(16), buffer.create(16)
       local indexNumbers = buffer.create(positions * 4)
+      -- The slice a run has reached, 0 between runs.
+      local reached = 0
+
+      local function part()
+        reached += 1
+        device:commit()
+        plans[reached]:run(imports[reached])
+      end
+
+      local function start(given: { number }, position: number): boolean
+        if reached ~= 0 then
+          error(`@jess/tensor: {title} is in the middle of a run`)
+        end
+
+        local now = #given
+        local counted = now >= 1 and now <= positions
+        if not counted or position < 0 or position % 1 ~= 0 or position + now > capacity then
+          local allowed = `1 to {positions} positions inside {capacity}`
+          error(`@jess/tensor: {title} runs {allowed}, not {now} from {position}`)
+        end
+
+        for number, index in given do
+          buffer.writeu32(indexNumbers, (number - 1) * 4, index)
+        end
+
+        buffer.writeu32(stepNumbers, 0, position)
+        buffer.writeu32(finalNumbers, 4, now - 1)
+        step:write(0, stepNumbers)
+        final:write(0, finalNumbers)
+        indices:write(0, indexNumbers, 0, now * 4)
+        for _, one in moving do
+          local workgroups = one.pass.kernel.workgroups(now, position + now)
+          local before = one.workgroups
+          if workgroups[1] ~= before[1] or workgroups[2] ~= before[2] or workgroups[3] ~= before[3] then
+            one.workgroups = workgroups
+            one.plan:setWorkgroups(one.pass.name, workgroups)
+          end
+        end
+
+        part()
+        if #plans == 1 then
+          reached = 0
+        end
+
+        return reached == 0
+      end
+
+      local function follow(): boolean
+        if reached == 0 then
+          error(`@jess/tensor: {title} isn't in the middle of a run`)
+        end
+
+        part()
+        if reached == #plans then
+          reached = 0
+        end
+
+        return reached == 0
+      end
+
       local model: Model = {
-        plan = compiled,
+        plans = plans,
+        start = function(_, given, position) return start(given, position) end,
+        step = function(_) return follow() end,
         run = function(_, given, position)
-          local now = #given
-          local counted = now >= 1 and now <= positions
-          if not counted or position < 0 or position % 1 ~= 0 or position + now > capacity then
-            local allowed = `1 to {positions} positions inside {capacity}`
-            error(`@jess/tensor: {title} runs {allowed}, not {now} from {position}`)
+          if start(given, position) then
+            return
           end
 
-          for number, index in given do
-            buffer.writeu32(indexNumbers, (number - 1) * 4, index)
+          while not follow() do
           end
-
-          buffer.writeu32(stepNumbers, 0, position)
-          buffer.writeu32(finalNumbers, 4, now - 1)
-          step:write(0, stepNumbers)
-          final:write(0, finalNumbers)
-          indices:write(0, indexNumbers, 0, now * 4)
-          for _, one in moving do
-            local workgroups = one.pass.kernel.workgroups(now, position + now)
-            local before = one.workgroups
-            if workgroups[1] ~= before[1] or workgroups[2] ~= before[2] or workgroups[3] ~= before[3] then
-              one.workgroups = workgroups
-              compiled:setWorkgroups(one.pass.name, workgroups)
-            end
-          end
-
-          device:commit()
-          compiled:run()
         end,
-        read = function(_, name) return compiled:read(name) end,
-        readLater = function(_, name) return compiled:readLater(name) end,
+        read = function(_, name)
+          local shared = crossing[name]
+          return if shared then shared:read() else (owner[name] or plans[1]):read(name)
+        end,
+        readLater = function(_, name)
+          local shared = crossing[name]
+          return if shared then shared:readLater() else (owner[name] or plans[1]):readLater(name)
+        end,
       }
 
       return model

@@ -425,7 +425,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 
 `engine:graph` starts a graph: nodes with static shapes, checked as they are added, whose errors name
 the node. `compile` makes one [`GpuPlan`](@/docs/api/gpu.md) of it, a compute pass a kernel, so a
-forward pass is one submission and `model.plan:timings()` names every kernel. Weights stay the
+forward pass is one submission and `model.plans[1]:timings()` names every kernel. Weights stay the
 buffers they are. Activations are the plan's, and share memory; what `keep` names, and the keys and
 values of each attention, stay from run to run.
 
@@ -434,6 +434,11 @@ number up to that, and a run makes nothing. `limits` bounds what a graph from a 
 and one past it is refused as it is built.
 
 {{ api_symbol(value="@jess/tensor.Model") }}
+
+A GPU finishes what it was given before it draws the next picture. An application that draws while a
+model runs cuts the graph into `slices` and runs one a frame, with `start` and then `step`, so no
+picture waits for more than a slice: [Generate and keep drawing](@/docs/cookbook/generate-text.md)
+is the whole of it.
 
 A model of one layer, with random weights, decoding a few positions:
 

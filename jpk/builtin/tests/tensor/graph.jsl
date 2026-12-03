@@ -381,16 +381,45 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end)
   end
 
+  suite.it('gives the same cut into slices, each of them a run of its own', function()
+    local given = network 'q4_0'
+    local whole = graphOf(given, { positions = 4, capacity = 16 }):compile()
+    for _, slices in { 2, 5, 1000 } do
+      local cut = graphOf(given, { positions = 4, capacity = 16, slices = slices }):compile()
+      local position = 0
+      for _, indices in { { 5, 9, 3 }, { 7 }, { 1, 2, 3, 4 } } do
+        whole:run(indices, position)
+        local steps = 1
+        local done = cut:start(indices, position)
+        expect(done).toBe(false)
+        expect(function() cut:start(indices, position) end).toThrow('is in the middle of a run')
+        while not done do
+          done = cut:step()
+          steps += 1
+        end
+
+        expect(steps >= 2 and steps <= slices).toBe(true)
+        expect(buffer.tostring(cut:read 'logits')).toBe(buffer.tostring(whole:read 'logits'))
+        expect(function() cut:step() end).toThrow('isn\'t in the middle of a run')
+        position += #indices
+      end
+    end
+
+    expect(function() engine:graph { positions = 1, capacity = 1, slices = 0 } end).toThrow(
+      'is cut into at least 1 slice, not 0'
+    )
+  end)
+
   suite.it('names every kernel in its timings', function()
     local model = graphOf(network 'f32', { positions = 2, capacity = 4 }):compile()
     model:run({ 1, 2 }, 0)
-    expect(table.find(model.plan.order, 'layer1 query') ~= nil).toBe(true)
-    expect(table.find(model.plan.order, 'layer2 attention softmax') ~= nil).toBe(true)
+    expect(table.find(model.plans[1].order, 'layer1 query') ~= nil).toBe(true)
+    expect(table.find(model.plans[1].order, 'layer2 attention softmax') ~= nil).toBe(true)
     model:read 'best'
-    local timings = model.plan:timings()
+    local timings = model.plans[1]:timings()
     if timings then
       for _, timing in timings do
-        expect(table.find(model.plan.order, timing.pass) ~= nil).toBe(true)
+        expect(table.find(model.plans[1].order, timing.pass) ~= nil).toBe(true)
       end
     end
   end)
