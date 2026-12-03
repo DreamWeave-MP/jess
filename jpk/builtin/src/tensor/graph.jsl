@@ -128,6 +128,8 @@ type Pass = {
   cost: number,
 }
 
+-- The fewest positions a run has room for before a device's own matrices multiply them.
+local LeastHalves = 64
 local MaximumNodes, MaximumPasses, MaximumBytes = 4096, 16384, 4 * 2 ^ 30
 
 local function whole(value: number): boolean return value >= 1 and value % 1 == 0 end
@@ -156,6 +158,8 @@ local function graph(tools: Tools, options: Options): Graph
   local passes: { Pass } = {}
   local turns: { [string]: GpuBuffer } = {}
   local caches: { [string]: boolean } = {}
+  -- The values that are held as halves too.
+  local halved: { [string]: string } = {}
   local nodes, bytes = 0, 0
 
   local function fail(name: string, problem: string): never
@@ -289,6 +293,21 @@ local function graph(tools: Tools, options: Options): Graph
   --- The rows a value has room for.
   local function room(value: Value): number return if value.each then positions else 1 end
 
+  --- The name `input` has as halves.
+  local function asHalves(input: Value): string
+    local known = halved[input.name]
+    if known then
+      return known
+    end
+
+    local called = `{input.name} halves`
+    plan(called, room(input) * input.columns / 2, input.columns / 2)
+    local kernel = kernels.halves { columns = input.columns }
+    add(called, kernel, true, { input = input.name, output = called })
+    halved[input.name] = called
+    return called
+  end
+
   --- A pass for each window of a matrix.
   local function through(
     name: string,
@@ -355,6 +374,27 @@ local function graph(tools: Tools, options: Options): Graph
         end
 
         local bindings: { [string]: Binding } = { input = input.name, output = name }
+        local wide = {
+          format = matrix.format,
+          rows = window.rows,
+          columns = columns,
+          total = rows,
+          phase = window.phase,
+          positions = room(input),
+          packed = device.packedHalves,
+        }
+
+        if
+          device.matrices
+          and device.packedHalves
+          and room(input) >= LeastHalves
+          and kernels.multipliesHalves(wide)
+        then
+          bindings.halves = asHalves(input)
+          bindings.count = runCount
+          return kernels.multiplyHalves(wide), bindings, kernel(1)
+        end
+
         if together == 1 then
           return kernel(1), bindings, nil
         end

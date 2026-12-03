@@ -3,8 +3,8 @@
 -- floats, a row for each position; a program runs as many positions as it is dispatched over.
 --
 -- A program that depends on where it runs has a uniform, `at`: four whole numbers that its own
--- comment names. Nothing here uses an optional feature of a device but unpacking halves, which the
--- caller says it has.
+-- comment names. Nothing here uses an optional feature of a device but unpacking halves and, in
+-- `multiplyHalves`, its matrices, which the caller says it has.
 local formats = require './formats'
 
 local shader = jess.shader
@@ -28,7 +28,14 @@ export type Step = { string | number }
 --- `capacity` rows.
 export type Attention = { heads: number, sharing: number, dimensions: number, capacity: number }
 
-type Frame = { pass: ShaderPlace, at: ShaderExpr, id: ShaderExpr }
+type Frame = {
+  pass: ShaderPlace,
+  at: ShaderExpr,
+  id: ShaderExpr,
+  --- The workgroup, and the invocation's place in it.
+  group: ShaderExpr,
+  index: ShaderExpr,
+}
 
 local WorkgroupSize = 64
 
@@ -83,7 +90,14 @@ local function compute(
         compute = function(input)
           local pass = input.pass
           local where = if at then pass.at else shader.vec4u(uint(0), uint(0), uint(0), uint(0))
-          body { pass = pass, at = where, id = input.builtin.globalInvocationId }
+          local builtin = input.builtin
+          body {
+            pass = pass,
+            at = where,
+            id = builtin.globalInvocationId,
+            group = builtin.workgroupId,
+            index = builtin.localInvocationIndex,
+          }
         end,
       }
     end,
@@ -201,6 +215,144 @@ end
 --- With `together` above 1 an invocation reads a row's weights once for so many positions, and
 --- `count` holds how many positions the run has, which decides what is written. One position costs
 --- as much as that many, so a run of one wants a kernel without.
+--- Activations as halves, two to a word, for `multiplyHalves`. One past 65504 doesn't fit.
+function kernels.halves(spec: { columns: number }): Kernel
+  local columns = spec.columns
+  positive('halves', { columns = columns })
+  if columns % 4 ~= 0 then
+    error(`@jess/tensor: halves takes whole fours, not {columns} a row`)
+  end
+
+  local fours = columns // 4
+  return compute(
+    `halves {columns}`,
+    { WorkgroupSize },
+    false,
+    { input = shader.vec4 },
+    { output = shader.uint },
+    function(frame)
+      local at = frame.id.x
+      shader.when(shader.less(at, uint(fours)), function()
+        local place = frame.id.y * uint(fours) + at
+        local value = shader.var(frame.pass.input[place]).value
+        local output = frame.pass.output
+        shader.write(output, place * uint(2), shader.pack2x16float(value.xy))
+        shader.write(output, place * uint(2) + uint(1), shader.pack2x16float(value.zw))
+      end)
+    end,
+    function(positions) return { groups(fours), positions } end
+  )
+end
+
+--- The most positions `multiplyHalves` holds at once, and the sixteen a matrix does.
+local Wide, Side = 128, 16
+
+--- Whether `multiplyHalves` can multiply this much: whole matrices of a format whose blocks are 256
+--- elements on whole words.
+function kernels.multipliesHalves(spec: {
+  format: string,
+  rows: number,
+  columns: number,
+  phase: number,
+  positions: number,
+}): boolean
+  return spec.format == 'q4_K'
+    and spec.phase == 0
+    and spec.rows % Side == 0
+    and spec.columns % 256 == 0
+    and spec.positions % Side == 0
+end
+
+--- `multiply` over halves, by a device's own matrices: `positions` is all a run has room for, and
+--- the rows past a shorter run's last hold nothing.
+function kernels.multiplyHalves(spec: {
+  format: string,
+  rows: number,
+  columns: number,
+  total: number,
+  phase: number,
+  positions: number,
+  packed: boolean,
+}): Kernel
+  if not kernels.multipliesHalves(spec) then
+    error(`@jess/tensor: multiplyHalves can't multiply {spec.format} {spec.rows}x{spec.columns}`)
+  end
+
+  local format, rows, columns, total = formats.of(spec.format), spec.rows, spec.columns, spec.total
+  local together = math.min(Wide, spec.positions)
+  local count = columns // format.elements
+  return compute(
+    `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}`,
+    { Side * 2 },
+    true,
+    { halves = shader.uint, weights = shader.uint, count = shader.uint },
+    { output = shader.float },
+    function(frame)
+      local pass = frame.pass
+      local tile = shader.halves(Side * format.elements)
+      local first = frame.group.x * uint(Side)
+      local mine = shader.bitAnd(frame.index, uint(Side - 1))
+      local half = shader.shiftRight(frame.index, uint(4))
+      local position = frame.group.y * uint(together)
+      local left = pass.count[uint(0)] - position
+      local sums: { ShaderMatrix } = {}
+      for part = 1, together // Side do
+        sums[part] = shader.matrix()
+      end
+
+      local function eachSum(body: (sum: ShaderMatrix, start: ShaderExpr) -> ())
+        for part, sum in sums do
+          local skipped = (part - 1) * Side
+          shader.when(shader.less(uint(skipped), left), function()
+            body(sum, position + uint(skipped))
+          end)
+        end
+      end
+
+      each(count, function(block)
+        local row = (first + mine) * uint(count) + block
+        local start = frame.at.x + row * uint(format.halves // 2)
+        -- Half the invocations unpack the first half of a block, and half the second.
+        local function unpack(side: number)
+          local groups = formats.decode(format, reader(pass.weights, start, 0), spec.packed)
+          local size = #groups // 2
+          local place = side * format.elements // 2
+          for number = side * size + 1, (side + 1) * size do
+            local group = groups[number]
+            for _, values in group.values do
+              local scaled = values * assert(group.scale)
+              local weights = if group.offset then scaled - group.offset else scaled
+              tile:write(mine * uint(format.elements) + uint(place), weights)
+              place += 4
+            end
+          end
+        end
+
+        shader.when(
+          shader.equal(half, uint(0)),
+          function() unpack(0) end,
+          function() unpack(1) end
+        )
+        shader.barrier()
+        each(format.elements // Side, function(part)
+          local column = part * uint(Side)
+          local across = block * uint(format.elements) + column
+          eachSum(function(sum, from)
+            local place = from * uint(columns) + across
+            sum:add(tile, column, uint(format.elements), pass.halves, place, uint(columns))
+          end)
+        end)
+        shader.barrier()
+      end)
+
+      eachSum(function(sum, from)
+        sum:write(pass.output, from * uint(total) + frame.at.y + first, uint(total))
+      end)
+    end,
+    function(positions) return { rows // Side, math.ceil(positions / together) } end
+  )
+end
+
 function kernels.multiply(spec: {
   format: string,
   rows: number,

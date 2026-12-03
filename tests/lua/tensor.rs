@@ -35,3 +35,8 @@ fn every_kernel_matches_its_reference() {
 fn a_graph_matches_its_reference_at_every_position() {
     suite("a_graph_matches_its_reference_at_every_position", "graph.jsl");
 }
+
+#[test]
+fn a_devices_own_matrices_match_the_reference() {
+    suite("a_devices_own_matrices_match_the_reference", "matrices.jsl");
+}
