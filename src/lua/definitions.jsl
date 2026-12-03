@@ -630,6 +630,35 @@ declare extern type ShaderVar with
   __tostring: (self: ShaderVar) -> string
 end
 
+--- Halves every invocation of a workgroup reads and writes, from `shader.halves`: `:write` stores a
+--- `Float` at an index, or a `Vec4f` at four.
+declare extern type ShaderHalves with
+  function write(self, index: ShaderExpr | number, value: ShaderExpr | number): ()
+  __tostring: (self: ShaderHalves) -> string
+end
+
+--- A 16×16 matrix of floats, from `shader.matrix`. `:add` adds the product of a matrix of shared
+--- halves, its rows `leftStride` apart, and one in a storage buffer of `UInt`s read as halves, its
+--- columns `rightStride` apart; `:write` writes its columns `stride` floats apart.
+declare extern type ShaderMatrix with
+  function add(
+    self,
+    left: ShaderHalves,
+    leftFirst: ShaderExpr | number,
+    leftStride: ShaderExpr | number,
+    right: ShaderExpr,
+    rightFirst: ShaderExpr | number,
+    rightStride: ShaderExpr | number
+  ): ()
+  function write(
+    self,
+    buffer: ShaderExpr,
+    first: ShaderExpr | number,
+    stride: ShaderExpr | number
+  ): ()
+  __tostring: (self: ShaderMatrix) -> string
+end
+
 --- A stage function's input. `pass`, `material`, and `draw` are what each frequency binds;
 --- `builtin` the values the pipeline gives the stage; `attributes` and `instance`, in the vertex
 --- function, the declared attributes; in the fragment function every other name is a value the
@@ -1336,6 +1365,7 @@ declare extern type GpuDevice with
   baseVertex: boolean
   depthBiasClamp: boolean
   packedHalves: boolean
+  matrices: boolean
   live: { buffers: number, textures: number, samplers: number, bindGroups: number, pipelines: number }
   made: { buffers: number, textures: number, samplers: number, bindGroups: number, pipelines: number }
   memory: { buffers: number, textures: number }
@@ -1603,6 +1633,12 @@ export type ShaderModule = {
   loop: (count: ShaderExpr | number, body: (index: ShaderExpr) -> ()) -> (),
   --- Throws the fragment away where it runs: it writes nothing. Fragment function only.
   discard: () -> (),
+  --- Compute only, on a device whose `matrices` is true: halves the workgroup shares, zero at
+  --- first; a wait for the whole workgroup; and a 16×16 matrix of zeros. Every invocation of the
+  --- workgroup makes the same calls on a matrix, with the same numbers.
+  halves: (length: number) -> ShaderHalves,
+  barrier: () -> (),
+  matrix: () -> ShaderMatrix,
   --- Comparisons of two scalars of one type, to a `Bool`: `equal` and `notEqual` any scalars, the
   --- rest `Int`, `UInt`, or `Float`.
   equal: (left: ShaderExpr | number | boolean, right: ShaderExpr | number | boolean) -> ShaderExpr,
@@ -1835,9 +1871,10 @@ declare jess: {
   gpu: {
     --- The runtime's device, opened on the first call on whatever adapter the machine has, a
     --- software one included: of several, the low-power one, or the high-performance one with
-    --- `power = 'high'`. Needs `gpu.device`; a jess built without the `gpu` feature says it has
+    --- `power = 'high'`. `matrices = true` turns on matrix multiplication where the adapter has
+    --- it, which is experimental. Needs `gpu.device`; a jess built without the `gpu` feature says it has
     --- no GPU.
-    device: (options: { power: GpuPower? }?) -> GpuDevice,
+    device: (options: { power: GpuPower?, matrices: boolean? }?) -> GpuDevice,
     --- A native window with a surface on `device`, which `GpuWindow:show` gives a plan to draw
     --- every frame. Needs `gpu.window`; a jess built without the `window` feature says it has no
     --- windows.
@@ -2445,6 +2482,8 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 
 - **`power`:** which adapter to ask for on a machine with more than one, such as a laptop or desktop with an integrated GPU beside a discrete one. `'low'` (the default) is the one that draws the least power, usually the integrated GPU; `'high'` is the one that draws fastest, usually the discrete GPU. Where there is one adapter, both get it. The device's `power` says which was asked for and its `kind` what it got. Only the first call opens the device, so ask on that one: a later call asking for the other is an error, not a quiet second best. Without options, a later call gets the device as it is.
 
+- **`matrices`:** `true` turns on [matrix multiplication](#matrices) where the adapter has it; the device's `matrices` says whether it did. It is off unless asked for, because the library underneath calls it experimental. As with `power`, only the first call can ask.
+
 - **Capability:** `gpu.device`. A script you run holds it, as it holds the input devices in front of you; a package target declares it ([Capabilities](@/docs/reference/capabilities.md) has the rest). Without it: `jess.gpu.device: needs the 'gpu.device' capability, which this runtime does not grant`.
 - **Generations:** in an application, the device is the application's: the first generation to ask opens it, and every later one gets the same device, so a restart reloads code without opening the GPU again. Everything a generation made on it (buffers, textures, pipelines, draw sets, plans, windows) goes with that generation's runtime, and no handle of one generation can reach the next.
 - **Errors:** `jess.gpu.device: no GPU adapter, not even a software one`, and an adapter that opens no device, `jess.gpu.device: the GPU adapter opened no device: …` with the driver's reason; `jess.gpu.device: power is 'low' or 'high', not …`; `unknown jess.gpu.device option '…'`; and, once the device is open, `jess.gpu.device: the device is already open on the low-power adapter (…), so it can't be high-power: ask for power on the first call, before anything opens it`.
@@ -2466,6 +2505,7 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `baseVertex` | Whether an indexed draw may give a `baseVertex`: everything but OpenGL ES before 3.2. Where it can't, a draw that gives one is refused. |
 | `depthBiasClamp` | Whether a pipeline's [depth bias](#depth-bias) may have a `clamp`: nearly every Vulkan, Metal, and Direct3D 12 device, and no OpenGL one. Where it can't, a pipeline that gives one is refused. |
 | `packedHalves` | Whether a program may call `shader.pack2x16float` and `shader.unpack2x16float`: every device but a Vulkan one on Mesa without 16-bit floats. Where it can't, making a pipeline of a program that does is refused, naming the function. |
+| `matrices` | Whether a program may call `shader.halves` and `shader.matrix`. Only where `jess.gpu.device` was asked for `matrices`, and the adapter multiplies 16×16 matrices of halves into floats. Where it can't, making a pipeline of a program that does is refused. |
 | `live` | How many of each the device has alive: made, and not yet let go of. A count that only grows is a leak. |
 | `memory` | How many bytes its live `buffers` and `textures` hold: what was asked of the GPU (every level, layer, slice, and sample of a texture; `depth24Plus` as the four bytes a texel every device gives it), not what a driver spends on it. A plan's targets and buffers count; a window's own images, the buffer a plan's timings are read from, and the staging a read uses don't. |
 | `made` | How many of each the device ever made, let go of or not. A count that grows every frame of a scene that doesn't change is churn: a run of a plan makes nothing the run before it made. |
@@ -4227,6 +4267,24 @@ shader.program {
 }
 -- ShaderTexture(DepthTexture2D)  ShaderExpr(Float)
 ```
+
+<a id="matrices"></a>
+
+## Matrices
+
+{{ api_symbol(value="jess.shader.halves") }}
+{{ api_symbol(value="jess.shader.barrier") }}
+{{ api_symbol(value="jess.shader.matrix") }}
+
+Some GPUs multiply small matrices with hardware made for it. A compute program reaches it with these three, on a device whose `matrices` is true:
+
+- **`shader.halves(length)`** is memory one workgroup shares: `length` half-precision floats, zero at first. `:write(index, value)` stores a `Float`, or a `Vec4f` at four indices in a row, rounding to halves. A program shares at most 8192 of them.
+- **`shader.barrier()`** waits for the whole workgroup, so that everyone sees what was written to shared halves before it. It and everything about a matrix run where every invocation of the workgroup agrees to: not inside a `shader.when` decided by an invocation's own index.
+- **`shader.matrix()`** is a 16×16 matrix of floats, zero where it is made. `:add(left, leftFirst, leftStride, right, rightFirst, rightStride)` adds a product to it: `left` is shared halves, whose rows start `leftStride` apart, and `right` a `read` storage buffer of `UInt`s, two halves each, whose columns start `rightStride` apart, all counted in halves. `:write(buffer, first, stride)` writes it to a `readWrite` storage buffer of `Float`s, each column `stride` after the one before.
+
+Every invocation of the workgroup gives a matrix the same numbers, and the workgroup has 32 invocations or a multiple. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for one row of it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.
+
+Halves hold 11 bits of a number and nothing past 65504, so this is for work that can spare the precision. The sums are floats.
 
 ## Statements
 

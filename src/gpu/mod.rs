@@ -185,6 +185,11 @@ pub struct GpuInfo {
     /// device but a Mesa Vulkan one without 16-bit floats. Where it can't, a pipeline whose
     /// program does is refused.
     pub packed_halves: bool,
+    /// Whether a program may multiply matrices and share halves: only where it was asked for, on an
+    /// adapter that multiplies 16×16 matrices of halves into floats.
+    pub matrices: bool,
+    /// Whether that was asked for.
+    pub matrices_asked: bool,
 }
 
 /// The process's wgpu instances: one of the primary backends (Vulkan, Metal, Direct3D 12), and one
@@ -203,6 +208,20 @@ fn instance(backends: wgpu::Backends) -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = backends;
     wgpu::Instance::new(descriptor.with_env())
+}
+
+/// Whether `adapter` multiplies 16×16 matrices of halves into floats, over subgroups no larger than
+/// the 32 invocations such a program has.
+fn multiplies_matrices(adapter: &wgpu::Adapter) -> bool {
+    let needed = wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+    let half = wgpu::CooperativeScalarType::F16;
+    adapter.features().contains(needed)
+        && adapter.get_info().subgroup_max_size <= 32
+        && adapter.cooperative_matrix_properties().iter().any(|each| {
+            (each.m_size, each.n_size, each.k_size) == (16, 16, 16)
+                && each.ab_type == half
+                && each.cr_type == wgpu::CooperativeScalarType::F32
+        })
 }
 
 /// One adapter and the device opened on it.
@@ -249,7 +268,7 @@ impl Gpu {
     ///
     /// No adapter at all, or one that opens no device.
     pub fn headless() -> Result<Gpu, GpuError> {
-        Gpu::open(false, Power::Low)
+        Gpu::open(false, Power::Low, false)
     }
 
     /// As [`Gpu::headless`], on the adapter `power` prefers.
@@ -258,7 +277,17 @@ impl Gpu {
     ///
     /// As [`Gpu::headless`].
     pub fn headless_with(power: Power) -> Result<Gpu, GpuError> {
-        Gpu::open(false, power)
+        Gpu::open(false, power, false)
+    }
+
+    /// As [`Gpu::headless_with`], with matrix multiplication where the adapter has it. wgpu calls
+    /// that experimental: a program that reads or writes a matrix outside a buffer may do anything.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::headless`].
+    pub fn headless_with_matrices(power: Power) -> Result<Gpu, GpuError> {
+        Gpu::open(false, power, true)
     }
 
     /// As [`Gpu::headless`], on the same adapter, with everything a device may lack left off: it
@@ -271,12 +300,13 @@ impl Gpu {
     /// As [`Gpu::headless`].
     #[doc(hidden)]
     pub fn headless_plain() -> Result<Gpu, GpuError> {
-        Gpu::open(true, Power::Low)
+        Gpu::open(true, Power::Low, false)
     }
 
     /// A device on whatever adapter the machine has that `power` prefers, with what it offers of
     /// what jess uses, or none of it for a `plain` one.
-    fn open(plain: bool, power: Power) -> Result<Gpu, GpuError> {
+    #[allow(clippy::too_many_lines)] // One device, opened in order.
+    fn open(plain: bool, power: Power, matrices: bool) -> Result<Gpu, GpuError> {
         let wanted = if plain {
             wgpu::Features::empty()
         } else {
@@ -303,6 +333,13 @@ impl Gpu {
             }
         }
         let (instance, adapter) = found.ok_or(GpuError::NoAdapter)?;
+        let matrices_asked = matrices;
+        let matrices = matrices && multiplies_matrices(&adapter);
+        let wanted = if matrices {
+            wanted | wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
+        } else {
+            wanted
+        };
         let features = adapter.features() & wanted;
         // Named limits rather than everything the adapter offers: only what holds a large tensor
         // grows, and nothing about drawing changes from one machine to the next.
@@ -321,6 +358,13 @@ impl Gpu {
         let descriptor = wgpu::DeviceDescriptor {
             required_features: features,
             required_limits,
+            experimental_features: if matrices {
+                // SAFETY: wgpu asks only that whoever enables these knows they may have bugs. A
+                // script asks for them by name, and the documentation says what it accepts.
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
+            },
             ..wgpu::DeviceDescriptor::default()
         };
         let (device, queue) =
@@ -365,6 +409,8 @@ impl Gpu {
                     .get_downlevel_capabilities()
                     .flags
                     .contains(wgpu::DownlevelFlags::SHADER_F16_IN_F32),
+            matrices,
+            matrices_asked,
         };
         Ok(Gpu {
             instance,

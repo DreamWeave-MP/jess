@@ -7,14 +7,14 @@ use crate::shader::expression::{
     BinaryOperator, Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, SourceOrigin, Step,
     Swizzle, TextureQuery, UnaryOperator,
 };
-use crate::shader::flow::{Local, LocalId, LocalKind, Stage, Statement};
+use crate::shader::flow::{Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
 use crate::shader::interface::{
     Access, AtomicOp, Attribute, AttributeId, DataType, Element, Field, Frequency, Rate, Resource, ResourceId, ResourceKind,
     StorageBuffer, StorageId, StructDecl, StructId, Uniform, UniformId,
 };
 use crate::shader::program::{Declaration, Program};
 use crate::shader::types::Type;
-use crate::shader::validate::{self, DeclarationKind, PlaceProblem, ValidationError, ValidationErrorKind};
+use crate::shader::validate::{self, DeclarationKind, MatrixProblem, PlaceProblem, ValidationError, ValidationErrorKind};
 
 /// Numbers every builder, so a value knows which program it belongs to.
 static NEXT_PROGRAM: AtomicU64 = AtomicU64::new(0);
@@ -1162,6 +1162,140 @@ impl Site<'_> {
         Ok(())
     }
 
+    /// Halves the workgroup shares, zero at first.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one, or no halves, or more than any device shares.
+    pub fn halves(&mut self, length: u32) -> Result<SharedId, ValidationError> {
+        self.computing()?;
+        if length == 0 || length > validate::MOST_SHARED {
+            return Err(self.matrix_problem(MatrixProblem::Length(length)));
+        }
+        Ok(self.builder.program.shared(Shared {
+            length,
+            origin: self.origin.clone(),
+        }))
+    }
+
+    /// Waits for the whole workgroup.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one.
+    pub fn barrier(&mut self) -> Result<(), ValidationError> {
+        self.computing()?;
+        self.statement(Statement::Barrier {
+            origin: self.origin.clone(),
+        });
+        Ok(())
+    }
+
+    /// A 16×16 matrix of zeros.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one.
+    pub fn matrix(&mut self) -> Result<LocalId, ValidationError> {
+        self.computing()?;
+        let matrix = self.builder.program.local(Local {
+            ty: Type::Float,
+            stage: Stage::Compute,
+            kind: LocalKind::Matrix,
+            origin: self.origin.clone(),
+        });
+        // Where a loop makes it, it is zeros again each time.
+        self.statement(Statement::MatrixClear {
+            matrix,
+            origin: self.origin.clone(),
+        });
+        Ok(matrix)
+    }
+
+    /// Writes a `Float`, or a `Vec4f` as four, to shared halves.
+    ///
+    /// # Errors
+    ///
+    /// Values from another program or of another type, or a constant index past the end.
+    pub fn write_halves(&mut self, shared: SharedId, index: Value, value: Value) -> Result<(), ValidationError> {
+        let statement = Statement::SharedWrite {
+            shared,
+            index: index.expression,
+            value: value.expression,
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &[index, value])
+    }
+
+    /// Adds to `matrix` the product of a matrix of shared halves, its rows a stride apart, and one
+    /// in a buffer, its columns a stride apart: each the first half and the stride.
+    ///
+    /// # Errors
+    ///
+    /// Values from another program or of another type, a local that isn't a matrix, a buffer that
+    /// isn't `Read` and of `UInt`s, or a constant place past the end.
+    pub fn add_matrix(
+        &mut self,
+        matrix: LocalId,
+        left: (SharedId, [Value; 2]),
+        right: (StorageId, [Value; 2]),
+    ) -> Result<(), ValidationError> {
+        self.local_of(matrix, Some(LocalKind::Matrix))?;
+        let statement = Statement::MatrixAdd {
+            matrix,
+            left: left.0,
+            left_at: left.1.map(|value| value.expression),
+            right: right.0,
+            right_at: right.1.map(|value| value.expression),
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &[left.1[0], left.1[1], right.1[0], right.1[1]])
+    }
+
+    /// Writes a matrix's columns, a stride apart, to a buffer: the first float and the stride.
+    ///
+    /// # Errors
+    ///
+    /// Values from another program or of another type, a local that isn't a matrix, or a buffer that
+    /// isn't `ReadWrite` and of `Float`s.
+    pub fn write_matrix(&mut self, matrix: LocalId, output: StorageId, at: [Value; 2]) -> Result<(), ValidationError> {
+        self.local_of(matrix, Some(LocalKind::Matrix))?;
+        let statement = Statement::MatrixWrite {
+            matrix,
+            output,
+            at: at.map(|value| value.expression),
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &at)
+    }
+
+    /// Appends a statement about matrices if it is sound, given the values it reads.
+    fn matrix_statement(&mut self, statement: Statement, values: &[Value]) -> Result<(), ValidationError> {
+        let stage = self.stage()?;
+        let mut types = vec![None; self.builder.program.expressions.len()];
+        for value in values {
+            self.own(*value)?;
+            types[value.expression.index()] = Some(value.ty);
+        }
+        if let Some(problem) = validate::matrix_error(&self.builder.program, stage, &statement, &types) {
+            return Err(self.matrix_problem(problem));
+        }
+        self.statement(statement);
+        Ok(())
+    }
+
+    fn matrix_problem(&self, problem: MatrixProblem) -> ValidationError {
+        self.error(ValidationErrorKind::Matrix { problem })
+    }
+
+    /// An error outside the compute stage.
+    fn computing(&self) -> Result<(), ValidationError> {
+        if self.stage()? == Stage::Compute {
+            return Ok(());
+        }
+        Err(self.matrix_problem(MatrixProblem::Stage))
+    }
+
     /// Throws the fragment away here: it writes no output.
     ///
     /// # Errors
@@ -1198,6 +1332,8 @@ impl Site<'_> {
                 used: stage,
             }));
         }
+        // A matrix is never a value.
+        let kind = kind.or_else(|| (declared.kind == LocalKind::Matrix).then_some(LocalKind::Var));
         if let Some(expected) = kind
             && declared.kind != expected
         {

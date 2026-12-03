@@ -1,7 +1,7 @@
 //! A shader program: its declarations, its expression arena, and what each stage outputs.
 
 use crate::shader::expression::{Expression, ExpressionId, Function, SourceOrigin, VaryingId};
-use crate::shader::flow::{Local, LocalId, Stage, Statement};
+use crate::shader::flow::{Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
 use crate::shader::interface::{
     Attribute, AttributeId, Frequency, Resource, ResourceId, StorageBuffer, StorageId, StructDecl, StructId, Uniform,
     UniformId,
@@ -45,6 +45,7 @@ pub struct Program {
     pub(crate) varying_writes: Vec<(VaryingId, ExpressionId)>,
     pub(crate) fragment_outputs: Vec<ExpressionId>,
     pub(crate) locals: Vec<Local>,
+    pub(crate) shared: Vec<Shared>,
     /// Each stage's statements, by [`Stage`] order.
     pub(crate) bodies: [Vec<Statement>; Stage::ALL.len()],
     /// A compute program's workgroup size; `None` for a vertex and fragment program.
@@ -60,6 +61,32 @@ impl Program {
             }
             _ => None,
         })
+    }
+
+    /// Whether it multiplies matrices or shares halves, which not every device can.
+    pub(crate) fn multiplies_matrices(&self) -> bool {
+        !self.shared.is_empty() || self.locals.iter().any(|local| local.kind == LocalKind::Matrix)
+    }
+
+    /// The buffers read as halves, what a matrix is multiplied by, and those a matrix is written to.
+    pub(crate) fn matrix_buffers(&self) -> (Vec<StorageId>, Vec<StorageId>) {
+        let (mut read, mut written) = (Vec::new(), Vec::new());
+        crate::shader::flow::walk(self.body(Stage::Compute), &|_| false, &mut |statement, _| match statement {
+            Statement::MatrixAdd { right, .. } => read.push(*right),
+            Statement::MatrixWrite { output, .. } => written.push(*output),
+            _ => {}
+        });
+        (read, written)
+    }
+
+    /// The fewest bytes of `storage` a matrix fits in: sixteen of its numbers, or none where no
+    /// matrix is in it.
+    pub(crate) fn matrix_bytes(&self, storage: StorageId) -> u64 {
+        let (read, written) = self.matrix_buffers();
+        if written.contains(&storage) {
+            return 64;
+        }
+        if read.contains(&storage) { 32 } else { 0 }
     }
 
     /// An empty program of a vertex and a fragment stage.
@@ -172,6 +199,11 @@ impl Program {
     /// Declares a local of a stage body, for a [`Statement::Store`] or a [`Statement::Loop`].
     pub fn local(&mut self, local: Local) -> LocalId {
         LocalId::at(push(&mut self.locals, local))
+    }
+
+    /// Declares halves a workgroup shares, for a [`Statement::SharedWrite`].
+    pub fn shared(&mut self, shared: Shared) -> SharedId {
+        SharedId::at(push(&mut self.shared, shared))
     }
 
     /// `stage`'s statements, run before it writes its outputs.

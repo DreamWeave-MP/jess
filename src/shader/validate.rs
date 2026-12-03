@@ -327,6 +327,11 @@ pub enum ValidationErrorKind {
         /// What the statement needs.
         expected: LocalKind,
     },
+    /// A matrix or a shared write outside a compute program, or one badly made.
+    Matrix {
+        /// What is wrong.
+        problem: MatrixProblem,
+    },
     /// A var is stored a value of another type.
     StoreType {
         /// The var's type.
@@ -640,7 +645,9 @@ impl fmt::Display for ValidationErrorKind {
             ValidationErrorKind::LocalKindMismatch { expected } => match expected {
                 LocalKind::Var => formatter.write_str("a loop's index is stored into: only a shader.var is"),
                 LocalKind::LoopIndex => formatter.write_str("a loop counts with a shader.var: it needs an index of its own"),
+                LocalKind::Matrix => formatter.write_str("a matrix is added to or written: only a shader.matrix is"),
             },
+            ValidationErrorKind::Matrix { problem } => write!(formatter, "{problem}"),
             ValidationErrorKind::StoreType { declared, stored } => {
                 write!(formatter, "a shader.var of {declared} is set to a {stored}")
             }
@@ -1651,6 +1658,11 @@ fn local_type(program: &Program, local: LocalId, stage: u8) -> Result<Type, Vali
             used: stage_of(foreign),
         });
     }
+    if declared.kind == LocalKind::Matrix {
+        return Err(ValidationErrorKind::LocalKindMismatch {
+            expected: LocalKind::Var,
+        });
+    }
     Ok(declared.ty)
 }
 
@@ -2173,6 +2185,7 @@ fn local_noun(kind: LocalKind) -> &'static str {
     match kind {
         LocalKind::Var => "a shader.var",
         LocalKind::LoopIndex => "a loop's index",
+        LocalKind::Matrix => "a shader.matrix",
     }
 }
 
@@ -2240,12 +2253,189 @@ fn check_flow(
         read(expression, stage, block, program.origin(expression).cloned(), errors);
     }
 
+    let shared = program.shared.iter().fold(0u32, |sum, each| sum.saturating_add(each.length));
+    if let Some(wrong) = program
+        .shared
+        .iter()
+        .find(|each| each.length == 0 || each.length > MOST_SHARED || shared > MOST_SHARED)
+    {
+        let length = if wrong.length == 0 { 0 } else { shared };
+        errors.push(ValidationError {
+            kind: ValidationErrorKind::Matrix {
+                problem: MatrixProblem::Length(length),
+            },
+            origin: wrong.origin.clone(),
+        });
+    }
     for stage in Stage::ALL {
         check_statements(program, stage, &program.bodies[stage as usize], types, errors);
     }
     check_uniformity(program, stages, errors);
 }
 
+/// What is wrong with a statement about matrices or what a workgroup shares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatrixProblem {
+    /// Outside the compute stage.
+    Stage,
+    /// Shared halves the program doesn't have.
+    Undefined,
+    /// A place or a stride that isn't a `UInt`.
+    Place(Type),
+    /// Something other than a `Float` or a `Vec4f` written to shared halves.
+    Value(Type),
+    /// A constant place past the end of shared halves.
+    PastEnd {
+        /// The last half touched.
+        last: u32,
+        /// How many there are.
+        length: u32,
+    },
+    /// A buffer to multiply by that isn't `Read` and of `UInt`s.
+    Input(String),
+    /// A buffer to multiply by that is also read another way.
+    InputLoaded(String),
+    /// A buffer to write to that isn't `ReadWrite` and of `Float`s.
+    Output(String),
+    /// Shared halves a matrix doesn't fit in.
+    Short(u32),
+    /// Halves of no length, or more than any device shares.
+    Length(u32),
+}
+
+/// The most halves a workgroup shares: 16 KiB, what every device has.
+pub const MOST_SHARED: u32 = 8192;
+
+impl fmt::Display for MatrixProblem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MatrixProblem::Stage => {
+                formatter.write_str("shared halves, barriers, and matrices are only in a compute program")
+            }
+            MatrixProblem::Undefined => formatter.write_str("shared halves this program doesn't have"),
+            MatrixProblem::Place(found) => write!(formatter, "a place or a stride is a {found}: expected a UInt"),
+            MatrixProblem::Value(found) => {
+                write!(formatter, "shared halves are written a {found}: expected a Float or a Vec4f")
+            }
+            MatrixProblem::PastEnd { last, length } => {
+                write!(formatter, "half {last} is past the end of {length} shared halves")
+            }
+            MatrixProblem::Input(name) => write!(
+                formatter,
+                "a matrix is multiplied by {name}: expected a read storage buffer of UInts, each two halves"
+            ),
+            MatrixProblem::InputLoaded(name) => write!(
+                formatter,
+                "{name} is multiplied by as halves, so it can't be read as UInts too: bind it twice"
+            ),
+            MatrixProblem::Output(name) => write!(
+                formatter,
+                "a matrix is written to {name}: expected a readWrite storage buffer of Floats"
+            ),
+            MatrixProblem::Short(length) => write!(
+                formatter,
+                "a matrix of 16×16 is read from {length} shared halves: expected at least 256"
+            ),
+            MatrixProblem::Length(length) => write!(
+                formatter,
+                "a workgroup shares {length} halves: expected 1 to {MOST_SHARED} of them in all"
+            ),
+        }
+    }
+}
+
+/// What is wrong with a shared write, a matrix's addition, or its writing, by the types of what it
+/// is given.
+pub fn matrix_error(
+    program: &Program,
+    stage: Stage,
+    statement: &Statement,
+    types: &[Option<Type>],
+) -> Option<MatrixProblem> {
+    let type_of = |expression: &ExpressionId| types.get(expression.index()).copied().flatten();
+    let place = |places: &[ExpressionId]| {
+        places
+            .iter()
+            .filter_map(type_of)
+            .find(|ty| *ty != Type::UInt)
+            .map(MatrixProblem::Place)
+    };
+    let constant = |id: &ExpressionId| match program.expression(*id) {
+        Some(Expression::Literal(Literal::UInt(value))) => Some(*value),
+        _ => None,
+    };
+    if stage != Stage::Compute {
+        return Some(MatrixProblem::Stage);
+    }
+    match statement {
+        Statement::SharedWrite {
+            shared, index, value, ..
+        } => {
+            let Some(declared) = program.shared.get(shared.index()) else {
+                return Some(MatrixProblem::Undefined);
+            };
+            let size = match type_of(value) {
+                Some(Type::Vec4f) => 4,
+                None | Some(Type::Float) => 1,
+                Some(found) => return Some(MatrixProblem::Value(found)),
+            };
+            let last = constant(index).map(|first| first.saturating_add(size - 1));
+            place(&[*index]).or_else(|| {
+                last.filter(|last| *last >= declared.length)
+                    .map(|last| MatrixProblem::PastEnd {
+                        last,
+                        length: declared.length,
+                    })
+            })
+        }
+        Statement::MatrixAdd {
+            left,
+            left_at,
+            right,
+            right_at,
+            ..
+        } => {
+            let Some(declared) = program.shared.get(left.index()) else {
+                return Some(MatrixProblem::Undefined);
+            };
+            if declared.length < 256 {
+                return Some(MatrixProblem::Short(declared.length));
+            }
+            let buffer = program.storage.get(right.index())?;
+            if buffer.access != Access::Read || buffer.element != Element::Value(Type::UInt) {
+                return Some(MatrixProblem::Input(buffer.name.clone()));
+            }
+            let loaded = program.expressions.iter().any(|expression| match expression {
+                Expression::Load(place) => place.root == PlaceRoot::Storage(*right),
+                Expression::StorageLength(storage) => storage == right,
+                _ => false,
+            });
+            if loaded {
+                return Some(MatrixProblem::InputLoaded(buffer.name.clone()));
+            }
+            let last = constant(&left_at[0])
+                .zip(constant(&left_at[1]))
+                .map(|(first, stride)| stride.saturating_mul(15).saturating_add(15).saturating_add(first));
+            place(left_at).or_else(|| place(right_at)).or_else(|| {
+                last.filter(|last| *last >= declared.length)
+                    .map(|last| MatrixProblem::PastEnd {
+                        last,
+                        length: declared.length,
+                    })
+            })
+        }
+        Statement::MatrixWrite { output, at, .. } => {
+            let buffer = program.storage.get(output.index())?;
+            if buffer.access != Access::ReadWrite || buffer.element != Element::Value(Type::Float) {
+                return Some(MatrixProblem::Output(buffer.name.clone()));
+            }
+            place(at)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // One arm a statement.
 fn check_statements(
     program: &Program,
     stage: Stage,
@@ -2341,6 +2531,21 @@ fn check_statements(
                     _ => {}
                 }
                 check_statements(program, stage, body, types, errors);
+            }
+            Statement::Barrier { origin }
+            | Statement::SharedWrite { origin, .. }
+            | Statement::MatrixClear { origin, .. }
+            | Statement::MatrixAdd { origin, .. }
+            | Statement::MatrixWrite { origin, .. } => {
+                if let Statement::MatrixClear { matrix, .. }
+                | Statement::MatrixAdd { matrix, .. }
+                | Statement::MatrixWrite { matrix, .. } = statement
+                    && let Err(kind) = local_of(*matrix, LocalKind::Matrix)
+                {
+                    report(errors, kind, origin);
+                } else if let Some(problem) = matrix_error(program, stage, statement, types) {
+                    report(errors, ValidationErrorKind::Matrix { problem }, origin);
+                }
             }
             Statement::Discard { origin } => {
                 if stage != Stage::Fragment {

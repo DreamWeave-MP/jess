@@ -12,6 +12,7 @@ mod functions;
 mod integers;
 mod layout;
 mod logic;
+mod matrices;
 mod operators;
 mod outputs;
 mod statements;

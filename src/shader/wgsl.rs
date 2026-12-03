@@ -18,8 +18,10 @@ use std::fmt::Write as _;
 use crate::shader::expression::{
     Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, Step, TextureQuery,
 };
-use crate::shader::flow::{Stage, Statement};
-use crate::shader::interface::{Access, AttributeId, DataType, Element, Frequency, Rate, ResourceId, ResourceKind};
+use crate::shader::flow::{LocalKind, Stage, Statement};
+use crate::shader::interface::{
+    Access, AttributeId, DataType, Element, Frequency, Rate, ResourceId, ResourceKind, StorageId,
+};
 use crate::shader::layout::{MemberLayout, ProgramLayout, StructLayout, value_extent};
 use crate::shader::program::Program;
 use crate::shader::types::Type;
@@ -69,10 +71,15 @@ pub fn lower(program: &Program) -> Result<WgslModule, Vec<ValidationError>> {
         source: String::with_capacity(1024 + program.expressions.len() * 48),
         temporaries: vec![0; program.expressions.len()],
         next: 0,
+        halves: program.matrix_buffers().0,
     };
 
+    if program.multiplies_matrices() {
+        lowering.source.push_str("enable f16;\nenable wgpu_cooperative_matrix;\n\n");
+    }
     lowering.structs();
     lowering.bindings();
+    lowering.shared();
     if let Some(size) = program.workgroup_size {
         lowering.compute_entry_point(size);
     } else {
@@ -109,6 +116,8 @@ struct Lowering<'a> {
     temporaries: Vec<u32>,
     /// The next temporary number.
     next: u32,
+    /// The storage buffers read as halves.
+    halves: Vec<StorageId>,
 }
 
 impl Lowering<'_> {
@@ -224,6 +233,7 @@ impl Lowering<'_> {
                     Access::ReadWrite | Access::Atomic => "read_write",
                 };
                 let element = match buffer.element {
+                    Element::Value(_) if self.halves.contains(&binding.storage) => "f16".to_owned(),
                     Element::Value(ty) if buffer.access == Access::Atomic => format!("atomic<{}>", wgsl_type(ty)),
                     Element::Value(ty) => wgsl_type(ty).to_owned(),
                     Element::Struct(id) => struct_name(program, id.index()),
@@ -239,6 +249,14 @@ impl Lowering<'_> {
             if !group.storage.is_empty() {
                 emit!(self, "\n");
             }
+        }
+    }
+
+    /// The halves a workgroup shares.
+    fn shared(&mut self) {
+        let program = self.program;
+        for (index, shared) in program.shared.iter().enumerate() {
+            emit!(self, "var<workgroup> h{index}: array<f16, {}>;\n\n", shared.length);
         }
     }
 
@@ -398,7 +416,12 @@ impl Lowering<'_> {
         let program = self.program;
         for (index, local) in program.locals.iter().enumerate() {
             if local.stage == stage {
-                emit!(self, "    var l{index}: {};\n", wgsl_type(local.ty));
+                let ty = if local.kind == LocalKind::Matrix {
+                    "coop_mat16x16<f32, C>"
+                } else {
+                    wgsl_type(local.ty)
+                };
+                emit!(self, "    var l{index}: {ty};\n");
             }
         }
         for index in 0..program.expressions.len() {
@@ -422,6 +445,7 @@ impl Lowering<'_> {
         self.next += 1;
     }
 
+    #[allow(clippy::too_many_lines)] // One arm a statement.
     fn statements(&mut self, block: &[Statement], bit: u8, depth: usize) {
         let indent = INDENT.repeat(depth);
         for statement in block {
@@ -489,8 +513,99 @@ impl Lowering<'_> {
                     self.statements(body, bit, depth + 1);
                     emit!(self, "{indent}}}\n");
                 }
+                Statement::Barrier { .. } => emit!(self, "{indent}workgroupBarrier();\n"),
+                Statement::MatrixClear { matrix, .. } => {
+                    emit!(self, "{indent}l{} = coop_mat16x16<f32, C>();\n", matrix.index());
+                }
+                Statement::SharedWrite {
+                    shared, index, value, ..
+                } => self.shared_write(shared.index(), *index, *value, &indent),
+                Statement::MatrixAdd {
+                    matrix,
+                    left,
+                    left_at,
+                    right,
+                    right_at,
+                    ..
+                } => {
+                    let matrix = matrix.index();
+                    let halves = format!("h{}", left.index());
+                    let length = format!("{}u", self.program.shared[left.index()].length);
+                    emit!(self, "{indent}{{\n");
+                    let left = self.matrix_at("left", &halves, &length, *left_at, &indent);
+                    let buffer = self.buffer(*right);
+                    let right = self.matrix_at("right", &buffer, &format!("arrayLength(&{buffer})"), *right_at, &indent);
+                    emit!(
+                        self,
+                        "{indent}    l{matrix} = coopMultiplyAdd(coopLoadT<coop_mat16x16<f16, A>>({left}), \
+                         coopLoad<coop_mat16x16<f16, B>>({right}), l{matrix});\n{indent}}}\n"
+                    );
+                }
+                Statement::MatrixWrite { matrix, output, at, .. } => {
+                    let buffer = self.buffer(*output);
+                    emit!(self, "{indent}{{\n");
+                    let to = self.matrix_at("to", &buffer, &format!("arrayLength(&{buffer})"), *at, &indent);
+                    emit!(
+                        self,
+                        "{indent}    let sum = l{};\n{indent}    coopStore(sum, {to});\n{indent}}}\n",
+                        matrix.index()
+                    );
+                }
                 Statement::Discard { .. } => emit!(self, "{indent}discard;\n"),
             }
+        }
+    }
+
+    /// A storage buffer's name.
+    fn buffer(&self, storage: StorageId) -> String {
+        let buffer = &self.program.storage[storage.index()];
+        format!("b_{}_{}", buffer.frequency, buffer.name)
+    }
+
+    /// Where a matrix is in `array`, `length` long, moved back inside where it isn't: WGSL checks no
+    /// matrix against what holds it. An array is never shorter than one row: validation and the
+    /// pipeline's smallest binding see to that. Both numbers are named first: naga 30 writes a
+    /// store before what its own statement computes, and panics.
+    fn matrix_at(
+        &mut self,
+        name: &str,
+        array: &str,
+        length: &str,
+        [first, stride]: [ExpressionId; 2],
+        indent: &str,
+    ) -> String {
+        let (first, stride) = (self.operand_text(first), self.operand_text(stride));
+        emit!(self, "{indent}    let {name} = min({stride}, ({length} - 16u) / 15u);\n");
+        emit!(
+            self,
+            "{indent}    let {name}_at = min({first}, {length} - 16u - 15u * {name});\n"
+        );
+        format!("&{array}[{name}_at], {name}")
+    }
+
+    /// An operand, as text.
+    fn operand_text(&mut self, id: ExpressionId) -> String {
+        let start = self.source.len();
+        self.operand(id);
+        self.source.split_off(start)
+    }
+
+    /// A float, or a vector of four as four halves.
+    fn shared_write(&mut self, shared: usize, index: ExpressionId, value: ExpressionId, indent: &str) {
+        if self.type_of(value) == Type::Float {
+            emit!(self, "{indent}h{shared}[");
+            self.operand(index);
+            emit!(self, "] = f16(");
+            self.operand(value);
+            emit!(self, ");\n");
+            return;
+        }
+        for (offset, component) in ["x", "y", "z", "w"].into_iter().enumerate() {
+            emit!(self, "{indent}h{shared}[");
+            self.operand(index);
+            emit!(self, " + {offset}u] = f16(");
+            self.operand(value);
+            emit!(self, ".{component});\n");
         }
     }
 

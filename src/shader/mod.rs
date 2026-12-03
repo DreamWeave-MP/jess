@@ -111,7 +111,7 @@ pub use expression::{
     BinaryOperator, Builtin, Component, Expression, ExpressionId, Function, Literal, MAX_PLACE_INDICES, MAX_PLACE_STEPS,
     Operands, Place, PlaceRoot, SampleLevel, SourceOrigin, Step, Swizzle, TextureQuery, UnaryOperator, VaryingId,
 };
-pub use flow::{Local, LocalId, LocalKind, Stage, Statement};
+pub use flow::{Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
 pub use interface::{
     Access, AtomicOp, Attribute, AttributeId, DataType, Element, Field, Frequency, Rate, Resource, ResourceId, ResourceKind,
     StorageBuffer, StorageId, StructDecl, StructId, Uniform, UniformId,
@@ -119,5 +119,6 @@ pub use interface::{
 pub use program::{Declaration, Program};
 pub use types::{Scalar, Type};
 pub use validate::{
-    DeclarationKind, MAX_ATTRIBUTE_LOCATIONS, MAX_FRAGMENT_OUTPUTS, PlaceProblem, ValidationError, ValidationErrorKind,
+    DeclarationKind, MAX_ATTRIBUTE_LOCATIONS, MAX_FRAGMENT_OUTPUTS, MOST_SHARED, MatrixProblem, PlaceProblem,
+    ValidationError, ValidationErrorKind,
 };

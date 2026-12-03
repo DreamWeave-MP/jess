@@ -5,7 +5,7 @@
 use std::fmt;
 
 use crate::shader::expression::{Expression, ExpressionId, Place, PlaceRoot, SourceOrigin};
-use crate::shader::interface::AtomicOp;
+use crate::shader::interface::{AtomicOp, StorageId};
 use crate::shader::program::Program;
 use crate::shader::types::Type;
 
@@ -14,6 +14,21 @@ arena_id!(
     LocalId,
     "local's position in declaration order"
 );
+
+arena_id!(
+    /// Halves a workgroup shares, by their position among a program's.
+    SharedId,
+    "shared halves' position in declaration order"
+);
+
+/// Halves every invocation of a workgroup reads and writes: `shader.halves`. They start at zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shared {
+    /// How many.
+    pub length: u32,
+    /// Where the author declared them, if known.
+    pub origin: Option<SourceOrigin>,
+}
 
 /// A shader stage: the function a program runs per vertex or per fragment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,6 +69,8 @@ pub enum LocalKind {
     Var,
     /// The index of one [`Statement::Loop`], counting from 0; it is never stored into.
     LoopIndex,
+    /// A 16×16 matrix of floats a subgroup keeps: `shader.matrix`. It is never read as a value.
+    Matrix,
 }
 
 /// A local of one stage: function-scoped, zero until something stores into it.
@@ -130,6 +147,59 @@ pub enum Statement {
         count: ExpressionId,
         /// What runs each time.
         body: Vec<Statement>,
+        /// Where the author wrote it, if known.
+        origin: Option<SourceOrigin>,
+    },
+    /// Waits here for the whole workgroup, so each invocation sees what the others wrote to shared
+    /// halves. Compute stage only.
+    Barrier {
+        /// Where the author wrote it, if known.
+        origin: Option<SourceOrigin>,
+    },
+    /// Writes a `Float`, or a `Vec4f` as four, to shared halves.
+    SharedWrite {
+        /// The halves.
+        shared: SharedId,
+        /// The first one written, a `UInt`.
+        index: ExpressionId,
+        /// What.
+        value: ExpressionId,
+        /// Where the author wrote it, if known.
+        origin: Option<SourceOrigin>,
+    },
+    /// Sets a matrix to zeros.
+    MatrixClear {
+        /// A [`LocalKind::Matrix`].
+        matrix: LocalId,
+        /// Where the author wrote it, if known.
+        origin: Option<SourceOrigin>,
+    },
+    /// Adds to a matrix the product of two 16×16 matrices of halves: `left`'s rows are `stride`
+    /// apart in shared halves, and `right`'s columns in a `Read` buffer of `UInt`s, which is read as
+    /// halves and nothing else. Every invocation of the workgroup gives the same numbers.
+    MatrixAdd {
+        /// A [`LocalKind::Matrix`].
+        matrix: LocalId,
+        /// The left matrix's halves.
+        left: SharedId,
+        /// Its first half and the halves between its rows, `UInt`s.
+        left_at: [ExpressionId; 2],
+        /// The right matrix's buffer.
+        right: StorageId,
+        /// Its first half and the halves between its columns, `UInt`s.
+        right_at: [ExpressionId; 2],
+        /// Where the author wrote it, if known.
+        origin: Option<SourceOrigin>,
+    },
+    /// Writes a matrix's columns, `stride` apart, to a `ReadWrite` buffer of `Float`s.
+    /// A matrix placed past the end of what holds it is moved back inside.
+    MatrixWrite {
+        /// A [`LocalKind::Matrix`].
+        matrix: LocalId,
+        /// The buffer.
+        output: StorageId,
+        /// The first float and the floats between columns, `UInt`s.
+        at: [ExpressionId; 2],
         /// Where the author wrote it, if known.
         origin: Option<SourceOrigin>,
     },
@@ -243,7 +313,28 @@ fn place_block(block: &[Statement], stage: Stage, id: u32, placements: &mut Plac
                 let child = new_block(placements, id);
                 place_block(body, stage, child, placements);
             }
-            Statement::Discard { .. } => {}
+            Statement::SharedWrite {
+                index, value, origin, ..
+            } => {
+                use_here(*index, origin, placements);
+                use_here(*value, origin, placements);
+            }
+            Statement::MatrixAdd {
+                left_at,
+                right_at,
+                origin,
+                ..
+            } => {
+                for value in left_at.iter().chain(right_at) {
+                    use_here(*value, origin, placements);
+                }
+            }
+            Statement::MatrixWrite { at, origin, .. } => {
+                for value in at {
+                    use_here(*value, origin, placements);
+                }
+            }
+            Statement::Barrier { .. } | Statement::MatrixClear { .. } | Statement::Discard { .. } => {}
         }
     }
 }
@@ -285,6 +376,11 @@ fn walk_block(
             | Statement::Store { .. }
             | Statement::Write { .. }
             | Statement::Atomic { .. }
+            | Statement::Barrier { .. }
+            | Statement::SharedWrite { .. }
+            | Statement::MatrixClear { .. }
+            | Statement::MatrixAdd { .. }
+            | Statement::MatrixWrite { .. }
             | Statement::Discard { .. } => {}
         }
     }

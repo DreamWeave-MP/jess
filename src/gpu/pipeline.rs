@@ -356,6 +356,20 @@ impl Gpu {
                 function.name()
             )));
         }
+        if !self.info.matrices && program.multiplies_matrices() {
+            return Err(GpuError::Invalid(
+                "the program multiplies matrices, and this device doesn't: it reports matrices as false".to_owned(),
+            ));
+        }
+        if program.multiplies_matrices()
+            && let Some(size) = program.workgroup_size()
+            && !size.iter().product::<u32>().is_multiple_of(32)
+        {
+            return Err(GpuError::Invalid(format!(
+                "the program multiplies matrices in workgroups of {}: expected a multiple of 32",
+                size.iter().product::<u32>()
+            )));
+        }
         let storage: usize = layouts.iter().map(|layout| layout.storage.len()).sum();
         let limit = self.info.max_storage_buffers;
         if storage > limit as usize {
@@ -381,7 +395,15 @@ impl Gpu {
             }
             let entries: Vec<wgpu::BindGroupLayoutEntry> = slots
                 .iter()
-                .map(|(binding, slot, _)| layout_entry(*binding, *slot, stages))
+                .map(|(binding, slot, _)| {
+                    let mut entry = layout_entry(*binding, *slot, stages);
+                    if let (Slot::Storage(storage, ..), wgpu::BindingType::Buffer { min_binding_size, .. }) =
+                        (slot, &mut entry.ty)
+                    {
+                        *min_binding_size = NonZeroU64::new(program.matrix_bytes(*storage));
+                    }
+                    entry
+                })
                 .collect();
             let shared = if entries.is_empty() {
                 None
