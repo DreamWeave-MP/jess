@@ -587,6 +587,44 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('finds no NaN, infinities in their order, and nothing where there is no more', function()
+    local least = -3.4e38
+    local kinds = { 0 / 0, math.huge, -math.huge, least }
+    -- What is under the least there is room to find, and what is no number, isn't there.
+    local floor = exactly { least }[1]
+    for _, total in { 1, 63, 513, 1600 } do
+      local input: { number } = {}
+      for index = 1, total do
+        input[index] = kinds[index * 7 % 5 + 1] or index % 9 - 20
+      end
+
+      input = exactly(input)
+      local expected: { number } = {}
+      for index, value in input do
+        if value >= floor then
+          table.insert(expected, index - 1)
+        end
+      end
+
+      table.sort(expected, function(left: number, right: number)
+        local one, other = input[left + 1], input[right + 1]
+        return one > other or (one == other and left < right)
+      end)
+
+      for _, count in { 1, 7, 64, 512 } do
+        local found = arena:tensor('u32', { tensor.kernels.topCandidates(total, count) * 2 })
+        local best = arena:tensor('u32', { count * 2 })
+        local shape = { total = total, count = count }
+        engine:bind(tensor.kernels.topChunks(shape), { input = held(input), found = found }):run(1)
+        engine:bind(tensor.kernels.topMerge(shape), { found = found, best = best }):run(1)
+        local bytes = best.buffer:read(best.offset, count * 8)
+        for slot = 1, count do
+          expect(buffer.readu32(bytes, (slot - 1) * 8)).toBe(expected[slot] or 0xffffffff)
+        end
+      end
+    end
+  end)
+
   suite.it('makes nothing the second time a kernel runs', function()
     local bytes = weights('q4_K', 1024, 0)
     local kernel = tensor.kernels.multiply {
