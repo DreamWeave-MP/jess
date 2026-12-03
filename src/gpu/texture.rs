@@ -3,6 +3,7 @@
 use std::ops::BitOr;
 use std::sync::{Arc, OnceLock};
 
+use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::{Gpu, GpuError, PendingRead};
 use crate::render::TextureFormat;
@@ -143,12 +144,12 @@ impl TextureDesc {
 /// An image on the GPU.
 #[derive(Debug)]
 pub struct Texture {
-    pub(crate) raw: wgpu::Texture,
+    pub(crate) raw: Contained<wgpu::Texture>,
     /// The view of all of it, of its shape, as shaders read it.
-    pub(crate) view: wgpu::TextureView,
+    pub(crate) view: Contained<wgpu::TextureView>,
     /// A 2D view of each level of each layer, level by level, made the first time one is asked
     /// for and kept.
-    levels: Box<[OnceLock<wgpu::TextureView>]>,
+    levels: Box<[OnceLock<Contained<wgpu::TextureView>>]>,
     desc: TextureDesc,
     token: Token,
 }
@@ -170,18 +171,18 @@ impl Texture {
     pub(crate) fn level_view(&self, level: u32, layer: u32) -> &wgpu::TextureView {
         let layers = self.desc.shape.layers();
         self.levels[(level * layers + layer) as usize].get_or_init(|| {
-            self.raw.create_view(&wgpu::TextureViewDescriptor {
+            Contained::new(self.raw.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2),
                 base_mip_level: level,
                 mip_level_count: Some(1),
                 base_array_layer: layer,
                 array_layer_count: Some(1),
                 ..Default::default()
-            })
+            }))
         })
     }
 
-    fn levels(desc: &TextureDesc) -> Box<[OnceLock<wgpu::TextureView>]> {
+    fn levels(desc: &TextureDesc) -> Box<[OnceLock<Contained<wgpu::TextureView>>]> {
         // A volume's levels aren't 2D, so it has none of these.
         let layers = match desc.shape {
             TextureShape::D3 { .. } => 0,
@@ -200,8 +201,8 @@ impl Texture {
     pub(crate) fn wrap(gpu: &Gpu, raw: wgpu::Texture, desc: TextureDesc) -> Texture {
         let view = raw.create_view(&wgpu::TextureViewDescriptor::default());
         Texture {
-            raw,
-            view,
+            raw: Contained::new(raw),
+            view: Contained::new(view),
             levels: Texture::levels(&desc),
             desc,
             token: gpu.live.token(Kind::Texture),
@@ -263,8 +264,8 @@ impl Gpu {
             (raw, view)
         })?;
         Ok(Texture {
-            raw,
-            view,
+            raw: Contained::new(raw),
+            view: Contained::new(view),
             levels: Texture::levels(desc),
             desc: *desc,
             token: self.live.sized(Kind::Texture, desc.bytes()),

@@ -4,6 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::pipeline::{Group, Layout, Slot};
 use super::{Buffer, BufferUsage, Gpu, GpuError, GpuInfo, Sampler, Texture, TextureShape, TextureUsage};
@@ -50,7 +51,7 @@ pub enum Binding<'a> {
 /// What one frequency binds, for every pipeline whose program lays that frequency out the same.
 #[derive(Debug)]
 pub struct BindGroup {
-    pub(crate) raw: wgpu::BindGroup,
+    pub(crate) raw: Contained<wgpu::BindGroup>,
     pub(crate) frequency: Frequency,
     layout: Arc<Layout>,
     held: Vec<Held>,
@@ -169,7 +170,7 @@ impl Gpu {
             })
         })?;
         Ok(BindGroup {
-            raw,
+            raw: Contained::new(raw),
             frequency,
             layout: layout.clone(),
             held,

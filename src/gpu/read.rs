@@ -4,6 +4,7 @@
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
+use super::contained::Contained;
 use super::plan::Live;
 use super::{Buffer, Gpu, GpuError, Plan, Texture, guarded, polled};
 
@@ -21,8 +22,8 @@ const TAKEN: Duration = Duration::from_secs(30);
 /// for them. Either gives the same bytes every time once they are.
 #[derive(Debug)]
 pub struct PendingRead {
-    device: wgpu::Device,
-    staging: wgpu::Buffer,
+    device: Contained<wgpu::Device>,
+    staging: Contained<wgpu::Buffer>,
     mapped: Mapped,
     /// A texture's rows: their bytes, and how far apart the copy laid them.
     rows: Option<(usize, usize)>,
@@ -114,8 +115,10 @@ impl PendingRead {
             }
             Some(_) | None => mapped.to_vec(),
         };
-        drop(mapped);
-        self.staging.unmap();
+        guarded(&self.device, || {
+            drop(mapped);
+            self.staging.unmap();
+        })?;
         self.bytes = Some(bytes);
         Ok(())
     }
@@ -153,8 +156,8 @@ impl Gpu {
             });
         })?;
         Ok(PendingRead {
-            device: self.device.clone(),
-            staging,
+            device: Contained::new((*self.device).clone()),
+            staging: Contained::new(staging),
             mapped,
             rows,
             bytes: None,

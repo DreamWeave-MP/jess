@@ -4,6 +4,7 @@
 //! which window system made the window. Each frame takes the surface's next image as a jess
 //! [`Texture`], which a pass or a plan draws into like any target, and presents it.
 
+use super::contained::Contained;
 use super::texture::{TextureDesc, TextureShape, TextureUsage};
 use super::{Gpu, GpuError, Texture, guarded};
 use crate::render::TextureFormat;
@@ -31,7 +32,7 @@ const FORMATS: [TextureFormat; 4] = [
 pub struct Surface {
     /// None between losing the surface and making it again, which is tried every frame until it
     /// works.
-    raw: Option<wgpu::Surface<'static>>,
+    raw: Option<Contained<wgpu::Surface<'static>>>,
     config: wgpu::SurfaceConfiguration,
     format: TextureFormat,
     /// The present modes the surface offers, as it said when it was made.
@@ -121,7 +122,7 @@ impl Gpu {
         };
         self.checked(|| raw.configure(&self.device, &config))?;
         Ok(Surface {
-            raw: Some(raw),
+            raw: Some(Contained::new(raw)),
             config,
             format: chosen,
             modes: capabilities.present_modes,
@@ -260,7 +261,7 @@ impl Surface {
             |problem: GpuError| GpuError::Device(format!("the window's surface was lost and isn't back yet: {problem}"));
         let raw = gpu.raw_surface((self.window)()).map_err(lost)?;
         gpu.checked(|| raw.configure(&gpu.device, &self.config)).map_err(lost)?;
-        self.raw = Some(raw);
+        self.raw = Some(Contained::new(raw));
         Ok(())
     }
 }

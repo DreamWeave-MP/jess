@@ -19,6 +19,7 @@ mod buffer;
 mod cache;
 mod commit;
 mod compute;
+mod contained;
 mod draw_set;
 mod live;
 mod load;
@@ -235,8 +236,8 @@ pub struct Gpu {
     instance: &'static wgpu::Instance,
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: contained::Contained<wgpu::Device>,
+    queue: contained::Contained<wgpu::Queue>,
     info: GpuInfo,
     /// Every bind group layout the device has made, by its entries.
     layouts: Mutex<HashMap<Vec<wgpu::BindGroupLayoutEntry>, Arc<pipeline::Layout>>>,
@@ -432,8 +433,8 @@ impl Gpu {
         Ok(Gpu {
             instance,
             adapter,
-            device,
-            queue,
+            device: contained::Contained::new(device),
+            queue: contained::Contained::new(queue),
             info,
             layouts: Mutex::default(),
             cache: Mutex::default(),

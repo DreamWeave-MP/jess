@@ -4,6 +4,7 @@ use std::fmt;
 use std::ops::BitOr;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::{Gpu, GpuError};
 
@@ -76,7 +77,7 @@ impl fmt::Display for BufferUsage {
 
 /// Bytes on the GPU.
 pub struct Buffer {
-    pub(crate) raw: wgpu::Buffer,
+    pub(crate) raw: Contained<wgpu::Buffer>,
     size: u64,
     usage: BufferUsage,
     /// What the CPU wrote into an indirect buffer, on a device that draws an indirect draw from
@@ -181,7 +182,7 @@ impl Gpu {
             .flatten()
             .map(|size| Mutex::new(Some(vec![0; size].into_boxed_slice())));
         Ok(Buffer {
-            raw,
+            raw: Contained::new(raw),
             size,
             usage,
             written,

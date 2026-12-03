@@ -4,6 +4,7 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, PoisonError};
 
+use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::texture::raw_format;
 use super::{Compare, Gpu, GpuError, with_stack};
@@ -183,7 +184,7 @@ pub struct Group {
 impl Group {
     /// The layout's wgpu object, for a pipeline layout.
     pub(crate) fn raw_layout(&self) -> Option<&wgpu::BindGroupLayout> {
-        self.layout.as_deref().map(|layout| &layout.raw)
+        self.layout.as_deref().map(|layout| &*layout.raw)
     }
 }
 
@@ -191,13 +192,13 @@ impl Group {
 /// and a bind group made for one binds for all of them.
 #[derive(Debug)]
 pub struct Layout {
-    pub(crate) raw: wgpu::BindGroupLayout,
+    pub(crate) raw: Contained<wgpu::BindGroupLayout>,
 }
 
 /// A program ready to draw, with its fixed-function state.
 #[derive(Debug)]
 pub struct RenderPipeline {
-    pub(crate) raw: wgpu::RenderPipeline,
+    pub(crate) raw: Contained<wgpu::RenderPipeline>,
     pub(crate) groups: [Group; 3],
     state: PipelineState,
     /// The bytes per vertex and per instance; 0 for a rate without attributes.
@@ -334,7 +335,7 @@ impl Gpu {
             self.checked(compile)
         })?;
         Ok(RenderPipeline {
-            raw,
+            raw: Contained::new(raw),
             groups,
             state: state.clone(),
             strides: module.layout.vertex_buffers.each_ref().map(|buffer| buffer.stride),
@@ -442,7 +443,9 @@ impl Gpu {
                 entries: &entries,
             })
         })?;
-        let layout = Arc::new(Layout { raw });
+        let layout = Arc::new(Layout {
+            raw: Contained::new(raw),
+        });
         layouts.insert(entries, layout.clone());
         drop(layouts);
         Ok(layout)

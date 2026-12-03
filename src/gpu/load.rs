@@ -248,8 +248,8 @@ impl Gpu {
         let (jobs, waiting) = channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let worker = Worker {
-            device: self.device.clone(),
-            queue: self.queue.clone(),
+            device: (*self.device).clone(),
+            queue: (*self.queue).clone(),
             live: Arc::clone(&self.live),
             stopping: Arc::clone(&stopping),
             staging: Vec::new(),

@@ -1,6 +1,7 @@
 //! Compute pipelines and dispatches: a compute program run over a grid of workgroups.
 
 use super::bind::{BindGroup, Binding, alias_problem};
+use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::pipeline::{Group, compiles, invalid_program};
 use super::{Gpu, GpuError, with_stack};
@@ -10,7 +11,7 @@ use crate::shader::{Frequency, Program};
 /// A compute program ready to dispatch.
 #[derive(Debug)]
 pub struct ComputePipeline {
-    raw: wgpu::ComputePipeline,
+    raw: Contained<wgpu::ComputePipeline>,
     pub(crate) groups: [Group; 3],
     workgroup_size: [u32; 3],
     _live: Token,
@@ -73,7 +74,7 @@ impl Gpu {
             self.checked(compile)
         })?;
         Ok(ComputePipeline {
-            raw,
+            raw: Contained::new(raw),
             groups,
             workgroup_size,
             _live: self.live.token(Kind::Pipeline),
@@ -174,7 +175,7 @@ pub fn encode(
     pass.set_pipeline(&pipeline.raw);
     for (group, bound) in (0..).zip(groups) {
         if let Some(bound) = bound {
-            pass.set_bind_group(group, &bound.raw, &[]);
+            pass.set_bind_group(group, &*bound.raw, &[]);
         }
     }
     let [x, y, z] = workgroups;

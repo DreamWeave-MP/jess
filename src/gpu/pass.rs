@@ -233,7 +233,7 @@ pub fn encode(
         pass.set_pipeline(&draw.pipeline.raw);
         for (group, bound) in (0..).zip(draw.groups) {
             if let Some(bound) = bound {
-                pass.set_bind_group(group, &bound.raw, &[]);
+                pass.set_bind_group(group, &*bound.raw, &[]);
             }
         }
         for (slot, buffer, offset) in [

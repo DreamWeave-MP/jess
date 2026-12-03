@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::bind::{BindGroup, Binding, BufferRange};
 use super::compute::{self, ComputePipeline};
+use super::contained::Contained;
 use super::draw_set::{DrawSet, DrawSets};
 use super::pass::{check_pass, encode};
 use super::pipeline::{Slot, Topology};
@@ -315,8 +316,8 @@ impl SharedPlan {
 /// resolve into at the end of every run.
 #[derive(Debug)]
 struct Timing {
-    set: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
+    set: Contained<wgpu::QuerySet>,
+    resolve: Contained<wgpu::Buffer>,
     /// Each surviving pass's first query, in order; `None` for a copy, which isn't timed.
     first: Vec<Option<u32>>,
     count: u32,
@@ -896,17 +897,17 @@ impl Gpu {
             return Ok(None);
         }
         self.checked(|| Timing {
-            set: self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            set: Contained::new(self.device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: None,
                 ty: wgpu::QueryType::Timestamp,
                 count,
-            }),
-            resolve: self.device.create_buffer(&wgpu::BufferDescriptor {
+            })),
+            resolve: Contained::new(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: u64::from(count) * 8,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
-            }),
+            })),
             first,
             count,
         })
@@ -1234,7 +1235,7 @@ impl Gpu {
                 let timed = plan
                     .timing
                     .as_ref()
-                    .and_then(|timing| timing.first[position].map(|first| (&timing.set, first)));
+                    .and_then(|timing| timing.first[position].map(|first| (&*timing.set, first)));
                 recording.encode(&mut encoder, &graph.passes()[planned.index], &live, timed);
             }
             if let Some(timing) = &plan.timing {
