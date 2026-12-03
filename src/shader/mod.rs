@@ -119,6 +119,6 @@ pub use interface::{
 pub use program::{Declaration, Program};
 pub use types::{Scalar, Type};
 pub use validate::{
-    DeclarationKind, MAX_ATTRIBUTE_LOCATIONS, MAX_FRAGMENT_OUTPUTS, MOST_SHARED, MatrixProblem, PlaceProblem,
-    ValidationError, ValidationErrorKind,
+    DeclarationKind, MAX_ATTRIBUTE_LOCATIONS, MAX_BLOCKS, MAX_FIELDS, MAX_FRAGMENT_OUTPUTS, MAX_SIZE, MAX_STRUCTS,
+    MOST_SHARED, MatrixProblem, PlaceProblem, ValidationError, ValidationErrorKind,
 };

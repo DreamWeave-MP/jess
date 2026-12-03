@@ -4,8 +4,8 @@ use super::gpu;
 
 use jess::gpu::{Binding, BufferRange, BufferUsage, Gpu, GpuError};
 use jess::shader::{
-    Access, BinaryOperator, Builtin, DataType, Element, Frequency, Place, PlaceRoot, Program, ProgramBuilder, Stage, Step,
-    StorageId, Swizzle, Type,
+    Access, BinaryOperator, Builtin, DataType, Element, Frequency, MAX_BLOCKS, Place, PlaceRoot, Program, ProgramBuilder,
+    Stage, Step, StorageId, Swizzle, Type, ValidationErrorKind,
 };
 
 /// Moves each position by its velocity times the step, for as many as the buffer holds; with the
@@ -222,4 +222,58 @@ fn a_dispatch_sees_only_the_ranges_it_binds() {
     );
     let outside = found[..start].iter().chain(&found[start + 8..]);
     assert!(outside.into_iter().all(|value| value.to_bits() == 0), "{found:?}");
+}
+
+/// A program whose one write is inside `depth` blocks: an `if`, a loop, and so on by turns.
+fn nested(depth: usize) -> Program {
+    let mut builder = ProgramBuilder::compute([1, 1, 1]);
+    let mut site = builder.site();
+    let output = site
+        .storage(Frequency::Pass, "output", Element::Value(Type::UInt), Access::ReadWrite)
+        .unwrap();
+    site.enter(Stage::Compute).unwrap();
+    let length = site.storage_length(output).unwrap();
+    for block in 0..depth {
+        if block % 2 == 0 {
+            let most = site.uint(1000);
+            let condition = site.binary(BinaryOperator::Less, length, most).unwrap();
+            site.begin_if(condition).unwrap();
+        } else {
+            let once = site.uint(1);
+            site.begin_loop(once).unwrap();
+        }
+    }
+    if depth == MAX_BLOCKS {
+        let condition = site.binary(BinaryOperator::Less, length, length).unwrap();
+        assert_eq!(site.begin_if(condition).unwrap_err().kind, ValidationErrorKind::TooDeep);
+        assert_eq!(site.begin_loop(length).unwrap_err().kind, ValidationErrorKind::TooDeep);
+    }
+    let zero = site.uint(0);
+    let seven = site.uint(7);
+    let place = Place::new(PlaceRoot::Storage(output), &[Step::Index(zero.expression())]).unwrap();
+    site.write(place, seven, &[zero]).unwrap();
+    for block in (0..depth).rev() {
+        if block % 2 == 0 {
+            site.end_if().unwrap();
+        } else {
+            site.end_loop().unwrap();
+        }
+    }
+    builder.finish().unwrap()
+}
+
+#[test]
+fn the_deepest_program_compiles_on_a_thread_with_a_small_stack() {
+    let Some(gpu) = gpu("the_deepest_program") else {
+        return;
+    };
+    // What a main thread has on Windows; a stack that overflows would end the tests.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            gpu.compute_pipeline(&nested(MAX_BLOCKS)).unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

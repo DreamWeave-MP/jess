@@ -639,7 +639,7 @@ end
 
 --- A 16×16 matrix of floats, from `shader.matrix`. `:add` adds the product of a matrix of shared
 --- halves, its rows `leftStride` apart, and one in a storage buffer of `UInt`s read as halves, its
---- columns `rightStride` apart; `:write` writes its columns `stride` floats apart.
+--- columns `rightStride` apart; `:write` writes its columns `stride` floats apart, at least 16.
 declare extern type ShaderMatrix with
   function add(
     self,

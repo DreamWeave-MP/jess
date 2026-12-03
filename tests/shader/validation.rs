@@ -6,8 +6,8 @@ use super::common;
 
 use jess::shader::{
     Attribute, BinaryOperator, DataType, DeclarationKind, Element, Expression, ExpressionId, Field, Frequency, Function,
-    Literal, Place, PlaceProblem, PlaceRoot, Program, Rate, Resource, ResourceId, ResourceKind, SampleLevel, SourceOrigin,
-    Step, StructDecl, Swizzle, Type, Uniform, ValidationError, ValidationErrorKind, wgsl,
+    Literal, MAX_STRUCTS, Place, PlaceProblem, PlaceRoot, Program, Rate, Resource, ResourceId, ResourceKind, SampleLevel,
+    SourceOrigin, Step, StructDecl, Swizzle, Type, Uniform, ValidationError, ValidationErrorKind, wgsl,
 };
 
 fn float(program: &mut Program, value: f32) -> ExpressionId {
@@ -628,4 +628,47 @@ fn an_attribute_is_declared_into_a_stream_a_draw_can_bind() {
         complaints.iter().all(|error| !error.to_string().contains("stream")),
         "{complaints:?}"
     );
+}
+
+#[test]
+fn structs_are_only_so_deep_and_so_large() {
+    let mut program = Program::new();
+    let mut inner = program.structure(StructDecl::new("S1", vec![Field::new("value", DataType::Value(Type::Float))]));
+    for depth in 2..=MAX_STRUCTS + 1 {
+        let fields = vec![
+            Field::new("left", DataType::Struct(inner)),
+            Field::new("right", DataType::Struct(inner)),
+        ];
+        inner = program.structure(StructDecl::new(&format!("S{depth}"), fields));
+    }
+    program.uniform(Uniform::new(Frequency::Pass, "deep", DataType::Struct(inner)));
+    assert!(kinds(&program).contains(&ValidationErrorKind::DeepStruct {
+        name: format!("S{}", MAX_STRUCTS + 1)
+    }));
+
+    let mut program = Program::new();
+    let value = DataType::Value(Type::Float);
+    let mut inner = value;
+    for depth in 1..=5 {
+        let fields = (0..8).map(|index| Field::new(&format!("field{index}"), inner)).collect();
+        inner = DataType::Struct(program.structure(StructDecl::new(&format!("W{depth}"), fields)));
+    }
+    program.uniform(Uniform::new(Frequency::Pass, "wide", inner));
+    assert_eq!(kinds(&program)[0], ValidationErrorKind::WideStruct { name: "W5".to_owned() });
+
+    for length in [1 << 27, (1 << 28) - 1, 1 << 28, u32::MAX] {
+        let mut program = Program::new();
+        let array = DataType::Array {
+            element: Element::Value(Type::Vec4f),
+            length,
+        };
+        let fields = vec![Field::new("array", array), Field::new("after", DataType::Value(Type::Vec4f))];
+        program.structure(StructDecl::new("Large", fields));
+        program.uniform(Uniform::new(Frequency::Pass, "array", array));
+        let kinds = kinds(&program);
+        for name in ["Large", "pass"] {
+            let name = name.to_owned();
+            assert!(kinds.contains(&ValidationErrorKind::TooLarge { name }), "{length}");
+        }
+    }
 }

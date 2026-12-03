@@ -404,7 +404,9 @@ impl Gpu {
                     limits
                         .max_buffers_and_acceleration_structures_per_shader_stage
                         .saturating_sub(3),
-                ),
+                )
+                // And a group holds so many bindings, its uniform buffer among them.
+                .min(limits.max_bindings_per_bind_group.saturating_sub(1)),
             storage_offset_alignment: limits.min_storage_buffer_offset_alignment,
             max_workgroups: limits.max_compute_workgroups_per_dimension,
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
@@ -508,6 +510,24 @@ fn guarded<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, GpuE
         // A second panic says nothing the first didn't.
         drop(panic::catch_unwind(AssertUnwindSafe(|| device.destroy())));
         GpuError::Backend(format!("the GPU library failed, and the device is lost: {}", said(&*payload)))
+    })
+}
+
+/// The stack a program is compiled on. naga and drivers go down a call or more per block inside a
+/// block, and a thread a script runs on may have far less than the main one.
+const STACK: usize = 16 * 1024 * 1024;
+
+/// Runs `work` on a thread with a stack of [`STACK`] bytes: a stack that overflows ends the process,
+/// and nothing catches it.
+fn with_stack<T: Send>(work: impl FnOnce() -> Result<T, GpuError> + Send) -> Result<T, GpuError> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("jess-gpu-compile".to_owned())
+            .stack_size(STACK)
+            .spawn_scoped(scope, work)
+            .map_err(|error| GpuError::Backend(format!("no thread to compile on: {error}")))?
+            .join()
+            .unwrap_or_else(|payload| Err(GpuError::Backend(format!("compiling failed: {}", said(&*payload)))))
     })
 }
 

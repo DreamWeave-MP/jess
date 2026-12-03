@@ -8,7 +8,7 @@ use crate::shader::interface::{
 };
 use crate::shader::layout::ProgramLayout;
 use crate::shader::types::Type;
-use crate::shader::validate::WRITE_MULTIPLE;
+use crate::shader::validate::COLUMN;
 
 /// A named, typed varying.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,7 +86,7 @@ impl Program {
     pub(crate) fn matrix_bytes(&self, storage: StorageId) -> u64 {
         let (read, written) = self.matrix_buffers();
         if written.contains(&storage) {
-            return 4 * u64::from(15 * WRITE_MULTIPLE + 16);
+            return 4 * u64::from(15 * COLUMN + COLUMN);
         }
         if read.contains(&storage) { 32 } else { 0 }
     }

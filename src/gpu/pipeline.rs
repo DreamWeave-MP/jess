@@ -6,7 +6,7 @@ use std::sync::{Arc, PoisonError};
 
 use super::live::{Kind, Token};
 use super::texture::raw_format;
-use super::{Compare, Gpu, GpuError};
+use super::{Compare, Gpu, GpuError, with_stack};
 use crate::render::{SampleKind, TextureFormat};
 use crate::shader::layout::{GroupLayout, MAX_STREAMS, VertexBufferLayout};
 use crate::shader::wgsl::{self, FRAGMENT_ENTRY_POINT, VERTEX_ENTRY_POINT, WgslModule};
@@ -282,8 +282,7 @@ impl Gpu {
                 })
             })
             .collect();
-        compiles(&module.source)?;
-        let raw = self.checked(|| {
+        let compile = || {
             let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: None,
                 source: wgpu::ShaderSource::Wgsl(module.source.as_str().into()),
@@ -329,6 +328,10 @@ impl Gpu {
                 multiview_mask: None,
                 cache: None,
             })
+        };
+        let raw = with_stack(|| {
+            compiles(&module.source)?;
+            self.checked(compile)
         })?;
         Ok(RenderPipeline {
             raw,
@@ -393,6 +396,13 @@ impl Gpu {
                 let buffer = &program.storage_buffers()[binding.storage.index()];
                 let slot = Slot::Storage(binding.storage, buffer.access, binding.stride);
                 slots.push((binding.binding, slot, buffer.name.clone()));
+            }
+            let most = self.device.limits().max_bindings_per_bind_group;
+            if let Some((binding, ..)) = slots.iter().find(|(binding, ..)| *binding >= most) {
+                return Err(GpuError::Invalid(format!(
+                    "the program's {} group has a binding {binding}: the device takes at most {most} in a group",
+                    layout.frequency
+                )));
             }
             let entries: Vec<wgpu::BindGroupLayoutEntry> = slots
                 .iter()

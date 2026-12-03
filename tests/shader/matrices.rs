@@ -52,7 +52,7 @@ fn a_product_lowers_to_matrices_kept_inside_what_holds_them() {
         "let left = max(min(16u, (256u - 16u) / 15u), 0u) / 8u * 8u;",
         "let left_at = min(0u, 256u - 16u - 15u * left) / 8u * 8u;",
         "let right = max(min(16u, (arrayLength(&b_pass_input) - 16u) / 15u), 0u) / 8u * 8u;",
-        "let to = max(min(16u, (arrayLength(&b_pass_output) - 16u) / 15u), 4u) / 4u * 4u;",
+        "let to = max(min(16u, (arrayLength(&b_pass_output) - 16u) / 15u), 16u) / 4u * 4u;",
         "let to_at = min(0u, arrayLength(&b_pass_output) - 16u - 15u * to) / 4u * 4u;",
         "coopStore(sum, &b_pass_output[to_at], to);",
     ] {
@@ -104,9 +104,14 @@ fn a_badly_made_matrix_is_refused() {
             MatrixProblem::Unaligned { found: 1, multiple: 4 }
         );
     }
+    let twelve = site.uint(12);
+    assert_eq!(
+        problem(site.write_matrix(matrix, output, [zero, twelve])),
+        MatrixProblem::Overlapping(12)
+    );
     assert_eq!(
         problem(site.write_matrix(matrix, output, [zero, zero])),
-        MatrixProblem::Unaligned { found: 0, multiple: 4 }
+        MatrixProblem::Overlapping(0)
     );
     assert_eq!(
         problem(site.add_matrix(matrix, (halves, at), (output, at))),
@@ -204,6 +209,20 @@ fn what_a_workgroup_does_together_is_where_all_of_it_is() {
             site.end_if().unwrap();
         }),
         [MatrixProblem::Alone]
+    );
+    // naga takes any local for one that varies, where a matrix is.
+    assert_eq!(
+        together(|site, _, group, matrix, [_, output]| {
+            let local = site.var(group).unwrap();
+            let value = site.read_local(local).unwrap();
+            when(site, value);
+            site.barrier().unwrap();
+            let zero = site.uint(0);
+            let stride = site.uint(16);
+            site.write_matrix(matrix, output, [zero, stride]).unwrap();
+            site.end_if().unwrap();
+        }),
+        [MatrixProblem::Local]
     );
     assert_eq!(
         together(|site, own, _, matrix, [_, output]| {

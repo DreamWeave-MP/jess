@@ -1,5 +1,6 @@
 //! Type checking and stage checks, in Jess terms, before anything is lowered.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::shader::expression::{
@@ -140,6 +141,21 @@ pub enum ValidationErrorKind {
     /// A struct has no fields.
     EmptyStruct {
         /// The struct's name.
+        name: String,
+    },
+    /// A struct holds structs [`MAX_STRUCTS`] deep.
+    DeepStruct {
+        /// The struct's name.
+        name: String,
+    },
+    /// A struct holds more than [`MAX_FIELDS`] fields, those of the structs in it among them.
+    WideStruct {
+        /// The struct's name.
+        name: String,
+    },
+    /// A struct, or what a frequency's uniform members make, takes more bytes than [`MAX_SIZE`].
+    TooLarge {
+        /// The struct's name, or the frequency's.
         name: String,
     },
     /// A struct field or uniform member is an array of no elements.
@@ -377,6 +393,8 @@ pub enum ValidationErrorKind {
         /// What to do instead.
         instead: &'static str,
     },
+    /// An `if` or a loop inside [`MAX_BLOCKS`] others.
+    TooDeep,
     /// A builder's statements don't nest: an else, end, or statement where none fits.
     Unbalanced {
         /// What doesn't fit.
@@ -506,6 +524,17 @@ impl fmt::Display for ValidationErrorKind {
                 "{kind} {name:?} names struct {}, which is not declared before it",
                 structure.index()
             ),
+            ValidationErrorKind::DeepStruct { name } => write!(
+                formatter,
+                "struct {name:?} is more than {MAX_STRUCTS} structs deep, itself among them"
+            ),
+            ValidationErrorKind::WideStruct { name } => write!(
+                formatter,
+                "struct {name:?} holds more than {MAX_FIELDS} fields, those of the structs in it among them"
+            ),
+            ValidationErrorKind::TooLarge { name } => {
+                write!(formatter, "{name:?} takes more than {MAX_SIZE} bytes")
+            }
             ValidationErrorKind::EmptyStruct { name } => write!(formatter, "struct {name:?} has no fields"),
             ValidationErrorKind::EmptyArray { kind, name } => {
                 write!(formatter, "{kind} {name:?} is an array of no elements")
@@ -684,6 +713,10 @@ impl fmt::Display for ValidationErrorKind {
                 "{operation} is used where fragments may take different paths, in a shader.when or \
                  shader.loop decided by a value that varies per fragment, and derivatives need them all: \
                  {instead}"
+            ),
+            ValidationErrorKind::TooDeep => write!(
+                formatter,
+                "a shader.when or shader.loop is inside {MAX_BLOCKS} others: expected fewer"
             ),
             ValidationErrorKind::Unbalanced { problem } => write!(formatter, "the statements don't nest: {problem}"),
             ValidationErrorKind::StorageInVertex { name, access } => write!(
@@ -889,6 +922,33 @@ pub fn analyze(program: &Program) -> Result<Analysis, Vec<ValidationError>> {
     })
 }
 
+/// Reports every struct and uniform block of more bytes than [`MAX_SIZE`].
+fn check_sizes(program: &Program, layout: &ProgramLayout, errors: &mut Vec<ValidationError>) {
+    for (declaration, _) in program
+        .structs
+        .iter()
+        .zip(&layout.structs)
+        .filter(|(_, layout)| layout.size > MAX_SIZE)
+    {
+        errors.push(ValidationError {
+            kind: ValidationErrorKind::TooLarge {
+                name: declaration.name.clone(),
+            },
+            origin: declaration.origin.clone(),
+        });
+    }
+    for group in &layout.groups {
+        if group.uniform.as_ref().is_some_and(|block| block.size > MAX_SIZE) {
+            errors.push(ValidationError {
+                kind: ValidationErrorKind::TooLarge {
+                    name: group.frequency.to_string(),
+                },
+                origin: None,
+            });
+        }
+    }
+}
+
 fn check_declarations(program: &Program, errors: &mut Vec<ValidationError>) {
     let mut report = |kinds: Vec<ValidationErrorKind>, origin: &Option<SourceOrigin>| {
         errors.extend(kinds.into_iter().map(|kind| ValidationError {
@@ -969,9 +1029,11 @@ fn check_declarations(program: &Program, errors: &mut Vec<ValidationError>) {
     check_named(DeclarationKind::Varying, &program.varyings, errors);
 
     let layout = program.layout();
+    check_sizes(program, &layout, errors);
+    let mut seen = HashSet::new();
     for uniform in &program.uniforms {
         let path = format!("{}.{}", uniform.frequency, uniform.name);
-        uniform_stride_errors(program, &layout, uniform.ty, &path, errors);
+        uniform_stride_errors(program, &layout, uniform.ty, &path, &mut seen, errors);
     }
     let count = layout
         .buffers()
@@ -1022,6 +1084,39 @@ pub fn struct_errors(earlier: &[StructDecl], declaration: &StructDecl) -> Vec<Va
         let names = declaration.fields[..index].iter().map(|earlier| earlier.name.as_str());
         errors.extend(binding_errors(DeclarationKind::Field, names, &field.name));
         errors.extend(data_type_errors(DeclarationKind::Field, &field.name, field.ty, earlier));
+    }
+    // A struct names only those before it, so each one's depth and fields are known by the time they
+    // are asked for.
+    let measure = |declaration: &StructDecl, known: &[(usize, usize)]| {
+        declaration
+            .fields
+            .iter()
+            .map(|field| match field.ty {
+                DataType::Struct(id)
+                | DataType::Array {
+                    element: Element::Struct(id),
+                    ..
+                } => known.get(id.index()).copied().unwrap_or((0, 1)),
+                DataType::Value(_) | DataType::Array { .. } => (0, 1),
+            })
+            .fold((1, 0), |(depth, fields): (usize, usize), (inner, held): (usize, usize)| {
+                (depth.max(inner + 1), fields.saturating_add(held))
+            })
+    };
+    let mut known = Vec::with_capacity(earlier.len());
+    for declaration in earlier {
+        known.push(measure(declaration, &known));
+    }
+    let (depth, fields) = measure(declaration, &known);
+    if depth > MAX_STRUCTS {
+        errors.push(ValidationErrorKind::DeepStruct {
+            name: declaration.name.clone(),
+        });
+    }
+    if fields > MAX_FIELDS {
+        errors.push(ValidationErrorKind::WideStruct {
+            name: declaration.name.clone(),
+        });
     }
     errors
 }
@@ -1095,12 +1190,13 @@ pub fn resource_kind(frequency: Frequency, kind: ResourceKind) -> DeclarationKin
 }
 
 /// Reports every array in a uniform member of `ty`, at `path`, whose elements are not a multiple of
-/// 16 bytes apart, looking through structs.
+/// 16 bytes apart, looking through structs, at each once.
 fn uniform_stride_errors(
     program: &Program,
     layout: &ProgramLayout,
     ty: DataType,
     path: &str,
+    seen: &mut HashSet<StructId>,
     errors: &mut Vec<ValidationError>,
 ) {
     let structure = match ty {
@@ -1127,8 +1223,11 @@ fn uniform_stride_errors(
     let Some(declaration) = structure.and_then(|id| program.structs.get(id.index())) else {
         return;
     };
+    if structure.is_some_and(|id| !seen.insert(id)) {
+        return;
+    }
     for field in &declaration.fields {
-        uniform_stride_errors(program, layout, field.ty, &format!("{path}.{}", field.name), errors);
+        uniform_stride_errors(program, layout, field.ty, &format!("{path}.{}", field.name), seen, errors);
     }
 }
 
@@ -2313,6 +2412,10 @@ pub enum MatrixProblem {
     Alone,
     /// A place or a stride the invocations of a workgroup may not agree on.
     Apart,
+    /// Under a condition read from a local, which naga takes for one that varies.
+    Local,
+    /// A stride to write by that has columns lie over each other.
+    Overlapping(u32),
 }
 
 /// What a place and a stride of a matrix are multiples of: sixteen bytes, as Vulkan has it, in halves
@@ -2320,6 +2423,22 @@ pub enum MatrixProblem {
 pub const READ_MULTIPLE: u32 = 8;
 /// As [`READ_MULTIPLE`], for what is written.
 pub const WRITE_MULTIPLE: u32 = 4;
+/// The floats of a column, and the least stride one is written by: Vulkan has no matrix written over
+/// itself.
+pub const COLUMN: u32 = 16;
+
+/// The most structs inside one another, the outermost among them, as WGSL has it.
+pub const MAX_STRUCTS: usize = 15;
+
+/// The most fields a struct holds, those of the structs in it among them, each as often as it is
+/// there. An array's element is there once. Compiling looks at every one.
+pub const MAX_FIELDS: usize = 16384;
+
+/// The most bytes a struct takes, or a uniform block.
+pub const MAX_SIZE: u32 = i32::MAX as u32;
+
+/// The most `if`s and loops inside one another: what compiles a program goes as deep as they do.
+pub const MAX_BLOCKS: usize = 64;
 
 /// The most halves a workgroup shares: 16 KiB, what every device has.
 pub const MOST_SHARED: u32 = 8192;
@@ -2360,12 +2479,19 @@ impl fmt::Display for MatrixProblem {
             ),
             MatrixProblem::Unaligned { found, multiple } => write!(
                 formatter,
-                "a matrix's place or stride is {found}: expected a multiple of {multiple}, and a stride to write \
-                 by of at least that"
+                "a matrix's place or stride is {found}: expected a multiple of {multiple}"
             ),
             MatrixProblem::Alone => formatter.write_str(
                 "a barrier or a matrix is where some of a workgroup may not be, in a shader.when or shader.loop \
                  decided by a value that varies per invocation, and it takes them all: move it out",
+            ),
+            MatrixProblem::Local => formatter.write_str(
+                "a matrix is in a shader.when or shader.loop decided by a shader.var or a loop's index: decide it by \
+                 constants, uniforms, workgroupId, or what is only read",
+            ),
+            MatrixProblem::Overlapping(stride) => write!(
+                formatter,
+                "a matrix is written by a stride of {stride}: expected at least {COLUMN}, the floats of a column"
             ),
             MatrixProblem::Apart => formatter.write_str(
                 "a matrix's place or stride may differ between the invocations of a workgroup, and it takes one \
@@ -2473,11 +2599,8 @@ pub fn matrix_error(
             }
             place(at).or_else(|| unaligned(at, WRITE_MULTIPLE)).or_else(|| {
                 constant(&at[1])
-                    .filter(|stride| *stride == 0)
-                    .map(|found| MatrixProblem::Unaligned {
-                        found,
-                        multiple: WRITE_MULTIPLE,
-                    })
+                    .filter(|stride| *stride < COLUMN)
+                    .map(MatrixProblem::Overlapping)
             })
         }
         _ => None,
@@ -2689,7 +2812,16 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
     let reachable: Vec<bool> = stages.iter().map(|stage| stage & COMPUTE != 0).collect();
     let (uniform, _) = flow::uniform_locals(program, Stage::Compute, &reachable);
     let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
+    let plain = flow::uniformity(program, &reachable, &vec![false; program.locals.len()]);
+    let plainly = |expression: ExpressionId| plain.get(expression.index()).copied().unwrap_or(false);
+    // Whether the path to each statement, in the order they are walked, is decided without a local.
+    let mut direct = Vec::new();
+    flow::walk(&program.bodies[Stage::Compute as usize], &plainly, &mut |_, agreed| {
+        direct.push(agreed);
+    });
+    let mut direct = direct.into_iter();
     flow::walk(&program.bodies[Stage::Compute as usize], &known, &mut |statement, agreed| {
+        let direct = direct.next().unwrap_or(false);
         let (places, origin): (&[&[ExpressionId]], _) = match statement {
             Statement::Barrier { origin } | Statement::MatrixClear { origin, .. } => (&[], origin),
             Statement::MatrixAdd {
@@ -2705,6 +2837,8 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
             MatrixProblem::Alone
         } else if !places.iter().copied().flatten().copied().all(known) {
             MatrixProblem::Apart
+        } else if !direct && matches!(statement, Statement::MatrixAdd { .. } | Statement::MatrixWrite { .. }) {
+            MatrixProblem::Local
         } else {
             return;
         };

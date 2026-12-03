@@ -26,7 +26,7 @@ use crate::shader::layout::{MemberLayout, ProgramLayout, StructLayout, value_ext
 use crate::shader::program::Program;
 use crate::shader::types::Type;
 use crate::shader::validate::{
-    Analysis, COMPUTE, FRAGMENT, READ_MULTIPLE, VERTEX, ValidationError, WRITE_MULTIPLE, analyze,
+    Analysis, COLUMN, COMPUTE, FRAGMENT, READ_MULTIPLE, VERTEX, ValidationError, WRITE_MULTIPLE, analyze,
 };
 
 /// The vertex entry point's name.
@@ -569,7 +569,7 @@ impl Lowering<'_> {
     /// Where a matrix is in `array`, `length` long, moved back inside where it isn't, and to a
     /// `multiple`: WGSL checks no matrix against what holds it, nor for what Vulkan asks of a place.
     /// An array is never shorter than a matrix at the least stride: validation and the pipeline's
-    /// smallest binding see to that. The least stride to read by is 0, and to write by a `multiple`,
+    /// smallest binding see to that. The least stride to read by is 0, and to write by a column,
     /// since Vulkan has no matrix written over itself. Both numbers are named first: naga 30 writes
     /// a store before what its own statement computes, and panics.
     fn matrix_at(
@@ -582,7 +582,7 @@ impl Lowering<'_> {
         indent: &str,
     ) -> String {
         let (first, stride) = (self.operand_text(first), self.operand_text(stride));
-        let least = if multiple == WRITE_MULTIPLE { multiple } else { 0 };
+        let least = if multiple == WRITE_MULTIPLE { COLUMN } else { 0 };
         emit!(
             self,
             "{indent}    let {name} = max(min({stride}, ({length} - 16u) / 15u), {least}u) / {multiple}u * {multiple}u;\n"

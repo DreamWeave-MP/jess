@@ -24,8 +24,8 @@ use std::sync::Arc;
 use crate::shader::layout::{GroupLayout, MemberLayout, StructLayout, VertexBufferLayout};
 use crate::shader::{
     Access, AtomicOp, AttributeId, BinaryOperator, Builtin, DataType, Element, Field, Frequency, Function as ShaderFunction,
-    LocalId, MOST_SHARED, Place, PlaceRoot, Program, ProgramBuilder, Rate, ResourceId, ResourceKind, Scalar, SharedId, Site,
-    SourceOrigin, Stage, Step, StorageId, StructId, Swizzle, Type, UnaryOperator, ValidationError, Value,
+    LocalId, MAX_STRUCTS, MOST_SHARED, Place, PlaceRoot, Program, ProgramBuilder, Rate, ResourceId, ResourceKind, Scalar,
+    SharedId, Site, SourceOrigin, Stage, Step, StorageId, StructId, Swizzle, Type, UnaryOperator, ValidationError, Value,
 };
 use l3i::Runtime;
 use l3i::bind::{ArgView, Call, StackResults};
@@ -259,9 +259,19 @@ impl ArrayElement {
 struct StructType {
     name: String,
     fields: Vec<(String, Descriptor)>,
+    /// How many structs deep it is, itself among them.
+    depth: usize,
 }
 
 impl Descriptor {
+    /// How many structs deep it is.
+    fn depth(&self) -> usize {
+        match self {
+            Descriptor::Struct(structure) | Descriptor::Array(ArrayElement::Struct(structure), _) => structure.depth,
+            _ => 0,
+        }
+    }
+
     /// The type's name, as errors and reflection print it: `Vec4f`, `Texture2D`, `Light`,
     /// `Light[8]`.
     fn name(&self) -> String {
@@ -1138,10 +1148,17 @@ fn structure(shader: &Rc<Shader>, call: &Call<'_>, name: &str, fields: ValueView
         })
     })?;
     declared.sort_by(|left, right| left.0.cmp(&right.0));
+    let depth = 1 + declared.iter().map(|(_, field)| field.depth()).max().unwrap_or(0);
+    if depth > MAX_STRUCTS {
+        return Err(error(format!(
+            "struct {name:?} is more than {MAX_STRUCTS} structs deep, itself among them"
+        )));
+    }
     Ok(Owned(LuaShaderType {
         descriptor: Descriptor::Struct(Rc::new(StructType {
             name: name.to_owned(),
             fields: declared,
+            depth,
         })),
         shader: shader.clone(),
     }))

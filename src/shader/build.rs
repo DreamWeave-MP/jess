@@ -14,7 +14,9 @@ use crate::shader::interface::{
 };
 use crate::shader::program::{Declaration, Program};
 use crate::shader::types::Type;
-use crate::shader::validate::{self, DeclarationKind, MatrixProblem, PlaceProblem, ValidationError, ValidationErrorKind};
+use crate::shader::validate::{
+    self, DeclarationKind, MAX_BLOCKS, MatrixProblem, PlaceProblem, ValidationError, ValidationErrorKind,
+};
 
 /// Numbers every builder, so a value knows which program it belongs to.
 static NEXT_PROGRAM: AtomicU64 = AtomicU64::new(0);
@@ -1058,6 +1060,7 @@ impl Site<'_> {
         if condition.ty != Type::Bool {
             return Err(self.error(ValidationErrorKind::ConditionType { found: condition.ty }));
         }
+        self.deeper()?;
         self.builder.open.push(Open::If {
             condition: condition.expression,
             accept: Vec::new(),
@@ -1123,6 +1126,7 @@ impl Site<'_> {
                 index: count.ty,
             }));
         }
+        self.deeper()?;
         let index = self.builder.program.local(Local {
             ty: count.ty,
             stage,
@@ -1357,6 +1361,14 @@ impl Site<'_> {
             },
         };
         block.push(statement);
+    }
+
+    /// Refuses a block inside [`MAX_BLOCKS`] others.
+    fn deeper(&self) -> Result<(), ValidationError> {
+        if self.builder.open.len() >= MAX_BLOCKS {
+            return Err(self.error(ValidationErrorKind::TooDeep));
+        }
+        Ok(())
     }
 
     fn unbalanced(&self, problem: &'static str) -> ValidationError {

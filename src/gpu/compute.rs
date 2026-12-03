@@ -3,7 +3,7 @@
 use super::bind::{BindGroup, Binding, alias_problem};
 use super::live::{Kind, Token};
 use super::pipeline::{Group, compiles, invalid_program};
-use super::{Gpu, GpuError};
+use super::{Gpu, GpuError, with_stack};
 use crate::shader::wgsl::{self, COMPUTE_ENTRY_POINT, WgslModule};
 use crate::shader::{Frequency, Program};
 
@@ -48,8 +48,7 @@ impl Gpu {
         workgroup_size: [u32; 3],
     ) -> Result<ComputePipeline, GpuError> {
         let groups = self.groups(program, &module.layout.groups, wgpu::ShaderStages::COMPUTE)?;
-        compiles(&module.source)?;
-        let raw = self.checked(|| {
+        let compile = || {
             let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: None,
                 source: wgpu::ShaderSource::Wgsl(module.source.as_str().into()),
@@ -68,6 +67,10 @@ impl Gpu {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             })
+        };
+        let raw = with_stack(|| {
+            compiles(&module.source)?;
+            self.checked(compile)
         })?;
         Ok(ComputePipeline {
             raw,
