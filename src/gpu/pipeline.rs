@@ -282,6 +282,7 @@ impl Gpu {
                 })
             })
             .collect();
+        compiles(&module.source)?;
         let raw = self.checked(|| {
             let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: None,
@@ -436,6 +437,41 @@ impl Gpu {
         drop(layouts);
         Ok(layout)
     }
+}
+
+/// Compiles `source` as wgpu will, so that a program its compiler panics on is an error here: where
+/// nothing of the device's is half done, and the device is as good as before. What it refuses
+/// without panicking is left for wgpu to refuse. A backend with a compiler of its own is under
+/// [`guarded`](super::guarded) alone.
+pub fn compiles(source: &str) -> Result<(), GpuError> {
+    std::panic::catch_unwind(|| {
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        use wgpu::naga::back;
+        use wgpu::naga::front;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+        let Ok(module) = front::wgsl::parse_str(source) else {
+            return;
+        };
+        let Ok(info) = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module) else {
+            return;
+        };
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        {
+            let options = back::spv::Options {
+                lang_version: (1, 6),
+                ..Default::default()
+            };
+            drop(back::spv::write_vec(&module, &info, &options, None));
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        drop(info);
+    })
+    .map_err(|payload| {
+        GpuError::Backend(format!(
+            "the GPU library can't compile the program: {}",
+            super::said(&*payload)
+        ))
+    })
 }
 
 /// A program that didn't validate, as one error listing every problem.

@@ -8,7 +8,9 @@
 //! A [`Gpu`] is one adapter and the device opened on it. [`Gpu::headless`] takes whatever adapter
 //! the machine has, a software one included, which is what offscreen rendering and tests want.
 //! Every call that can fail checks its arguments in Jess terms first, then runs inside a wgpu
-//! error scope, so a mistake wgpu catches is a [`GpuError`] too, never a panic.
+//! error scope, so a mistake wgpu catches is a [`GpuError`] too, never a panic. A panic inside wgpu
+//! is caught as one as well: a shader the compiler panics on is refused, and any other panic loses
+//! the device and not the process.
 
 #![warn(missing_docs)]
 
@@ -29,9 +31,11 @@ mod sampler;
 mod surface;
 mod texture;
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -42,7 +46,7 @@ pub use commit::{BYTES, CHANGES, Room};
 pub use compute::ComputePipeline;
 pub use draw_set::{DrawRange, DrawSet, DrawSetDesc, DrawSets};
 pub use live::{LiveBytes, LiveCounts};
-pub use load::{CHUNK as LOAD_CHUNK, FileLoad, STAGING as LOAD_STAGING};
+pub use load::{CHUNK as LOAD_CHUNK, FileLoad, STAGING as LOAD_STAGING, WAITING as LOAD_WAITING};
 pub use pass::{Draw, IndexFormat, Resolve, Target};
 pub use pipeline::{Blend, ColorState, Cull, DepthBias, DepthState, PipelineState, RenderPipeline, Topology};
 pub(crate) use pipeline::{Group, Slot};
@@ -354,6 +358,10 @@ impl Gpu {
             wanted.max_storage_buffers_per_shader_stage = wanted
                 .max_storage_buffers_per_shader_stage
                 .max(offered.max_storage_buffers_per_shader_stage);
+            // wgpu counts a stage's buffers of every kind against this too.
+            wanted.max_buffers_and_acceleration_structures_per_shader_stage = wanted
+                .max_buffers_and_acceleration_structures_per_shader_stage
+                .max(offered.max_buffers_and_acceleration_structures_per_shader_stage);
         }
         let descriptor = wgpu::DeviceDescriptor {
             required_features: features,
@@ -389,7 +397,14 @@ impl Gpu {
             max_texture_layers: limits.max_texture_array_layers,
             max_buffer_size: limits.max_buffer_size,
             max_storage_binding: limits.max_storage_buffer_binding_size,
-            max_storage_buffers: limits.max_storage_buffers_per_shader_stage,
+            max_storage_buffers: limits
+                .max_storage_buffers_per_shader_stage
+                // Each frequency may have a uniform buffer too.
+                .min(
+                    limits
+                        .max_buffers_and_acceleration_structures_per_shader_stage
+                        .saturating_sub(3),
+                ),
             storage_offset_alignment: limits.min_storage_buffer_offset_alignment,
             max_workgroups: limits.max_compute_workgroups_per_dimension,
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
@@ -473,14 +488,43 @@ impl Gpu {
 
 /// Runs `work` as [`Gpu::checked`] does, on `device`.
 fn checked_on<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, GpuError> {
-    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let value = work();
-    let caught = block_on(validation.pop()).or_else(|| block_on(memory.pop()));
+    let (value, caught) = guarded(device, || {
+        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let value = work();
+        (value, block_on(validation.pop()).or_else(|| block_on(memory.pop())))
+    })?;
     if let Some(error) = caught {
         return Err(GpuError::Backend(error.to_string()));
     }
     Ok(value)
+}
+
+/// Runs `work`, which calls into wgpu, and makes an error of a panic in it: one that got as far as
+/// Luau would end the process. What wgpu was in the middle of is unknown then, so the device is
+/// given up, and what is asked of it afterwards fails.
+fn guarded<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, GpuError> {
+    panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
+        // A second panic says nothing the first didn't.
+        drop(panic::catch_unwind(AssertUnwindSafe(|| device.destroy())));
+        GpuError::Backend(format!("the GPU library failed, and the device is lost: {}", said(&*payload)))
+    })
+}
+
+/// What a panic said.
+fn said(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("it gave no reason")
+}
+
+/// Polls `device` inside [`guarded`].
+fn polled(device: &wgpu::Device, how: wgpu::PollType) -> Result<(), GpuError> {
+    guarded(device, || device.poll(how))?
+        .map(drop)
+        .map_err(|error| GpuError::Backend(error.to_string()))
 }
 
 /// What `jess.gpu` calls the API wgpu reaches an adapter through.
@@ -497,4 +541,46 @@ fn backend_name(backend: wgpu::Backend) -> &'static str {
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     pollster::block_on(future)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_the_library_is_an_error_and_loses_the_device() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("SKIPPED a_panic_in_the_library: no wgpu adapter on this machine");
+            return;
+        };
+        let failed = gpu.checked(|| panic!("a library's panic")).unwrap_err();
+        assert_eq!(
+            failed.to_string(),
+            "the GPU refused it: the GPU library failed, and the device is lost: a library's panic"
+        );
+        let buffer = gpu.buffer(16, BufferUsage::STORAGE);
+        assert!(buffer.and_then(|buffer| gpu.read_buffer(&buffer, 0, 16)).is_err());
+    }
+
+    #[test]
+    fn a_program_the_compiler_panics_on_is_an_error() {
+        // naga 30 writes the store before what its own statement computes.
+        let source = "enable f16; enable wgpu_cooperative_matrix;
+            @group(0) @binding(0) var<storage, read_write> to: array<f32>;
+            @compute @workgroup_size(32) fn main() {
+                var sum = coop_mat16x16<f32, C>();
+                var place = 4u;
+                coopStore(sum, &to[place], place);
+            }";
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        {
+            let failed = pipeline::compiles(source).unwrap_err().to_string();
+            assert!(
+                failed.starts_with("the GPU refused it: the GPU library can't compile the program: "),
+                "{failed}"
+            );
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+        pipeline::compiles(source).unwrap();
+    }
 }

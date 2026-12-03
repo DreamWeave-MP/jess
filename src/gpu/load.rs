@@ -7,21 +7,51 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::buffer::check_range;
 use super::live::{Kind, Live, Token};
-use super::{Buffer, Gpu, GpuError, checked_on};
+use super::{Buffer, Gpu, GpuError, checked_on, guarded, polled};
 
 /// How many bytes of a file are read and submitted at once.
 pub const CHUNK: u64 = 4 << 20;
 
 /// How many chunks are on their way to the GPU at once.
 pub const STAGING: usize = 2;
+
+/// How many loads of a device wait at once: each holds its file open.
+pub const WAITING: usize = 64;
+
+/// Whether the process is exiting. A loading thread holds it to read for as long as it is inside the
+/// driver, which frees its memory while a process exits, whoever is still writing to it.
+static EXITING: RwLock<bool> = RwLock::new(false);
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+}
+
+/// Keeps loading threads out of the driver from here on, waiting for one that is inside to leave.
+/// One that is reading a file is left to it, however long that takes.
+extern "C" fn exiting() {
+    *EXITING.write().unwrap_or_else(PoisonError::into_inner) = true;
+}
+
+/// Leave to be inside the driver until the guard goes. While the process exits there is none: the
+/// thread stops here for good, holding what it holds, and the exit reclaims it.
+fn inside_driver() -> RwLockReadGuard<'static, bool> {
+    loop {
+        let guard = EXITING.read().unwrap_or_else(PoisonError::into_inner);
+        if !*guard {
+            return guard;
+        }
+        drop(guard);
+        std::thread::park();
+    }
+}
 
 /// How long the loading thread rests between looking at whether the GPU has taken a chunk. It
 /// never waits inside the device, which would hold up the frames other threads submit.
@@ -102,6 +132,23 @@ struct Job {
     to: u64,
     size: u64,
     state: Arc<State>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Job {
+    fn finish(&self, outcome: Result<(), GpuError>) {
+        self.state.lock().get_or_insert(outcome);
+        self.state.finished.notify_all();
+    }
+}
+
+impl Drop for Job {
+    /// However a load goes, whoever waits for it hears: one the thread never ended, because it
+    /// panicked or stopped first, failed.
+    fn drop(&mut self) {
+        self.finish(Err(GpuError::Backend("the device's loading thread stopped".to_owned())));
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The device's loading thread, joined when the device goes.
@@ -109,6 +156,7 @@ struct Job {
 pub struct Loader {
     jobs: Option<Sender<Job>>,
     stopping: Arc<AtomicBool>,
+    waiting: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -131,7 +179,7 @@ impl Gpu {
     /// # Errors
     ///
     /// Bytes that aren't a multiple of 4 at a multiple of 4 inside the buffer, or that run past
-    /// the end of the file; or no thread to load on.
+    /// the end of the file; [`WAITING`] loads that haven't ended; or no thread to load on.
     pub fn load_file(&self, buffer: &Arc<Buffer>, to: u64, file: File, from: u64, size: u64) -> Result<FileLoad, GpuError> {
         check_range(buffer, to, size)?;
         let held = file.metadata().map_err(|error| GpuError::Invalid(error.to_string()))?.len();
@@ -145,6 +193,18 @@ impl Gpu {
             state: Arc::clone(&state),
             size,
         };
+        let mut loader = self.loader.lock().unwrap_or_else(PoisonError::into_inner);
+        let running = match &mut *loader {
+            Some(running) => running,
+            none => none.insert(self.start_loader()?),
+        };
+        // Only this, under the lock, adds to it.
+        if running.waiting.load(Ordering::Acquire) >= WAITING {
+            return Err(GpuError::Invalid(format!(
+                "{WAITING} loads haven't ended: wait for one before starting another"
+            )));
+        }
+        running.waiting.fetch_add(1, Ordering::AcqRel);
         let job = Job {
             file,
             from,
@@ -152,11 +212,7 @@ impl Gpu {
             to,
             size,
             state,
-        };
-        let mut loader = self.loader.lock().unwrap_or_else(PoisonError::into_inner);
-        let running = match &mut *loader {
-            Some(running) => running,
-            none => none.insert(self.start_loader()?),
+            waiting: Arc::clone(&running.waiting),
         };
         let sent = running.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok());
         drop(loader);
@@ -167,6 +223,11 @@ impl Gpu {
     }
 
     fn start_loader(&self) -> Result<Loader, GpuError> {
+        // SAFETY: the callback is a function of the program's own that takes a lock nothing holds
+        // across an exit, and can't unwind. Asked for after the driver was loaded, it runs first.
+        if unsafe { atexit(exiting) } != 0 {
+            return Err(GpuError::Backend("no room for the loading thread's exit callback".to_owned()));
+        }
         let (jobs, waiting) = channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let worker = Worker {
@@ -184,6 +245,7 @@ impl Gpu {
         Ok(Loader {
             jobs: Some(jobs),
             stopping,
+            waiting: Arc::default(),
             thread: Some(thread),
         })
     }
@@ -208,12 +270,19 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, waiting: &Receiver<Job>) {
+        self.serve(waiting);
+        // What it holds is the driver's too.
+        let _inside = inside_driver();
+        drop(self);
+    }
+
+    fn serve(&mut self, waiting: &Receiver<Job>) {
         loop {
             let job = match waiting.try_recv() {
                 Ok(job) => job,
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => {
-                    self.staging.clear();
+                    self.clear();
                     self.bytes = Vec::new();
                     let Ok(job) = waiting.recv() else {
                         return;
@@ -221,20 +290,27 @@ impl Worker {
                     job
                 }
             };
-            let state = Arc::clone(&job.state);
-            let outcome = self.load(job);
+            let outcome = self.load(&job);
             if outcome.is_err() {
                 // One of them may never be mapped again.
-                self.staging.clear();
+                self.clear();
             }
-            *state.lock() = Some(outcome);
-            state.finished.notify_all();
+            job.finish(outcome);
+            // It may hold the last of its buffer.
+            let _inside = inside_driver();
+            drop(job);
         }
     }
 
-    fn load(&mut self, mut job: Job) -> Result<(), GpuError> {
+    fn clear(&mut self) {
+        let _inside = inside_driver();
+        self.staging.clear();
+    }
+
+    fn load(&mut self, job: &Job) -> Result<(), GpuError> {
         let reading = |error: std::io::Error| GpuError::Invalid(format!("the file couldn't be read: {error}"));
-        job.file.seek(SeekFrom::Start(job.from)).map_err(reading)?;
+        let mut file = &job.file;
+        file.seek(SeekFrom::Start(job.from)).map_err(reading)?;
         job.buffer.gpu_wrote();
         let mut done = 0;
         let mut turn = 0;
@@ -246,7 +322,7 @@ impl Worker {
             // A chunk is 4 MiB at most, so it fits a usize everywhere.
             #[allow(clippy::cast_possible_truncation)]
             self.bytes.resize(length as usize, 0);
-            job.file.read_exact(&mut self.bytes).map_err(reading)?;
+            file.read_exact(&mut self.bytes).map_err(reading)?;
             self.submit(slot, &job.buffer, job.to + done)?;
             done += length;
             turn += 1;
@@ -258,6 +334,7 @@ impl Worker {
     /// Makes the staging buffer at `slot` ready to write, making it if there is none.
     fn ready(&mut self, slot: usize, state: &State) -> Result<(), GpuError> {
         if slot == self.staging.len() {
+            let _inside = inside_driver();
             let raw = checked_on(&self.device, || {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
@@ -282,23 +359,26 @@ impl Worker {
                 Some(Err(error)) => return Err(GpuError::Backend(error.to_string())),
                 None => {}
             }
-            self.device
-                .poll(wgpu::PollType::Poll)
-                .map_err(|error| GpuError::Backend(error.to_string()))?;
+            let inside = inside_driver();
+            polled(&self.device, wgpu::PollType::Poll)?;
+            drop(inside);
             std::thread::sleep(REST);
         }
     }
 
     /// Copies the chunk read last into `buffer` at `to`, through the staging buffer at `slot`.
     fn submit(&self, slot: usize, buffer: &Buffer, to: u64) -> Result<(), GpuError> {
+        let _inside = inside_driver();
         let staging = &self.staging[slot];
         let length = self.bytes.len() as u64;
-        staging
-            .raw
-            .slice(..length)
-            .get_mapped_range_mut()
-            .map_err(|error| GpuError::Backend(error.to_string()))?
-            .copy_from_slice(&self.bytes);
+        guarded(&self.device, || {
+            staging
+                .raw
+                .slice(..length)
+                .get_mapped_range_mut()
+                .map(|mut mapped| mapped.copy_from_slice(&self.bytes))
+        })?
+        .map_err(|error| GpuError::Backend(error.to_string()))?;
         checked_on(&self.device, || {
             staging.raw.unmap();
             let mut encoder = self
@@ -311,5 +391,90 @@ impl Worker {
                 *ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(mapped);
             });
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::BufferUsage;
+
+    /// The machine's GPU and a job of one word into a buffer of it, if it has one.
+    fn job(test: &str) -> Option<(Gpu, Job)> {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("SKIPPED {test}: no wgpu adapter on this machine");
+            return None;
+        };
+        let buffer = Arc::new(gpu.buffer(16, BufferUsage::STORAGE).unwrap());
+        let job = Job {
+            file: File::open(std::env::current_exe().unwrap()).unwrap(),
+            from: 0,
+            buffer,
+            to: 0,
+            size: 16,
+            state: Arc::default(),
+            waiting: Arc::new(AtomicUsize::new(1)),
+        };
+        Some((gpu, job))
+    }
+
+    #[test]
+    fn a_load_whose_thread_panics_fails_for_who_waits_for_it() {
+        let Some((_gpu, job)) = job("a_load_whose_thread_panics") else {
+            return;
+        };
+        let waiting = Arc::clone(&job.waiting);
+        let load = FileLoad {
+            state: Arc::clone(&job.state),
+            size: 16,
+        };
+        let thread = std::thread::spawn(move || {
+            let _job = job;
+            panic!("a loading thread's panic");
+        });
+        assert_eq!(
+            load.wait(),
+            Err(GpuError::Backend("the device's loading thread stopped".to_owned()))
+        );
+        assert!(thread.join().is_err());
+        assert_eq!(waiting.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_load_that_ended_keeps_its_outcome() {
+        let Some((_gpu, job)) = job("a_load_that_ended") else {
+            return;
+        };
+        let load = FileLoad {
+            state: Arc::clone(&job.state),
+            size: 16,
+        };
+        job.finish(Ok(()));
+        drop(job);
+        assert_eq!(load.wait(), Ok(()));
+    }
+
+    #[test]
+    fn a_device_has_so_many_loads_waiting_and_no_more() {
+        let Some((gpu, job)) = job("a_device_has_so_many_loads") else {
+            return;
+        };
+        let running = gpu.start_loader().unwrap();
+        running.waiting.store(WAITING, Ordering::Release);
+        *gpu.loader.lock().unwrap() = Some(running);
+        let file = || File::open(std::env::current_exe().unwrap()).unwrap();
+        let refused = gpu.load_file(&job.buffer, 0, file(), 0, 16).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "64 loads haven't ended: wait for one before starting another"
+        );
+        gpu.loader
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .waiting
+            .store(0, Ordering::Release);
+        gpu.load_file(&job.buffer, 0, file(), 0, 16).unwrap().wait().unwrap();
     }
 }

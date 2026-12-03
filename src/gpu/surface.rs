@@ -5,7 +5,7 @@
 //! [`Texture`], which a pass or a plan draws into like any target, and presents it.
 
 use super::texture::{TextureDesc, TextureShape, TextureUsage};
-use super::{Gpu, GpuError, Texture};
+use super::{Gpu, GpuError, Texture, guarded};
 use crate::render::TextureFormat;
 
 /// When a presented image reaches the screen.
@@ -137,7 +137,8 @@ impl Gpu {
 
     /// Presents `frame`: what was drawn into it reaches the window.
     pub fn present(&self, frame: SurfaceFrame) {
-        self.queue.present(frame.raw);
+        // A frame that can't be shown is the next one's error.
+        drop(guarded(&self.device, || self.queue.present(frame.raw)));
     }
 }
 
@@ -216,7 +217,7 @@ impl Surface {
             self.remake(gpu)?;
             return Ok(None);
         };
-        let raw = match surface.get_current_texture() {
+        let raw = match guarded(&gpu.device, || surface.get_current_texture())? {
             wgpu::CurrentSurfaceTexture::Success(raw) | wgpu::CurrentSurfaceTexture::Suboptimal(raw) => raw,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
             wgpu::CurrentSurfaceTexture::Outdated => {
