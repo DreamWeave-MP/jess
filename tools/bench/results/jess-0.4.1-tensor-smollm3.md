@@ -43,6 +43,33 @@ Same text as llama.cpp: 24 new ids printed by `llama-simple` for each of the thr
 
 Why no tolerance: llama.cpp does not compute exact arithmetic. Its CPU path turns the inputs of a Q4_K product to 8 bits (`vec_dot_type` is `GGML_TYPE_Q8_K` in `ggml-cpu.c`). Its Vulkan path has shaders for both. `mul_mat_vec_q4_k_f32_f32` uses floats, and `mul_mat_vec_q4_k_q8_1_f32` uses 8-bit inputs where the device multiplies integers. Which one this device ran was not recorded.
 
+## One matrix multiply, by weight format
+
+`jess run tools/bench/tensor.jsl high`, verified release at `cf89d75`. Median of 41 runs of `GpuPlan:timings`, milliseconds, RTX 2070 Super then Intel UHD (drivers above). Columns: 1 position, 32 positions. The weights are a fixed byte pattern.
+
+| Shape | Format | RTX, 1 | RTX, 32 | Intel, 1 | Intel, 32 |
+| --- | --- | --- | --- | --- | --- |
+| 11008×2048 | f32 | 1.131 | 25.454 | 14.237 | 365.237 |
+| | f16 | 0.399 | 16.322 | 8.736 | 156.355 |
+| | q8_0 | 0.235 | 9.419 | 2.978 | 88.046 |
+| | q4_0 | 0.129 | 4.309 | 1.366 | 44.704 |
+| | q4_K | 0.147 | 4.699 | 1.584 | 44.039 |
+| | q6_K | 0.186 | 11.180 | 2.169 | 63.449 |
+| 2048×11008 | f32 | 0.956 | 34.832 | 10.895 | 391.371 |
+| | f16 | 0.546 | 20.160 | 5.128 | 156.014 |
+| | q8_0 | 0.247 | 7.025 | 2.744 | 90.226 |
+| | q4_0 | 0.188 | 3.216 | 1.685 | 39.680 |
+| | q4_K | 0.246 | 3.338 | 1.589 | 43.513 |
+| | q6_K | 0.578 | 6.657 | 3.227 | 117.985 |
+| 2048×2048 | f32 | 0.194 | 4.028 | 3.479 | 65.259 |
+| | f16 | 0.102 | 2.188 | 3.417 | 28.155 |
+| | q8_0 | 0.058 | 1.222 | 0.866 | 14.072 |
+| | q4_0 | 0.034 | 0.668 | 0.699 | 6.769 |
+| | q4_K | 0.048 | 0.681 | 0.344 | 7.064 |
+| | q6_K | 0.055 | 0.668 | 0.462 | 10.185 |
+
+Q4_K has a bigger header than Q4_0. On the RTX it took 14% to 41% longer at 1 position and 2% to 9% longer at 32. On the Intel chip it ran from 51% faster to 16% slower at 1 position, and from 1% faster to 10% slower at 32.
+
 ## Memory and starting
 
 | | RTX 2070 Super | Intel UHD |
