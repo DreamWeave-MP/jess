@@ -76,7 +76,7 @@ export type Model = {
 export type Graph = {
   --- The rows of a matrix the run's indices name.
   lookup: (self: Graph, name: string, matrix: Weights) -> Value,
-  multiply: (self: Graph, name: string, input: Value, matrix: Weights) -> Value,
+  multiply: (self: Graph, name: string, input: Value, matrix: Weights, added: Value?) -> Value,
   --- Input 1 is the first of `inputs`.
   chain: (self: Graph, name: string, inputs: { Value }, steps: { kernels.Step }) -> Value,
   --- Root mean square normalization, or with a `bias` layer normalization.
@@ -382,12 +382,19 @@ local function graph(tools: Tools, options: Options): Graph
 
       return made(name, columns, true)
     end,
-    multiply = function(_: Graph, name: string, input: Value, matrix: Weights): Value
+    multiply = function(_: Graph, name: string, input: Value, matrix: Weights, added: Value?): Value
       begin(name)
       check(name, input)
       local rows, columns = shape(name, matrix)
       if columns ~= input.columns then
         fail(name, `a matrix of {rows}×{columns} can't multiply {input.name}, {input.columns} a row`)
+      end
+
+      if added then
+        check(name, added)
+        if added.columns ~= rows or added.each ~= input.each then
+          fail(name, `{added.name} isn't a value of {rows} a row for each row of {input.name}`)
+        end
       end
 
       plan(name, room(input) * rows, rows)
@@ -403,10 +410,15 @@ local function graph(tools: Tools, options: Options): Graph
             phase = window.phase,
             together = size,
             packed = device.packedHalves,
+            added = added ~= nil,
           }
         end
 
         local bindings: { [string]: Binding } = { input = input.name, output = name }
+        if added then
+          bindings.added = added.name
+        end
+
         local wide = {
           format = matrix.format,
           rows = window.rows,
@@ -415,6 +427,7 @@ local function graph(tools: Tools, options: Options): Graph
           phase = window.phase,
           positions = room(input),
           packed = device.packedHalves,
+          added = if added then true else nil,
         }
 
         if

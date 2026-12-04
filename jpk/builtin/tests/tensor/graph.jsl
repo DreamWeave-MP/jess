@@ -138,14 +138,25 @@ local function graphOf(given: Network, options: tensor.GraphOptions): tensor.Gra
       base = if layer.turned then Base else nil,
     })
 
-    local told = graph:multiply(name 'output', seen, layer.output.tensor)
-    state = graph:chain(name 'attention sum', { state, told }, { { 'add', 2 } })
+    -- The first layer adds its residuals as it multiplies, the second in passes of their own.
+    local fused = index == 1
+    if fused then
+      state = graph:multiply(name 'output', seen, layer.output.tensor, state)
+    else
+      local told = graph:multiply(name 'output', seen, layer.output.tensor)
+      state = graph:chain(name 'attention sum', { state, told }, { { 'add', 2 } })
+    end
+
     local inner = graph:norm(name 'hidden norm', state, layer.hiddenNorm.tensor, Epsilon)
     local gate = graph:multiply(name 'gate', inner, layer.gate.tensor)
     local up = graph:multiply(name 'up', inner, layer.up.tensor)
     local hidden = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'multiply', 2 } })
-    local down = graph:multiply(name 'down', hidden, layer.down.tensor)
-    state = graph:chain(name 'hidden sum', { state, down }, { { 'add', 2 } })
+    if fused then
+      state = graph:multiply(name 'down', hidden, layer.down.tensor, state)
+    else
+      local down = graph:multiply(name 'down', hidden, layer.down.tensor)
+      state = graph:chain(name 'hidden sum', { state, down }, { { 'add', 2 } })
+    end
   end
 
   local last = graph:last('last', state)
@@ -653,6 +664,8 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       graph:attention('seen', state, state, state, { heads = Heads, dimensions = Dimensions })
     end).toThrow('another node has its name')
     local final = graph:last('final', state)
+    expect(function() graph:multiply('mixed', state, given.layers[1].query.tensor, final) end)
+      .toThrow("final isn't a value of 32 a row for each row of")
     expect(function() graph:top('best', final, 513) end).toThrow('at most 512')
     expect(function() engine:graph { positions = 1, capacity = 4, slices = 2 ^ 40 } end).toThrow('slices')
   end)

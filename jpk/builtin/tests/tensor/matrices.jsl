@@ -120,6 +120,8 @@ suite.describe('matrices', function()
   for _, shape in { { 'q4_K', 32, 256 }, { 'q4_K', 96, 512 }, { 'q6_K', 32, 256 }, { 'q6_K', 96, 512 } } do
     local format, rows, columns = shape[1] :: string, shape[2] :: number, shape[3] :: number
     suite.it(`multiply {format} {rows}×{columns}`, function()
+      -- A matrix of 96 rows adds a value to what it writes, as a residual sum does.
+      local adding = rows == 96
       -- 80 positions are held 32 at a time where a matrix has few rows, so the last workgroup holds 16.
       for _, positions in if columns == 256 then { 16, 80, 144 } else { 64 } do
         for _, now in { 1, positions - 15, positions } do
@@ -145,6 +147,7 @@ suite.describe('matrices', function()
             phase = 0,
             positions = positions,
             packed = device.packedHalves,
+            added = adding,
           }
 
           local halves = device:buffer(positions * columns * 2, 'storage')
@@ -160,6 +163,11 @@ suite.describe('matrices', function()
           local counted = buffer.create(16)
           buffer.writeu32(counted, 0, now)
           count:write(0, counted)
+          local addedValues = table.create(positions * total, 0)
+          for index in addedValues do
+            addedValues[index] = math.random(-1024, 1024) / 256
+          end
+
           local matrix = device:buffer(buffer.len(bytes), 'storage')
           matrix:write(0, bytes)
           local bound = engine:bind(kernel, {
@@ -167,6 +175,7 @@ suite.describe('matrices', function()
             weights = matrix,
             count = count,
             output = output,
+            added = if adding then floats(addedValues) else nil,
           })
 
           bound:at { 0, 4 }
@@ -184,9 +193,11 @@ suite.describe('matrices', function()
 
               local index = position * rows + row - 3
               local size = sizes[index]
-              local allowed = size * (2 * Half + Half * Half + (columns + 8) * Unit)
+              -- What it adds, it adds only to the run's own positions.
+              local plus = if adding and position < now then addedValues[position * total + row + 1] else 0
+              local allowed = (size + math.abs(plus)) * (2 * Half + Half * Half + (columns + 8) * Unit)
                 + columns * Least * 8
-              local off = math.abs(value - expected[index])
+              local off = math.abs(value - expected[index] - plus)
               if not (off <= allowed) then
                 error(`{rows}×{columns}, {now} of {positions}: {value}, not {expected[index]} within {allowed}`)
               end

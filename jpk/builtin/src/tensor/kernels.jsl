@@ -321,6 +321,7 @@ function kernels.multiplyHalves(spec: {
   phase: number,
   positions: number,
   packed: boolean,
+  added: boolean?,
 }): Kernel
   if not kernels.multipliesHalves(spec) then
     error(`@jess/tensor: multiplyHalves can't multiply {spec.format} {spec.rows}x{spec.columns}`)
@@ -338,10 +339,12 @@ function kernels.multiplyHalves(spec: {
   -- position past the run reads what the matrix moves back inside the buffer, and is never written.
   local tiles, parts = Tall // Side, together // Side
   return compute(
-    `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}`,
+    `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}{if spec.added then ' added' else ''}`,
     { Tall },
     true,
-    { halves = shader.uint, weights = shader.uint, count = shader.uint },
+    if spec.added
+      then { halves = shader.uint, weights = shader.uint, count = shader.uint, added = shader.float }
+      else { halves = shader.uint, weights = shader.uint, count = shader.uint },
     { output = shader.float },
     function(frame)
       local pass, index = frame.pass, frame.index
@@ -434,6 +437,19 @@ function kernels.multiplyHalves(spec: {
           end)
         end)
       end)
+
+      if not spec.added then
+        return
+      end
+
+      -- What the matrices and the NaNs wrote, which only a barrier shows the workgroup.
+      shader.barrier()
+      each(together, function(number)
+        shader.when(shader.less(number, left), function()
+          local place = (position + number) * uint(total) + frame.at.y + first + index
+          shader.write(pass.output, place, pass.output[place] + pass.added[place])
+        end)
+      end)
     end,
     function(positions) return { rows // Tall, math.ceil(positions / together) } end
   )
@@ -448,7 +464,8 @@ local function multiplyEach(
   columns: number,
   total: number,
   phase: number,
-  packed: boolean
+  packed: boolean,
+  added: boolean
 ): Kernel
   local stride = formats.halves(format, columns)
   local blocked = format.elements > 1
@@ -665,18 +682,21 @@ local function multiplyEach(
     shader.when(shader.equal(lane, uint(0)), function()
       for number, mine in held do
         shader.when(shader.less(mine.row, uint(rows)), function()
+          local place = frame.group.y * uint(total) + frame.at.y + mine.row
           local sums = shared[index + uint((number - 1) * size)]
-          shader.write(frame.pass.output, frame.group.y * uint(total) + frame.at.y + mine.row, sums)
+          shader.write(frame.pass.output, place, if added then sums + frame.pass.added[place] else sums)
         end)
       end
     end)
   end
 
   return compute(
-    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {count} of {lanes}`,
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {count} of {lanes}{if added then ' added' else ''}`,
     { size },
     true,
-    { input = elementOf(columns), weights = shader.uint },
+    if added
+      then { input = elementOf(columns), weights = shader.uint, added = shader.float }
+      else { input = elementOf(columns), weights = shader.uint },
     { output = shader.float },
     body,
     function(positions) return { math.ceil(rows / (each * count)), positions } end
@@ -697,6 +717,7 @@ function kernels.multiply(spec: {
   phase: number?,
   together: number?,
   packed: boolean,
+  added: boolean?,
 }): Kernel
   local format, rows, columns = formats.of(spec.format), spec.rows, spec.columns
   local total, phase, together = spec.total or rows, spec.phase or 0, spec.together or 1
@@ -709,6 +730,10 @@ function kernels.multiply(spec: {
   local reads: { [string]: ShaderType } = { input = elementOf(columns), weights = shader.uint }
   if together > 1 then
     reads.count = shader.uint
+  end
+
+  if spec.added then
+    reads.added = shader.float
   end
 
   --- Multiplies `size` positions from `position` by row `row`, and writes those before `left`.
@@ -790,8 +815,8 @@ function kernels.multiply(spec: {
 
     for number, sum in sums do
       local function write()
-        local place = if size == 1 then position else position + uint(number - 1)
-        shader.write(frame.pass.output, place * uint(total) + frame.at.y + row, sum.value)
+        local place = (if size == 1 then position else position + uint(number - 1)) * uint(total) + frame.at.y + row
+        shader.write(frame.pass.output, place, if spec.added then sum.value + frame.pass.added[place] else sum.value)
       end
 
       if left then
@@ -803,11 +828,11 @@ function kernels.multiply(spec: {
   end
 
   if together == 1 then
-    return multiplyEach(format, rows, columns, total, phase, spec.packed)
+    return multiplyEach(format, rows, columns, total, phase, spec.packed, spec.added == true)
   end
 
   return compute(
-    `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed} by {together}`,
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed} by {together}{if spec.added then ' added' else ''}`,
     { WorkgroupSize },
     true,
     reads,

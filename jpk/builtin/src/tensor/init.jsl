@@ -390,9 +390,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
 
 | Kernel | Spec | Reads | Writes | `at` |
 |---|---|---|---|---|
-| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed` | `input`, `weights`, `count` | `output` | first word, first row |
+| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
 | `halves` | `columns` | `input` | `output` | |
-| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed` | `halves`, `weights`, `count` | `output` | first word, first row |
+| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps` | `input1` and on | `output` | |
 | `norm` | `columns`, `epsilon`, `center` | `input`, `weight`, `bias` | `output` | |
@@ -408,6 +408,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   many positions, and `count` is a buffer that starts with how many positions the run has. A run of
   one position is faster without.
   `tensor.formats.of(format).together` is what a graph uses.
+  With `added` true, it adds the number at each result's place in the buffer `added` to it: a
+  residual sum without a pass of its own.
 - `multiplyHalves` is `multiply` on a device whose `matrices` is true, and `halves` makes the input it
   reads. Both sides are rounded to halves, which hold 11 bits and nothing past 65504, so it is faster
   and less exact. It takes what `tensor.kernels.multipliesHalves` says it does: `q4_K` and `q6_K`
@@ -444,6 +446,8 @@ beside a node called `<name>`, which a device with matrices may hold as halves u
 forward pass is one submission, and a graph made `timed` gives `model.plans[1]:timings()` naming every kernel. Weights stay the
 buffers they are. Activations are the plan's, and share memory; what `keep` names, and the keys and
 values of each attention, stay from run to run.
+`graph:multiply(name, input, matrix, added)` adds `added` to the product as it writes it: a value of
+as many columns as the product, a row for each of `input`'s.
 
 A graph has room for `positions` a run and takes any number up to that, and a run makes nothing once
 there has been one like it. A matrix is multiplied by several positions at once, which is slower for
