@@ -2505,7 +2505,7 @@ pub enum MatrixProblem {
     },
     /// Where an invocation may be without the rest of its workgroup.
     Alone,
-    /// A place or a stride the invocations of a workgroup may not agree on.
+    /// A place or a stride the invocations of a subgroup may not agree on.
     Apart,
     /// Under a condition read from a local, which naga takes for one that varies.
     Local,
@@ -2592,8 +2592,8 @@ impl fmt::Display for MatrixProblem {
                 "a matrix is written by a stride of {stride}: expected at least {COLUMN}, the floats of a column"
             ),
             MatrixProblem::Apart => formatter.write_str(
-                "a matrix's place or stride may differ between the invocations of a workgroup, and it takes one \
-                 from them all: compute it from constants, uniforms, workgroupId, or what is only read",
+                "a matrix's place or stride may differ between the invocations of a subgroup, and it takes one \
+                 from them all: compute it from constants, uniforms, workgroupId, subgroupId, or what is only read",
             ),
         }
     }
@@ -2911,7 +2911,7 @@ fn write_error(
 /// Reports every derivative the fragment body takes where fragments may disagree on the path.
 fn check_uniformity(program: &Program, stages: &[u8], errors: &mut Vec<ValidationError>) {
     let reachable: Vec<bool> = stages.iter().map(|stage| stage & FRAGMENT != 0).collect();
-    let (uniform, _) = flow::uniform_locals(program, Stage::Fragment, &reachable);
+    let (uniform, _) = flow::uniform_locals(program, Stage::Fragment, &reachable, flow::Among::All);
     let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
     flow::walk(&program.bodies[Stage::Fragment as usize], &known, &mut |statement, agreed| {
         let Statement::Emit(id) = statement else {
@@ -2938,9 +2938,12 @@ fn check_uniformity(program: &Program, stages: &[u8], errors: &mut Vec<Validatio
 /// them together.
 fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationError>) {
     let reachable: Vec<bool> = stages.iter().map(|stage| stage & COMPUTE != 0).collect();
-    let (uniform, _) = flow::uniform_locals(program, Stage::Compute, &reachable);
+    let (uniform, _) = flow::uniform_locals(program, Stage::Compute, &reachable, flow::Among::All);
     let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
-    let plain = flow::uniformity(program, &reachable, &vec![false; program.locals.len()]);
+    // A matrix is its subgroup's: its places need agree only among the subgroup's invocations.
+    let (agreed, _) = flow::uniform_locals(program, Stage::Compute, &reachable, flow::Among::Subgroup);
+    let within = |expression: ExpressionId| agreed.get(expression.index()).copied().unwrap_or(false);
+    let plain = flow::uniformity(program, &reachable, &vec![false; program.locals.len()], flow::Among::All);
     let plainly = |expression: ExpressionId| plain.get(expression.index()).copied().unwrap_or(false);
     // Whether the path to each statement, in the order they are walked, is decided without a local.
     let mut direct = Vec::new();
@@ -2981,7 +2984,7 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
         };
         let problem = if !agreed {
             MatrixProblem::Alone
-        } else if !places.iter().copied().flatten().copied().all(known) {
+        } else if !places.iter().copied().flatten().copied().all(within) {
             MatrixProblem::Apart
         } else if !direct
             && matches!(

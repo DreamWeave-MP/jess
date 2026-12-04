@@ -208,6 +208,67 @@ suite.describe('matrices', function()
     end)
   end
 
+  -- Each subgroup multiplies its own block by the identity and writes it where its own goes.
+  suite.it('belong each to its subgroup', function()
+    local blocks = 4
+    local made = shader.compute {
+      workgroupSize = { 64 },
+      pass = {
+        input = shader.storage(shader.uint),
+        output = shader.storage(shader.float, 'readWrite'),
+      },
+      compute = function(input)
+        local pass, builtin = input.pass, input.builtin
+        local index = builtin.localInvocationIndex
+        local identity = shader.halves(256)
+        shader.when(shader.less(index, shader.uint(16)), function()
+          identity:write(index * shader.uint(17), 1)
+        end)
+        shader.barrier()
+        local first = builtin.subgroupId * shader.uint(256)
+        local sum, left, right = shader.matrix(), shader.factor 'left', shader.factor 'right'
+        left:load(identity, 0, 16)
+        right:load(pass.input, first, 16)
+        sum:addProduct(left, right)
+        sum:write(pass.output, first, 16)
+        shader.when(shader.equal(index, shader.uint(0)), function()
+          shader.write(pass.output, shader.uint(blocks * 256), shader.float(builtin.numSubgroups))
+        end)
+      end,
+    }
+
+    -- Whole numbers a half holds exactly, a different one at each place.
+    local bytes = buffer.create(blocks * 256 * 2)
+    local function halfOf(value: number): number
+      local exponent = math.floor(math.log(value, 2))
+      return (exponent + 15) * 1024 + math.floor((value / 2 ^ exponent - 1) * 1024)
+    end
+
+    for place = 0, blocks * 256 - 1 do
+      buffer.writeu16(bytes, place * 2, halfOf(place % 1000 + 1))
+    end
+
+    local held = device:buffer(buffer.len(bytes), 'storage')
+    held:write(0, bytes)
+    local output = floats(table.create(blocks * 256 + 4, 7))
+    local kernel: tensor.Kernel = {
+      key = 'subgroup matrices',
+      build = function() return made end,
+      at = false,
+      reads = { 'input' },
+      writes = { 'output' },
+      workgroups = function() return { 1 } end,
+    }
+    engine:bind(kernel, { input = held, output = output }):run(1)
+    local found = output:read(0, (blocks * 256 + 1) * 4)
+    local subgroups = buffer.readf32(found, blocks * 256 * 4)
+    expect(subgroups >= 1 and subgroups <= blocks).toBe(true)
+    for place = 0, blocks * 256 - 1 do
+      local want = if place < subgroups * 256 then place % 1000 + 1 else 7
+      expect(buffer.readf32(found, place * 4)).toBe(want)
+    end
+  end)
+
   -- A graph of two multiplies of one input, so both read the same halves.
   local function graphOf(positions: number, slices: number, rows: buffer, given: buffer?): (tensor.Model, buffer, buffer)
     local columns = 256

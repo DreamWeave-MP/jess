@@ -241,6 +241,63 @@ fn what_a_workgroup_does_together_is_where_all_of_it_is() {
     );
 }
 
+/// A matrix is its subgroup's: where it is may differ between subgroups, by `subgroupId`, though
+/// what decides whether it is reached may not.
+#[test]
+fn a_matrix_is_placed_by_its_subgroup() {
+    let by = |site: &mut Site<'_>, builtin: Builtin| {
+        let index = site.builtin(builtin);
+        let tile = site.uint(256);
+        site.binary(BinaryOperator::Multiply, index, tile).unwrap()
+    };
+    assert_eq!(
+        together(|site, _, _, matrix, [_, output]| {
+            let at = by(site, Builtin::SubgroupId);
+            let stride = site.uint(16);
+            site.write_matrix(matrix, output, [at, stride]).unwrap();
+        }),
+        []
+    );
+    // Through a local too, and with how many subgroups there are.
+    assert_eq!(
+        together(|site, _, _, matrix, [input, _]| {
+            let at = by(site, Builtin::SubgroupId);
+            let count = site.builtin(Builtin::NumSubgroups);
+            let at = site.binary(BinaryOperator::Add, at, count).unwrap();
+            let local = site.var(at).unwrap();
+            let at = site.read_local(local).unwrap();
+            let right = site.factor(Side::Right).unwrap();
+            let stride = site.uint(16);
+            site.load_factor(right, FactorSource::Storage(input), [at, stride]).unwrap();
+            let left = site.factor(Side::Left).unwrap();
+            site.add_product(matrix, left, right).unwrap();
+        }),
+        []
+    );
+    assert_eq!(
+        together(|site, _, _, matrix, [_, output]| {
+            let at = by(site, Builtin::SubgroupInvocationId);
+            let stride = site.uint(16);
+            site.write_matrix(matrix, output, [at, stride]).unwrap();
+        }),
+        [MatrixProblem::Apart]
+    );
+    // Whether a matrix is reached still takes the whole workgroup.
+    assert_eq!(
+        together(|site, _, _, matrix, [_, output]| {
+            let index = site.builtin(Builtin::SubgroupId);
+            let one = site.uint(1);
+            let condition = site.binary(BinaryOperator::Less, index, one).unwrap();
+            site.begin_if(condition).unwrap();
+            let zero = site.uint(0);
+            let stride = site.uint(16);
+            site.write_matrix(matrix, output, [zero, stride]).unwrap();
+            site.end_if().unwrap();
+        }),
+        [MatrixProblem::Alone]
+    );
+}
+
 /// Factors are loaded once and multiplied into any number of matrices: a left one from shared
 /// halves read across, a right one from a buffer read down.
 #[test]

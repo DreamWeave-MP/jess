@@ -68,7 +68,10 @@ impl Program {
     pub(crate) fn uses_subgroups(&self) -> bool {
         self.expressions.iter().any(|expression| match expression {
             Expression::Call { function, .. } => function.is_subgroup(),
-            Expression::Builtin(builtin) => matches!(builtin, Builtin::SubgroupSize | Builtin::SubgroupInvocationId),
+            Expression::Builtin(builtin) => matches!(
+                builtin,
+                Builtin::SubgroupSize | Builtin::SubgroupInvocationId | Builtin::SubgroupId | Builtin::NumSubgroups
+            ),
             _ => false,
         })
     }

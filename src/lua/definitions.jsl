@@ -3684,6 +3684,7 @@ shader.program {
 | `localInvocationId`, `localInvocationIndex` | `compute` | `Vec3u`, `UInt` | The invocation within its workgroup, and the same as one number, `x` fastest. |
 | `workgroupId`, `numWorkgroups` | `compute` | `Vec3u` | The workgroup among the dispatch's, and how many the dispatch has. |
 | `subgroupSize`, `subgroupInvocationId` | `compute` | `UInt` | How many invocations the [subgroup](#subgroups) has, and which of them this is. |
+| `subgroupId`, `numSubgroups` | `compute` | `UInt` | Which of the workgroup's [subgroups](#subgroups) the invocation is in, counting from 0, and how many there are. |
 
 A program with no attributes at all can still draw: three vertices and `vertexIndex` make a triangle that covers the target, the usual start of a full-screen pass.
 
@@ -4396,7 +4397,7 @@ Some GPUs multiply small matrices with hardware made for it. A compute program r
 - **`shader.matrix()`** is a 16×16 matrix of floats, zero where it is made. `:add(left, leftFirst, leftStride, right, rightFirst, rightStride)` adds a product to it: `left` is shared halves, whose rows start `leftStride` apart, and `right` a `read` storage buffer of `UInt`s, two halves each, whose columns start `rightStride` apart, all counted in halves. `:write(buffer, first, stride)` writes it to a `readWrite` storage buffer of `Float`s, each column `stride` after the one before.
 - **`shader.factor(side)`** is a 16×16 matrix of halves, `'left'` or `'right'`, loaded once to be multiplied into any number of matrices. `:load(from, first, stride)` reads it from shared halves or a `read` storage buffer of `UInt`s, a left one's rows `stride` halves apart and a right one's columns. A matrix's `:addProduct(left, right)` adds their product: where several matrices share a row or a column of what they multiply, loading it once is faster than each `:add` reading it again.
 
-Every invocation of the workgroup gives a matrix the same numbers, which is checked, and the workgroup has 32 invocations or a multiple. Where a matrix begins and its stride are multiples of 8 halves where it is read and of 4 floats where it is written, by a stride of at least 16: a constant that isn't is refused, and any other is rounded down to one. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.
+A matrix is its subgroup's: every invocation of a subgroup gives it the same numbers, which is checked, and the workgroup has 32 invocations or a multiple. Its place and stride may differ between subgroups, by `subgroupId`, so each can work on its own: how many subgroups a workgroup has is the device's to say, so read `numSubgroups` rather than assume it. Where a matrix begins and its stride are multiples of 8 halves where it is read and of 4 floats where it is written, by a stride of at least 16: a constant that isn't is refused, and any other is rounded down to one. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.
 
 Halves hold 11 bits of a number and nothing past 65504, so this is for work that can spare the precision. The sums are floats.
 

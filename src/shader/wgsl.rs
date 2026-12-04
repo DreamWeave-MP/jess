@@ -983,6 +983,8 @@ fn builtin_name(builtin: Builtin) -> &'static str {
         Builtin::NumWorkgroups => "num_workgroups",
         Builtin::SubgroupSize => "subgroup_size",
         Builtin::SubgroupInvocationId => "subgroup_invocation_id",
+        Builtin::SubgroupId => "subgroup_id",
+        Builtin::NumSubgroups => "num_subgroups",
     }
 }
 

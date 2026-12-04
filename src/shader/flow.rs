@@ -212,7 +212,7 @@ pub enum Statement {
     },
     /// Adds to a matrix the product of two 16×16 matrices of halves: `left`'s rows are `stride`
     /// apart in shared halves, and `right`'s columns in a `Read` buffer of `UInt`s, which is read as
-    /// halves and nothing else. Every invocation of the workgroup gives the same numbers.
+    /// halves and nothing else. Every invocation of the subgroup gives the same numbers.
     MatrixAdd {
         /// A [`LocalKind::Matrix`].
         matrix: LocalId,
@@ -228,7 +228,7 @@ pub enum Statement {
         origin: Option<SourceOrigin>,
     },
     /// Loads a factor: 16×16 halves, its rows `stride` apart for a left one and its columns for a
-    /// right one. Every invocation of the workgroup gives the same numbers.
+    /// right one. Every invocation of the subgroup gives the same numbers.
     FactorLoad {
         /// A [`LocalKind::Factor`].
         factor: LocalId,
@@ -450,11 +450,20 @@ fn walk_block(
     }
 }
 
-/// Which expressions every fragment of a draw, or every invocation of a workgroup, agrees on, given
-/// which locals they do: constants, uniform values, and what is computed only from them. A varying,
-/// the fragment's position or facing, the invocation's own place, and a local some of them may
-/// store differently are not.
-pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool]) -> Vec<bool> {
+/// Which invocations a value must agree among.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Among {
+    /// Every fragment of a draw, or every invocation of a workgroup.
+    All,
+    /// Every invocation of one subgroup: its subgroup's index in the workgroup agrees too.
+    Subgroup,
+}
+
+/// Which expressions every fragment of a draw, or every invocation of a workgroup or of a subgroup,
+/// agrees on, given which locals they do: constants, uniform values, and what is computed only from
+/// them. A varying, the fragment's position or facing, the invocation's own place, and a local some
+/// of them may store differently are not.
+pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool], among: Among) -> Vec<bool> {
     let mut uniform = vec![true; program.expressions.len()];
     for (index, expression) in program.expressions.iter().enumerate() {
         if !reachable[index] {
@@ -468,9 +477,11 @@ pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool]) -> Vec
                 root: PlaceRoot::Shared(_),
                 ..
             }) => false,
-            Expression::Builtin(builtin) => {
-                matches!(builtin, Builtin::WorkgroupId | Builtin::NumWorkgroups | Builtin::SubgroupSize)
-            }
+            Expression::Builtin(Builtin::SubgroupId) => among == Among::Subgroup,
+            Expression::Builtin(builtin) => matches!(
+                builtin,
+                Builtin::WorkgroupId | Builtin::NumWorkgroups | Builtin::SubgroupSize | Builtin::NumSubgroups
+            ),
             Expression::Local(local) => locals.get(local.index()).copied().unwrap_or(false),
             // Another invocation may write a readWrite or atomic buffer between any two reads.
             Expression::Load(Place {
@@ -568,9 +579,9 @@ impl Spread {
 /// differing value into, or stores into on a path they disagree about, and no loop index whose count
 /// differs. What differs is followed to what it makes differ, each thing once: a program's size is
 /// its author's to choose.
-pub fn uniform_locals(program: &Program, stage: Stage, reachable: &[bool]) -> (Vec<bool>, Vec<bool>) {
+pub fn uniform_locals(program: &Program, stage: Stage, reachable: &[bool], among: Among) -> (Vec<bool>, Vec<bool>) {
     let mut locals = vec![true; program.locals.len()];
-    let mut uniform = uniformity(program, reachable, &locals);
+    let mut uniform = uniformity(program, reachable, &locals, among);
     let mut spread = Spread::default();
     spread.block(&program.bodies[stage as usize]);
 
@@ -665,7 +676,7 @@ mod tests {
     fn slowly(program: &Program, stage: Stage, reachable: &[bool]) -> (Vec<bool>, Vec<bool>) {
         let mut locals = vec![true; program.locals.len()];
         loop {
-            let uniform = uniformity(program, reachable, &locals);
+            let uniform = uniformity(program, reachable, &locals, Among::All);
             let before = locals.clone();
             let known = |expression: ExpressionId| uniform[expression.index()];
             walk(
@@ -740,7 +751,7 @@ mod tests {
             body(&mut site, &mut numbers, &vars, seeds, 4);
             let program = builder.program();
             let reachable = vec![true; program.expressions.len()];
-            let found = uniform_locals(program, Stage::Compute, &reachable);
+            let found = uniform_locals(program, Stage::Compute, &reachable, Among::All);
             assert_eq!(found, slowly(program, Stage::Compute, &reachable), "program {seed}");
             mixed += usize::from(found.1.contains(&true) && found.1.contains(&false));
         }

@@ -862,11 +862,16 @@ pub enum Builtin {
     SubgroupSize,
     /// The invocation's index within its subgroup, a `UInt`. Compute stage only.
     SubgroupInvocationId,
+    /// Which of its workgroup's subgroups the invocation is in, a `UInt`, counting from 0: the same
+    /// for every invocation of a subgroup. Compute stage only.
+    SubgroupId,
+    /// How many subgroups the workgroup has, a `UInt`. Compute stage only.
+    NumSubgroups,
 }
 
 impl Builtin {
     /// Every built-in value.
-    pub const ALL: [Builtin; 11] = [
+    pub const ALL: [Builtin; 13] = [
         Builtin::VertexIndex,
         Builtin::InstanceIndex,
         Builtin::Position,
@@ -878,6 +883,8 @@ impl Builtin {
         Builtin::NumWorkgroups,
         Builtin::SubgroupSize,
         Builtin::SubgroupInvocationId,
+        Builtin::SubgroupId,
+        Builtin::NumSubgroups,
     ];
 
     /// Its name, as Luau and errors write it.
@@ -895,6 +902,8 @@ impl Builtin {
             Builtin::NumWorkgroups => "numWorkgroups",
             Builtin::SubgroupSize => "subgroupSize",
             Builtin::SubgroupInvocationId => "subgroupInvocationId",
+            Builtin::SubgroupId => "subgroupId",
+            Builtin::NumSubgroups => "numSubgroups",
         }
     }
 
@@ -906,7 +915,9 @@ impl Builtin {
             | Builtin::InstanceIndex
             | Builtin::LocalInvocationIndex
             | Builtin::SubgroupSize
-            | Builtin::SubgroupInvocationId => Type::UInt,
+            | Builtin::SubgroupInvocationId
+            | Builtin::SubgroupId
+            | Builtin::NumSubgroups => Type::UInt,
             Builtin::Position => Type::Vec4f,
             Builtin::FrontFacing => Type::Bool,
             Builtin::GlobalInvocationId | Builtin::LocalInvocationId | Builtin::WorkgroupId | Builtin::NumWorkgroups => {
