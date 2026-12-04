@@ -12,6 +12,7 @@ mod kept;
 mod levels;
 mod plans;
 mod resources;
+mod subgroups;
 
 use jess::gpu::{Gpu, GpuError};
 

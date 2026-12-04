@@ -298,6 +298,22 @@ pub enum ValidationErrorKind {
         /// The stage.
         stage: Stage,
     },
+    /// A subgroup function used outside the compute stage.
+    SubgroupOutsideCompute {
+        /// The call.
+        expression: ExpressionId,
+        /// `subgroupAdd`, `subgroupMax`, or `subgroupShuffleXor`.
+        function: Function,
+        /// The stage.
+        stage: Stage,
+    },
+    /// A subgroup function used where invocations of a workgroup may take different paths.
+    NonUniformSubgroup {
+        /// The call.
+        expression: ExpressionId,
+        /// `subgroupAdd`, `subgroupMax`, or `subgroupShuffleXor`.
+        function: Function,
+    },
     /// A statement places an expression a second time, or one not in the program.
     Misplaced {
         /// The expression.
@@ -641,6 +657,18 @@ impl fmt::Display for ValidationErrorKind {
             ValidationErrorKind::DerivativeOutsideFragment { function, stage, .. } => write!(
                 formatter,
                 "{} is used in the {stage} stage: derivatives are taken in the fragment stage",
+                function.name()
+            ),
+            ValidationErrorKind::SubgroupOutsideCompute { function, stage, .. } => write!(
+                formatter,
+                "{} is used in the {stage} stage: subgroups work together in the compute stage",
+                function.name()
+            ),
+            ValidationErrorKind::NonUniformSubgroup { function, .. } => write!(
+                formatter,
+                "{} is used where invocations of a workgroup may take different paths, in a shader.when or \
+                 shader.loop decided by a value that varies between them, and a subgroup needs them all: \
+                 call it before the shader.when or shader.loop",
                 function.name()
             ),
             ValidationErrorKind::Misplaced { expression } => write!(
@@ -1464,6 +1492,9 @@ fn infer(
     }
     let operands = &operand_types[..operand_ids.len()];
 
+    if let Expression::Call { function, .. } = *expression {
+        call_in_stage(id, function, stage)?;
+    }
     let ty = match *expression {
         Expression::Literal(literal) => literal_type(id, literal)?,
         // Every index was typed: an untyped operand returned above.
@@ -1535,13 +1566,6 @@ fn infer(
                 expression: id,
                 operation: "sampleCompare",
                 instead: "compare in level 0 with sampleCompareLevel",
-                stage: stage_of(stage & !FRAGMENT),
-            });
-        }
-        Expression::Call { function, .. } if function.needs_derivatives() && stage & !FRAGMENT != 0 => {
-            return Err(ValidationErrorKind::DerivativeOutsideFragment {
-                expression: id,
-                function,
                 stage: stage_of(stage & !FRAGMENT),
             });
         }
@@ -2008,6 +2032,26 @@ pub fn operation_type(id: ExpressionId, expression: &Expression, operands: &[Typ
     Ok(ty)
 }
 
+/// Refuses a call to a function `stage` doesn't have: a derivative outside the fragment stage, and a
+/// subgroup's outside the compute stage.
+fn call_in_stage(id: ExpressionId, function: Function, stage: u8) -> Result<(), ValidationErrorKind> {
+    if function.needs_derivatives() && stage & !FRAGMENT != 0 {
+        return Err(ValidationErrorKind::DerivativeOutsideFragment {
+            expression: id,
+            function,
+            stage: stage_of(stage & !FRAGMENT),
+        });
+    }
+    if function.is_subgroup() && stage & !COMPUTE != 0 {
+        return Err(ValidationErrorKind::SubgroupOutsideCompute {
+            expression: id,
+            function,
+            stage: stage_of(stage & !COMPUTE),
+        });
+    }
+    Ok(())
+}
+
 /// The type of calling `function` with arguments of the types `operands`, as many as it takes,
 /// or what it accepts.
 fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
@@ -2088,6 +2132,9 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         | Function::InsertBits
         | Function::CountOneBits
         | Function::FirstLeadingBit => return bit_type(function, operands),
+        Function::SubgroupAdd | Function::SubgroupMax | Function::SubgroupShuffleXor => {
+            return subgroup_type(function, operands);
+        }
         Function::Transpose | Function::Determinant => {
             if !operands[0].is_matrix() {
                 return Err("a matrix");
@@ -2100,6 +2147,21 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         }
     };
     Ok(ty)
+}
+
+/// The type of calling a subgroup's function, or what it accepts: the value's, a number or a vector
+/// of them, and for a shuffle a `UInt` mask.
+fn subgroup_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
+    let value = operands[0];
+    let shuffled = function == Function::SubgroupShuffleXor;
+    let numeric = value.is_numeric() && !value.is_matrix() && value.scalar() != Scalar::Bool;
+    if shuffled && !(numeric && operands[1] == Type::UInt) {
+        return Err("a numeric scalar or vector, and a UInt mask");
+    }
+    if !numeric {
+        return Err("a numeric scalar or vector");
+    }
+    Ok(value)
 }
 
 /// The type of calling a function of bits, `bitcastFloat` to `firstLeadingBit`, or what it accepts.
@@ -2871,8 +2933,9 @@ fn check_uniformity(program: &Program, stages: &[u8], errors: &mut Vec<Validatio
     });
 }
 
-/// Reports every barrier, and everything about a matrix, that an invocation of a workgroup may reach
-/// alone, and every matrix they may place apart: they are only defined for all of them together.
+/// Reports every barrier, subgroup function, and everything about a matrix, that an invocation of a
+/// workgroup may reach alone, and every matrix they may place apart: they are only defined for all of
+/// them together.
 fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationError>) {
     let reachable: Vec<bool> = stages.iter().map(|stage| stage & COMPUTE != 0).collect();
     let (uniform, _) = flow::uniform_locals(program, Stage::Compute, &reachable);
@@ -2887,6 +2950,22 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
     let mut direct = direct.into_iter();
     flow::walk(&program.bodies[Stage::Compute as usize], &known, &mut |statement, agreed| {
         let direct = direct.next().unwrap_or(false);
+        if let Statement::Emit(id) = statement {
+            if let Expression::Call { function, .. } = program.expressions[id.index()]
+                && function.is_subgroup()
+                && !agreed
+                && reachable.get(id.index()).copied().unwrap_or(false)
+            {
+                errors.push(ValidationError {
+                    kind: ValidationErrorKind::NonUniformSubgroup {
+                        expression: *id,
+                        function,
+                    },
+                    origin: program.origin(*id).cloned(),
+                });
+            }
+            return;
+        }
         let (places, origin): (&[&[ExpressionId]], _) = match statement {
             Statement::Barrier { origin }
             | Statement::MatrixClear { origin, .. }

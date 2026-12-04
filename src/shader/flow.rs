@@ -468,7 +468,9 @@ pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool]) -> Vec
                 root: PlaceRoot::Shared(_),
                 ..
             }) => false,
-            Expression::Builtin(builtin) => matches!(builtin, Builtin::WorkgroupId | Builtin::NumWorkgroups),
+            Expression::Builtin(builtin) => {
+                matches!(builtin, Builtin::WorkgroupId | Builtin::NumWorkgroups | Builtin::SubgroupSize)
+            }
             Expression::Local(local) => locals.get(local.index()).copied().unwrap_or(false),
             // Another invocation may write a readWrite or atomic buffer between any two reads.
             Expression::Load(Place {

@@ -197,6 +197,12 @@ pub struct GpuInfo {
     pub matrices: bool,
     /// Whether that was asked for.
     pub matrices_asked: bool,
+    /// Whether a program may work over subgroups together (`subgroupAdd`, `subgroupMax`,
+    /// `subgroupShuffleXor`, and their sizes and indices): most devices but OpenGL ones. Where it
+    /// can't, a pipeline whose program does is refused.
+    pub subgroups: bool,
+    /// The fewest and the most invocations a subgroup may have, as the adapter says.
+    pub subgroup_sizes: [u32; 2],
 }
 
 /// The process's wgpu instances: one of the primary backends (Vulkan, Metal, Direct3D 12), and one
@@ -371,7 +377,7 @@ impl Gpu {
         let wanted = if plain {
             wgpu::Features::empty()
         } else {
-            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::INDIRECT_FIRST_INSTANCE
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::INDIRECT_FIRST_INSTANCE | wgpu::Features::SUBGROUP
         };
         let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         let mut found = None;
@@ -444,6 +450,7 @@ impl Gpu {
         device.on_uncaptured_error(Arc::new(|_| {}));
         let adapter_info = adapter.get_info();
         let limits = device.limits();
+        let subgroup_sizes = [adapter_info.subgroup_min_size, adapter_info.subgroup_max_size];
         let info = GpuInfo {
             name: adapter_info.name,
             backend: backend_name(adapter_info.backend),
@@ -490,6 +497,8 @@ impl Gpu {
                     .contains(wgpu::DownlevelFlags::SHADER_F16_IN_F32),
             matrices,
             matrices_asked,
+            subgroups: features.contains(wgpu::Features::SUBGROUP),
+            subgroup_sizes,
         };
         OPENED.store(true, Ordering::Release);
         Ok(Gpu {

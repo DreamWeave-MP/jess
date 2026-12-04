@@ -101,8 +101,10 @@ fn every_function_lowers_to_wgsl_naga_accepts() {
         (Function::CountOneBits, vec![cell]),
         (Function::FirstLeadingBit, vec![count]),
     ];
+    // Subgroups work in the compute stage, and subgroups.rs calls them there.
     let called: Vec<Function> = calls.iter().map(|(function, _)| *function).collect();
-    assert_eq!(called, Function::ALL, "every function, in order");
+    let drawn: Vec<Function> = Function::ALL.into_iter().filter(|function| !function.is_subgroup()).collect();
+    assert_eq!(called, drawn, "every function, in order");
 
     let mut total = site.call(Function::Abs, &[count]).unwrap();
     total = scalar(&mut site, total);

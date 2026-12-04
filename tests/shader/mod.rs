@@ -18,6 +18,7 @@ mod outputs;
 mod shared;
 mod statements;
 mod storage;
+mod subgroups;
 mod textures;
 mod validation;
 mod wgsl;

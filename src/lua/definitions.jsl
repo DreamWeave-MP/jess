@@ -1369,6 +1369,8 @@ declare extern type GpuDevice with
     storageBuffers: number,
     storageOffsetAlignment: number,
     workgroups: number,
+    leastSubgroup: number,
+    mostSubgroup: number,
   }
   pipelines: { compiled: number, reused: number }
   timestamps: boolean
@@ -1377,6 +1379,7 @@ declare extern type GpuDevice with
   depthBiasClamp: boolean
   packedHalves: boolean
   matrices: boolean
+  subgroups: boolean
   live: { buffers: number, textures: number, samplers: number, bindGroups: number, pipelines: number }
   made: { buffers: number, textures: number, samplers: number, bindGroups: number, pipelines: number }
   memory: { buffers: number, textures: number }
@@ -1699,6 +1702,12 @@ export type ShaderModule = {
   --- How many bits of an integer are set, and where its highest bit that isn't its sign is.
   countOneBits: (value: ShaderExpr) -> ShaderExpr,
   firstLeadingBit: (value: ShaderExpr) -> ShaderExpr,
+  --- The sum and the largest of a value over the invocations of a subgroup, and the value the
+  --- invocation whose index in it is this one's exclusive-or `mask` holds. Compute only, where the
+  --- whole workgroup is, on a device whose `subgroups` is true.
+  subgroupAdd: (value: ShaderExpr) -> ShaderExpr,
+  subgroupMax: (value: ShaderExpr) -> ShaderExpr,
+  subgroupShuffleXor: (value: ShaderExpr, mask: ShaderExpr) -> ShaderExpr,
   --- `accept` where `condition` holds, else `reject`, two values of one scalar or vector type.
   --- Both are computed.
   select: (condition: ShaderExpr | boolean, accept: ShaderExpr | number, reject: ShaderExpr | number) -> ShaderExpr,
@@ -2515,7 +2524,7 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `backend` | The API wgpu reaches it through: `vulkan`, `metal`, `dx12`, or `gl`. |
 | `kind` | `discrete`, `integrated`, `virtual`, `cpu` (a software adapter), or `other`. |
 | `power` | The adapter `jess.gpu.device` asked for: `low` or `high`. |
-| `limits` | `textureSize`, the widest or tallest 2D texture; `textureLayers`, the most layers an array texture has; `bufferSize`, the largest buffer in bytes; `storageBindingSize`, the most bytes a program binds as one storage buffer; `storageBuffers`, the most storage buffers one stage binds; `storageOffsetAlignment`, what the offset of a bound range is a multiple of; and `workgroups`, the most workgroups a dispatch has on one axis. The device opens with the adapter's own buffer and storage limits, so they vary: a portable script checks `storageBindingSize` before it binds more than 128 MiB and `bufferSize` before it makes a buffer past 256 MiB. A binding or a program over a limit is refused, naming the limit. |
+| `limits` | `textureSize`, the widest or tallest 2D texture; `textureLayers`, the most layers an array texture has; `bufferSize`, the largest buffer in bytes; `storageBindingSize`, the most bytes a program binds as one storage buffer; `storageBuffers`, the most storage buffers one stage binds; `storageOffsetAlignment`, what the offset of a bound range is a multiple of; and `workgroups`, the most workgroups a dispatch has on one axis. `leastSubgroup` and `mostSubgroup` are the fewest and the most invocations the adapter says a subgroup has. The device opens with the adapter's own buffer and storage limits, so they vary: a portable script checks `storageBindingSize` before it binds more than 128 MiB and `bufferSize` before it makes a buffer past 256 MiB. A binding or a program over a limit is refused, naming the limit. |
 | `pipelines` | How many pipelines the device compiled, and how many times `GpuDevice:pipeline` gave back one it already had. |
 | `timestamps` | Whether the device times passes, which a plan made `timed` reports in `GpuPlan:timings`. |
 | `indirectFirstInstance` | Whether an indirect draw may start at an instance other than 0: nearly every Vulkan, Metal, and Direct3D 12 device can, OpenGL can from 4.2 with `ARB_shader_draw_parameters`, and OpenGL ES can't. Where it can't, a pass refuses a draw whose arguments a script wrote to start past instance 0; arguments the GPU wrote (a storage buffer, or a buffer a plan's pass writes) can't be read first, and such a draw is dropped or starts at instance 0, as the driver likes. Binding the instances from `instancesOffset` does the same job on every device. |
@@ -2523,6 +2532,7 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `depthBiasClamp` | Whether a pipeline's [depth bias](#depth-bias) may have a `clamp`: nearly every Vulkan, Metal, and Direct3D 12 device, and no OpenGL one. Where it can't, a pipeline that gives one is refused. |
 | `packedHalves` | Whether a program may call `shader.pack2x16float` and `shader.unpack2x16float`: every device but a Vulkan one on Mesa without 16-bit floats. Where it can't, making a pipeline of a program that does is refused, naming the function. |
 | `matrices` | Whether a program may call `shader.halves` and `shader.matrix`. Only where `jess.gpu.device` was asked for `matrices`, and the adapter multiplies 16×16 matrices of halves into floats. Where it can't, making a pipeline of a program that does is refused. |
+| `subgroups` | Whether a program may work over [subgroups](@/docs/api/shader.md#subgroups): most Vulkan, Metal, and Direct3D 12 devices, and no OpenGL one. Where it can't, making a pipeline of a program that does is refused. |
 | `live` | How many of each the device has alive: made, and not yet let go of. A count that only grows is a leak. |
 | `memory` | How many bytes its live `buffers` and `textures` hold: what was asked of the GPU (every level, layer, slice, and sample of a texture; `depth24Plus` as the four bytes a texel every device gives it), not what a driver spends on it. A plan's targets and buffers count; a window's own images, the buffer a plan's timings are read from, and the staging a read uses don't. |
 | `made` | How many of each the device ever made, let go of or not. A count that grows every frame of a scene that doesn't change is churn: a run of a plan makes nothing the run before it made. |
@@ -3673,6 +3683,7 @@ shader.program {
 | `globalInvocationId` | `compute` | `Vec3u` | The invocation among every one of the dispatch: its workgroup's position times the workgroup size, plus its own within it. |
 | `localInvocationId`, `localInvocationIndex` | `compute` | `Vec3u`, `UInt` | The invocation within its workgroup, and the same as one number, `x` fastest. |
 | `workgroupId`, `numWorkgroups` | `compute` | `Vec3u` | The workgroup among the dispatch's, and how many the dispatch has. |
+| `subgroupSize`, `subgroupInvocationId` | `compute` | `UInt` | How many invocations the [subgroup](#subgroups) has, and which of them this is. |
 
 A program with no attributes at all can still draw: three vertices and `vertexIndex` make a triangle that covers the target, the usual start of a full-screen pass.
 
@@ -4328,6 +4339,40 @@ local total = shader.compute {
 
     shader.when(shader.equal(index, shader.uint(0)), function()
       shader.write(input.pass.totals, input.builtin.workgroupId.x, held[0])
+    end)
+  end,
+}
+
+print(#total.layout.pass.bindings)
+-- 2
+```
+
+## Subgroups
+
+A workgroup runs as subgroups, invocations the device steps together: 32 on most discrete GPUs, more or fewer elsewhere, between the `leastSubgroup` and `mostSubgroup` of the device's `limits`. Where the device's `subgroups` is true, a compute program may pass numbers inside one without shared memory or a barrier:
+
+- **`shader.subgroupAdd(value)`** and **`shader.subgroupMax(value)`** are the sum and the largest of a value over every invocation of the subgroup, per component.
+- **`shader.subgroupShuffleXor(value, mask)`** is the value the invocation whose `subgroupInvocationId` is this one's exclusive-or `mask`, a `UInt`, holds.
+
+`input.builtin.subgroupSize` and `subgroupInvocationId` say how many there are and which this one is. Which invocations of a workgroup share a subgroup is the device's to say: those with neighbouring `localInvocationIndex`es do on every device jess has met, but nothing promises it. Like a barrier, each is refused inside a `shader.when` or `shader.loop` that a value varying across the workgroup decides, since what it gives depends on which invocations reach it. A program that works over subgroups makes a pipeline only on a device whose `subgroups` is true.
+
+```luau
+--!strict
+local shader = require '@jess/shader'
+
+-- The total of each subgroup's numbers, which its first invocation writes.
+local total = shader.compute {
+  workgroupSize = 64,
+  pass = {
+    numbers = shader.storage(shader.float),
+    totals = shader.storage(shader.float, 'readWrite'),
+  },
+  compute = function(input)
+    local builtin = input.builtin
+    local sum = shader.subgroupAdd(input.pass.numbers[builtin.globalInvocationId.x])
+    shader.when(shader.equal(builtin.subgroupInvocationId, shader.uint(0)), function()
+      local first = builtin.globalInvocationId.x / builtin.subgroupSize
+      shader.write(input.pass.totals, first, sum)
     end)
   end,
 }

@@ -352,6 +352,11 @@ impl Gpu {
                 function.name()
             )));
         }
+        if !self.info.subgroups && program.uses_subgroups() {
+            return Err(GpuError::Invalid(
+                "the program works over subgroups, and this device doesn't: it reports subgroups as false".to_owned(),
+            ));
+        }
         if !self.info.matrices && program.multiplies_matrices() {
             return Err(GpuError::Invalid(
                 "the program multiplies matrices, and this device doesn't: it reports matrices as false".to_owned(),

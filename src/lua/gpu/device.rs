@@ -181,7 +181,9 @@ fn memory(this: &LuaGpuDevice, call: &Call<'_>) -> l3i::Result<StackResults> {
 /// `device.limits`: the largest textures, buffers, and dispatches the device takes.
 fn limits(this: &LuaGpuDevice, call: &Call<'_>) -> l3i::Result<StackResults> {
     let info = this.gpu.info();
-    push_table(call, 0, 7, |frame, table| {
+    push_table(call, 0, 9, |frame, table| {
+        table.raw_set_value(frame, "leastSubgroup", &f64::from(info.subgroup_sizes[0]))?;
+        table.raw_set_value(frame, "mostSubgroup", &f64::from(info.subgroup_sizes[1]))?;
         table.raw_set_value(frame, "textureSize", &f64::from(info.max_texture_size))?;
         table.raw_set_value(frame, "textureLayers", &f64::from(info.max_texture_layers))?;
         // Buffer sizes are far below 2^53: a Luau number holds them exactly.
@@ -235,6 +237,9 @@ pub fn describe(d: &mut ExtensionDescriptor) {
         .untyped();
     device
         .getter("matrices", |this: &LuaGpuDevice| this.gpu.info().matrices)
+        .untyped();
+    device
+        .getter("subgroups", |this: &LuaGpuDevice| this.gpu.info().subgroups)
         .untyped();
     device
         .getter("live", |this: &LuaGpuDevice, call: &Call<'_>| counts(call, this.gpu.live()))

@@ -1,6 +1,6 @@
 //! A shader program: its declarations, its expression arena, and what each stage outputs.
 
-use crate::shader::expression::{Expression, ExpressionId, Function, SourceOrigin, VaryingId};
+use crate::shader::expression::{Builtin, Expression, ExpressionId, Function, SourceOrigin, VaryingId};
 use crate::shader::flow::{FactorSource, Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
 use crate::shader::interface::{
     Attribute, AttributeId, Frequency, Resource, ResourceId, StorageBuffer, StorageId, StructDecl, StructId, Uniform,
@@ -61,6 +61,15 @@ impl Program {
                 Some(*function)
             }
             _ => None,
+        })
+    }
+
+    /// Whether it works over subgroups together, which not every device can.
+    pub(crate) fn uses_subgroups(&self) -> bool {
+        self.expressions.iter().any(|expression| match expression {
+            Expression::Call { function, .. } => function.is_subgroup(),
+            Expression::Builtin(builtin) => matches!(builtin, Builtin::SubgroupSize | Builtin::SubgroupInvocationId),
+            _ => false,
         })
     }
 

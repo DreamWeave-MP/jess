@@ -568,11 +568,20 @@ pub enum Function {
     CountOneBits,
     /// Where an integer's highest bit that isn't its sign is, per component.
     FirstLeadingBit,
+    /// The sum of a value over every invocation of the subgroup, per component. Compute stage only,
+    /// where the whole workgroup is.
+    SubgroupAdd,
+    /// The largest of a value over every invocation of the subgroup, per component. Compute stage
+    /// only, where the whole workgroup is.
+    SubgroupMax,
+    /// A value as the invocation of the subgroup whose index there is this one's, exclusive-or a
+    /// `UInt` mask, holds it. Compute stage only, where the whole workgroup is.
+    SubgroupShuffleXor,
 }
 
 impl Function {
     /// Every function, in the order the docs list them.
-    pub const ALL: [Function; 59] = [
+    pub const ALL: [Function; 62] = [
         Function::Min,
         Function::Max,
         Function::Clamp,
@@ -632,6 +641,9 @@ impl Function {
         Function::InsertBits,
         Function::CountOneBits,
         Function::FirstLeadingBit,
+        Function::SubgroupAdd,
+        Function::SubgroupMax,
+        Function::SubgroupShuffleXor,
     ];
 
     /// The function's name, as Luau and errors write it, and WGSL, but for the bitcasts.
@@ -697,6 +709,9 @@ impl Function {
             Function::InsertBits => "insertBits",
             Function::CountOneBits => "countOneBits",
             Function::FirstLeadingBit => "firstLeadingBit",
+            Function::SubgroupAdd => "subgroupAdd",
+            Function::SubgroupMax => "subgroupMax",
+            Function::SubgroupShuffleXor => "subgroupShuffleXor",
         }
     }
 
@@ -714,7 +729,8 @@ impl Function {
             | Function::Distance
             | Function::Reflect
             | Function::Dot4I8Packed
-            | Function::Dot4U8Packed => 2,
+            | Function::Dot4U8Packed
+            | Function::SubgroupShuffleXor => 2,
             Function::Clamp
             | Function::Smoothstep
             | Function::Mix
@@ -730,6 +746,15 @@ impl Function {
     #[must_use]
     pub fn needs_derivatives(self) -> bool {
         matches!(self, Function::Dpdx | Function::Dpdy | Function::Fwidth)
+    }
+
+    /// Whether it works over the invocations of a subgroup together, which not every device can.
+    #[must_use]
+    pub fn is_subgroup(self) -> bool {
+        matches!(
+            self,
+            Function::SubgroupAdd | Function::SubgroupMax | Function::SubgroupShuffleXor
+        )
     }
 }
 
@@ -833,11 +858,15 @@ pub enum Builtin {
     WorkgroupId,
     /// How many workgroups the dispatch has, a `Vec3u`. Compute stage only.
     NumWorkgroups,
+    /// How many invocations a subgroup has, a `UInt`, the same for all of them. Compute stage only.
+    SubgroupSize,
+    /// The invocation's index within its subgroup, a `UInt`. Compute stage only.
+    SubgroupInvocationId,
 }
 
 impl Builtin {
     /// Every built-in value.
-    pub const ALL: [Builtin; 9] = [
+    pub const ALL: [Builtin; 11] = [
         Builtin::VertexIndex,
         Builtin::InstanceIndex,
         Builtin::Position,
@@ -847,6 +876,8 @@ impl Builtin {
         Builtin::LocalInvocationIndex,
         Builtin::WorkgroupId,
         Builtin::NumWorkgroups,
+        Builtin::SubgroupSize,
+        Builtin::SubgroupInvocationId,
     ];
 
     /// Its name, as Luau and errors write it.
@@ -862,6 +893,8 @@ impl Builtin {
             Builtin::LocalInvocationIndex => "localInvocationIndex",
             Builtin::WorkgroupId => "workgroupId",
             Builtin::NumWorkgroups => "numWorkgroups",
+            Builtin::SubgroupSize => "subgroupSize",
+            Builtin::SubgroupInvocationId => "subgroupInvocationId",
         }
     }
 
@@ -869,7 +902,11 @@ impl Builtin {
     #[must_use]
     pub fn ty(self) -> Type {
         match self {
-            Builtin::VertexIndex | Builtin::InstanceIndex | Builtin::LocalInvocationIndex => Type::UInt,
+            Builtin::VertexIndex
+            | Builtin::InstanceIndex
+            | Builtin::LocalInvocationIndex
+            | Builtin::SubgroupSize
+            | Builtin::SubgroupInvocationId => Type::UInt,
             Builtin::Position => Type::Vec4f,
             Builtin::FrontFacing => Type::Bool,
             Builtin::GlobalInvocationId | Builtin::LocalInvocationId | Builtin::WorkgroupId | Builtin::NumWorkgroups => {
