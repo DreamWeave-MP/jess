@@ -402,7 +402,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `attend` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys`, `values` | `spans` | first position |
 | `gather` | `heads`, `sharing`, `dimensions`, `capacity` | `spans` | `output` | first position |
 | `topChunks` | `total`, `count` | `input` | `found` | |
-| `topMerge` | `total`, `count` | `found` | `best` | |
+| `topMerge` | `lists`, `count` | `found` | `best` | |
 
 - `multiply` is a matrix times the row of each position. `packed` is the device's `packedHalves`. With `together` above 1, weights are read once for that
   many positions, and `count` is a buffer that starts with how many positions the run has. A run of
@@ -427,6 +427,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   numbers a head a position; `gather` puts each head's spans together.
 - `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, the
   largest first, the first of equals first, and at most 512 of them. `tensor.kernels.topCandidates` is how many `found` holds.
+  `tensor.kernels.topRounds(total, count)` gives the `lists` of each `topMerge` in turn, each reading
+  what the one before wrote; the last writes the largest of all.
 
 {{ api_symbol(value="@jess/tensor.turns") }}
 

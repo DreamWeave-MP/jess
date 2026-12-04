@@ -597,12 +597,21 @@ local function graph(tools: Tools, options: Options): Graph
         fail(name, `takes one row, and {input.name} is one for each position`)
       end
 
-      local spec = { total = input.columns, count = most }
       local candidates = kernels.topCandidates(input.columns, most) * 2
       local found = plan(`{name} found`, candidates, candidates)
       plan(name, most * 2, most * 2)
+      local spec = { total = input.columns, count = most }
       add(`{name} chunks`, kernels.topChunks(spec), false, { input = input.name, found = found })
-      add(`{name} merge`, kernels.topMerge(spec), false, { found = found, best = name })
+      local rounds = kernels.topRounds(input.columns, most)
+      for round, lists in rounds do
+        local last = round == #rounds
+        local size = if last then 0 else rounds[round + 1] * most * 2
+        local merged = if last then name else plan(`{name} merged {round}`, size, size)
+        local called = if #rounds == 1 then `{name} merge` else `{name} merge {round}`
+        add(called, kernels.topMerge { lists = lists, count = most }, false, { found = found, best = merged })
+        found = merged
+      end
+
       return made(name, most * 2, false)
     end,
     keep = function(_: Graph, value: Value)

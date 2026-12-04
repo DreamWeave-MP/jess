@@ -1396,7 +1396,8 @@ end
 local Least = -3.4e38
 local Nowhere = 0xffffffff
 
-local ChunkSize = 512
+--- The entries a workgroup of `topChunks` or `topMerge` sorts, and its invocations.
+local Sorted, Sorting = 1024, 256
 
 --- The most either finds.
 local MostFound = 512
@@ -1407,155 +1408,156 @@ local function most(kernel: string, count: number)
   end
 end
 
---- The most entries `topMerge` may read: a GPU that is busy too long is reset by its driver.
-local MostMerged = 2 ^ 29
-
 --- Whether `value` can be found at all: a NaN can't, nor what is under an entry of nothing.
 local function counted(value: ShaderExpr): ShaderExpr
   return shader.greaterEqual(value, shader.float(Least))
 end
 
---- The best `count` of each 512 of `total` values, to be merged: `found` holds `count` a chunk, in
---- order. A workgroup takes a chunk, which it holds in the memory it shares, and each value finds
---- its own place, which is how many of its chunk come before it; those that don't count come last,
---- as they are.
+--- An entry of nothing: past every other.
+local function nothing(): ShaderExpr
+  return shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
+end
+
+--- Sorts the entries `held` shares, an index and the bits of its value each, the largest first
+--- and the first of equals first: a bitonic sort, which compares the same places whatever they
+--- hold, so the workgroup takes each step together.
+local function sort(held: ShaderExpr, index: ShaderExpr)
+  local function ahead(one: ShaderExpr, other: ShaderExpr): ShaderExpr
+    return before(shader.bitcastFloat(one.y), one.x, shader.bitcastFloat(other.y), other.x)
+  end
+
+  local size = 2
+  while size <= Sorted do
+    local apart = size // 2
+    while apart >= 1 do
+      shader.barrier()
+      for part = 0, Sorted // 2 // Sorting - 1 do
+        -- The first of a pair is `apart` of every twice as many, and the second `apart` after.
+        local pair = index + uint(part * Sorting)
+        local first = pair / uint(apart) * uint(apart * 2) + pair % uint(apart)
+        local second = first + uint(apart)
+        local one, other = shader.var(held[first]).value, shader.var(held[second]).value
+        -- Runs of `size` go largest first and last by turns, and make one in order at the end.
+        local forward = shader.equal(shader.bitAnd(first, uint(size)), uint(0))
+        local swap = shader.select(forward, ahead(other, one), ahead(one, other))
+        shader.write(held, first, shader.vec2u(shader.select(swap, other.x, one.x), shader.select(swap, other.y, one.y)))
+        shader.write(held, second, shader.vec2u(shader.select(swap, one.x, other.x), shader.select(swap, one.y, other.y)))
+      end
+
+      apart //= 2
+    end
+
+    size *= 2
+  end
+
+  shader.barrier()
+end
+
+--- Writes the first `count` of what `sort` sorted to `output` from `first`.
+local function best(held: ShaderExpr, index: ShaderExpr, count: number, output: ShaderExpr, first: ShaderExpr)
+  for part = 0, math.ceil(count / Sorting) - 1 do
+    local slot = index + uint(part * Sorting)
+    shader.when(shader.less(slot, uint(count)), function()
+      shader.write(output, first + slot, held[slot])
+    end)
+  end
+end
+
+--- The best `count` of each 1024 of `total` values, to be merged: `found` holds `count` a chunk, in
+--- order, and an entry of nothing for each the chunk is short of. A workgroup sorts its chunk in the
+--- memory it shares; what doesn't count comes last, as nothing.
 function kernels.topChunks(spec: { total: number, count: number }): Kernel
   local total, count = spec.total, spec.count
   positive('topChunks', { total = total, count = count })
   most('topChunks', count)
-  local chunks = math.ceil(total / ChunkSize)
-  local each = ChunkSize // Wide
   return compute(
     `topChunks {count} of {total}`,
-    { Wide },
+    { Sorting },
     false,
     { input = shader.float },
     { found = shader.vec2u },
     function(frame)
       local input, index, chunk = frame.pass.input, frame.index, frame.group.y
-      local first = chunk * uint(ChunkSize)
-      local length = shader.min(uint(total) - first, uint(ChunkSize))
-      local held = shader.shared(shader.float, ChunkSize)
-      local mine: { ShaderExpr }, values: { ShaderExpr }, counts: { ShaderExpr } = {}, {}, {}
-      local places: { ShaderVar } = {}
-      for part = 1, each do
-        local at = index + uint((part - 1) * Wide)
-        local value = shader.var(input[first + shader.min(at, length - uint(1))]).value
-        shader.write(held, at, value)
-        mine[part], values[part] = at, value
-        counts[part] = shader.var(shader.logicalAnd(shader.less(at, length), counted(value))).value
-        places[part] = shader.var(uint(0))
+      local first = chunk * uint(Sorted)
+      local held = shader.shared(shader.vec2u, Sorted)
+      for part = 0, Sorted // Sorting - 1 do
+        local at = index + uint(part * Sorting)
+        local place = first + at
+        local value = shader.var(input[shader.min(place, uint(total - 1))]).value
+        local kept = shader.logicalAnd(shader.less(place, uint(total)), counted(value))
+        local entry = shader.vec2u(place, shader.bitcastUint(value))
+        local empty = nothing()
+        shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
       end
 
-      shader.barrier()
-      shader.loop(length, function(other)
-        local otherValue = held[other]
-        local otherCounts = counted(otherValue)
-        for part = 1, each do
-          local value = values[part]
-          local earlier = shader.logicalOr(
-            shader.greater(otherValue, value),
-            shader.logicalAnd(shader.equal(otherValue, value), shader.less(other, mine[part]))
-          )
-          local ahead = shader.select(
-            counts[part],
-            shader.logicalAnd(otherCounts, earlier),
-            shader.logicalOr(otherCounts, shader.less(other, mine[part]))
-          )
-          places[part]:set(places[part].value + shader.select(ahead, uint(1), uint(0)))
-        end
-      end)
-
-      for part = 1, each do
-        -- Past a short chunk's end, each comes after every value there is.
-        local slot = shader.select(shader.less(mine[part], length), places[part].value, mine[part])
-        shader.when(shader.less(slot, uint(count)), function()
-          local nothing = shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
-          local entry = shader.vec2u(first + mine[part], shader.bitcastUint(values[part]))
-          local kept = counts[part]
-          shader.write(
-            frame.pass.found,
-            chunk * uint(count) + slot,
-            shader.vec2u(shader.select(kept, entry.x, nothing.x), shader.select(kept, entry.y, nothing.y))
-          )
-        end)
-      end
+      sort(held, index)
+      best(held, index, count, frame.pass.found, chunk * uint(count))
     end,
-    function() return { 1, chunks } end
+    function() return { 1, math.ceil(total / Sorted) } end
   )
 end
 
---- The best `count` of `total` values, from the best of each chunk: an index and the bits of its
---- value each, in order, and an index of 4294967295 where there are fewer. Each entry finds its own
---- place: how many of each chunk come before it, which a search of a chunk in order says.
-function kernels.topMerge(spec: { total: number, count: number }): Kernel
-  local total, count = spec.total, spec.count
-  positive('topMerge', { total = total, count = count })
+--- The best `count` of each run of `lists` lists of `count` in `found`, from `topChunks` or the merge
+--- before, as many as a workgroup sorts at once: `best` holds `count` for each, in order. One run
+--- holds them all where there are as many as `topRounds` says, and then `best` is the largest of
+--- all, an index and the bits of its value each, and an index of 4294967295 where there are fewer.
+function kernels.topMerge(spec: { lists: number, count: number }): Kernel
+  local lists, count = spec.lists, spec.count
+  positive('topMerge', { lists = lists, count = count })
   most('topMerge', count)
-  local chunks = math.ceil(total / ChunkSize)
-  local candidates = chunks * count
-  local steps = math.ceil(math.log(count + 1, 2))
-  if candidates * chunks * steps > MostMerged then
-    error(`@jess/tensor: topMerge can't find {count} of {total}: that is too much for one pass`)
-  end
-
+  local each = Sorted // count
+  local runs = math.ceil(lists / each)
   return compute(
-    `topMerge {count} of {total}`,
-    { WorkgroupSize },
+    `topMerge {count} of {lists}`,
+    { Sorting },
     false,
     { found = shader.vec2u },
     { best = shader.vec2u },
     function(frame)
-      local found, at = frame.pass.found, frame.id.x
-      shader.when(shader.less(at, uint(candidates)), function()
-        local entry = shader.var(found[at]).value
-        local value = shader.bitcastFloat(entry.y)
-        local mine = at / uint(count)
-        local place = shader.var(at - mine * uint(count))
-        shader.loop(uint(chunks), function(chunk)
-          shader.when(shader.notEqual(chunk, mine), function()
-            -- The entries before `low` come before this one, and none from `high`.
-            local low, high = shader.var(uint(0)), shader.var(uint(count))
-            each(steps, function()
-              shader.when(shader.less(low.value, high.value), function()
-                local middle = shader.var(shader.shiftRight(low.value + high.value, uint(1))).value
-                local other = shader.var(found[chunk * uint(count) + middle]).value
-                local otherValue = shader.bitcastFloat(other.y)
-                -- Of two of nothing, the earlier chunk's: an index of nothing is past every other.
-                local alike = shader.logicalAnd(shader.equal(otherValue, value), shader.equal(other.x, entry.x))
-                local ahead = shader.logicalOr(
-                  before(otherValue, other.x, value, entry.x),
-                  shader.logicalAnd(alike, shader.less(chunk, mine))
-                )
-                shader.when(
-                  ahead,
-                  function() low:set(middle + uint(1)) end,
-                  function() high:set(middle) end
-                )
-              end)
-            end)
-            place:set(place.value + low.value)
-          end)
-        end)
+      local found, index, run = frame.pass.found, frame.index, frame.group.y
+      local first = run * uint(each * count)
+      local length = shader.min(uint(lists * count) - first, uint(each * count))
+      local held = shader.shared(shader.vec2u, Sorted)
+      for part = 0, Sorted // Sorting - 1 do
+        local at = index + uint(part * Sorting)
+        local entry = shader.var(found[first + shader.min(at, length - uint(1))]).value
+        local empty = nothing()
+        local kept = shader.less(at, length)
+        shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
+      end
 
-        shader.when(shader.less(place.value, uint(count)), function()
-          shader.write(frame.pass.best, place.value, entry)
-        end)
-        -- A buffer is whole vectors, so one for an odd count has an entry to spare.
-        local spares = shader.less(uint(count), shader.arrayLength(frame.pass.best))
-        shader.when(shader.logicalAnd(shader.equal(at, uint(0)), spares), function()
-          local spare = shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
-          shader.write(frame.pass.best, uint(count), spare)
-        end)
+      sort(held, index)
+      best(held, index, count, frame.pass.best, run * uint(count))
+      -- A buffer is whole vectors, so one for an odd count has an entry to spare.
+      local spares = shader.less(uint(runs * count), shader.arrayLength(frame.pass.best))
+      local starts = shader.logicalAnd(shader.equal(index, uint(0)), shader.equal(run, uint(0)))
+      shader.when(shader.logicalAnd(starts, spares), function()
+        shader.write(frame.pass.best, uint(runs * count), nothing())
       end)
     end,
-    function() return { groups(candidates) } end
+    function() return { 1, runs } end
   )
 end
 
 --- How many entries `topChunks` writes.
 function kernels.topCandidates(total: number, count: number): number
-  return math.ceil(total / ChunkSize) * count
+  return math.ceil(total / Sorted) * count
+end
+
+--- The `lists` of each `topMerge` that finds the best `count` of `total` values, in order: each
+--- takes as many lists as the one before wrote, and the last writes one.
+function kernels.topRounds(total: number, count: number): { number }
+  positive('topRounds', { total = total, count = count })
+  most('topRounds', count)
+  local each = Sorted // count
+  local lists = math.ceil(total / Sorted)
+  local rounds = { lists }
+  while lists > each do
+    lists = math.ceil(lists / each)
+    table.insert(rounds, lists)
+  end
+
+  return rounds
 end
 
 return table.freeze(kernels)
