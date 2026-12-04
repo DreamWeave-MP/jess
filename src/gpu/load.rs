@@ -296,6 +296,10 @@ impl Worker {
         })));
         let _inside = inside_driver();
         drop(job);
+        // Each waiting load may hold the last of its buffer too.
+        while let Ok(waiting) = waiting.try_recv() {
+            drop(waiting);
+        }
         drop(self);
     }
 
