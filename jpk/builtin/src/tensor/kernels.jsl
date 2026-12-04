@@ -1246,6 +1246,9 @@ function kernels.attend(spec: Attention): Kernel
       -- Each head's scores, then probabilities, a run of the span's rows each; and their largest
       -- and sums, halved in place.
       local chances, folded = shader.shared(shader.float, entries), shader.shared(shader.float, entries)
+      -- The span's keys, a row a fourth longer than its parts so that rows fall in other banks.
+      local stride = width + 1
+      local tile = shader.shared(shader.vec4, Span * stride)
       local function everyEntry(body: (entry: ShaderExpr, head: ShaderExpr, row: ShaderExpr) -> ())
         each(math.ceil(entries / size), function(round)
           local entry = round * uint(size) + index
@@ -1277,13 +1280,31 @@ function kernels.attend(spec: Attention): Kernel
         shader.barrier()
       end
 
+      -- Neighbouring invocations read neighbouring parts of a row. A row past what the position sees
+      -- reads the last it sees, and counts for nothing.
+      each(math.ceil(Span * width / size), function(round)
+        local item = round * uint(size) + index
+        local function load()
+          local row, part = item / uint(width), item % uint(width)
+          local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
+          shader.write(tile, row * uint(stride) + part, keys[key + part])
+        end
+
+        if Span * width % size == 0 then
+          load()
+          return
+        end
+
+        shader.when(shader.less(item, uint(Span * width)), load)
+      end)
+
+      shader.barrier()
       everyEntry(function(entry, head, row)
         local seen = shader.less(start + row, count)
-        -- A row past what the position sees reads the last it sees, and counts for nothing.
-        local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
+        local key = row * uint(stride)
         local asked = (first + head) * uint(width)
         local sum = shader.var(0)
-        each(width, function(part) sum:set(sum.value + shader.dot(query[asked + part], keys[key + part])) end)
+        each(width, function(part) sum:set(sum.value + shader.dot(query[asked + part], tile[key + part])) end)
         local score = shader.select(seen, sum.value * (1 / math.sqrt(dimensions)), Unseen)
         shader.write(chances, entry, score)
         shader.write(folded, entry, score)
