@@ -134,6 +134,8 @@ type Pass = {
   at: GpuBuffer?,
   --- The bytes of weights it reads, for cutting a run into parts that take about as long.
   cost: number,
+  --- In a run of one, an earlier pass does what it does.
+  joined: boolean?,
 }
 
 -- The fewest positions a run has room for before a device's own matrices multiply them.
@@ -296,10 +298,12 @@ local function graph(tools: Tools, options: Options): Graph
   end
 
   --- A uniform that says the same every run.
-  local function place(word: number, first: number): GpuBuffer
+  local function place(word: number, first: number, third: number?, fourth: number?): GpuBuffer
     local numbers = buffer.create(16)
     buffer.writeu32(numbers, 0, word)
     buffer.writeu32(numbers, 4, first)
+    buffer.writeu32(numbers, 8, third or 0)
+    buffer.writeu32(numbers, 12, fourth or 0)
     local where = device:buffer(16, 'uniform')
     where:write(0, numbers)
     return where
@@ -349,6 +353,39 @@ local function graph(tools: Tools, options: Options): Graph
     add(called, kernel, true, { input = input.name, output = called })
     halved[input.name] = called
     return called
+  end
+
+  --- The multiplies of one input, one after another, that a run of one makes in a single pass: the
+  --- pass that makes them all, the last of them, the matrices, and where each one's words start.
+  local joining: { input: string, leader: Pass, final: Pass, parts: { kernels.Joined }, words: { number } }? =
+    nil
+
+  --- Joins the pass a multiply just added, of all of a matrix's rows from `word` of its window, to
+  --- those of the same input before it, where a run of one can make them all in one pass.
+  local function join(input: Value, matrix: Weights, word: number, phase: number)
+    local pass = passes[#passes]
+    local part: kernels.Joined = { format = matrix.format, rows = matrix.shape[1], phase = phase }
+    local last = joining
+    if last and last.input == input.name and passes[#passes - 1] == last.final then
+      local parts = table.clone(last.parts)
+      table.insert(parts, part)
+      local spec = { parts = parts, columns = input.columns, packed = device.packedHalves, subgroup = tools.subgroup }
+      if kernels.joins(spec) then
+        local number, leader = #parts, last.leader
+        local words = table.clone(last.words)
+        words[number] = word
+        leader.bindings[`weights{number}`] = pass.bindings.weights
+        leader.bindings[`output{number}`] = pass.bindings.output
+        leader.writes[`output{number}`] = true
+        leader.at = place(words[1], 0, words[2], words[3])
+        leader.single = kernels.multiplies(spec)
+        pass.joined = true
+        joining = { input = input.name, leader = leader, final = pass, parts = parts, words = words }
+        return
+      end
+    end
+
+    joining = { input = input.name, leader = pass, final = pass, parts = { part }, words = { word } }
   end
 
   --- A pass for each window of a matrix.
@@ -411,7 +448,9 @@ local function graph(tools: Tools, options: Options): Graph
       plan(name, room(input) * rows, rows)
       -- What holds less than that at once would only ever leave positions over.
       local together = math.min(formats.of(matrix.format).together, room(input))
+      local windows: { Window } = {}
       through(name, matrix, input.each, function(window)
+        table.insert(windows, window)
         local function kernel(size: number): kernels.Kernel
           return kernels.multiply {
             format = matrix.format,
@@ -462,6 +501,12 @@ local function graph(tools: Tools, options: Options): Graph
         bindings.count = runCount
         return kernel(together), bindings, kernel(1)
       end)
+
+      -- Only a whole matrix, of a run of one whose kernel is its own, joins others.
+      local window = windows[1]
+      if #windows == 1 and window.first == 0 and not added and input.each and passes[#passes].single then
+        join(input, matrix, window.word, window.phase)
+      end
 
       return made(name, rows, input.each)
     end,
@@ -738,6 +783,10 @@ local function graph(tools: Tools, options: Options): Graph
         for _, part in if alone then steps else sliced do
           local first, last = {}, {}
           for index, pass in part do
+            if alone and pass.joined then
+              continue
+            end
+
             for _, given in pass.bindings do
               if type(given) ~= 'string' then
                 continue
@@ -836,6 +885,10 @@ local function graph(tools: Tools, options: Options): Graph
           local described: { GpuPlanPass } = {}
           local used: { [string]: boolean } = {}
           for _, pass in part do
+            if alone and pass.joined then
+              continue
+            end
+
             table.insert(described, describe(pass, alone, written))
             for _, given in pass.bindings do
               if type(given) == 'string' then

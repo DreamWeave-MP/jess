@@ -153,6 +153,14 @@ local Shapes: { Shape } = {
 
 local function described(shape: Shape): string return `{shape.format} {shape.rows}×{shape.columns}` end
 
+-- The matrices one pass multiplies. Each starts at a word of its window of its own, the first past
+-- half a word.
+local Joined = {
+  { format = 'q4_K', rows = 40, start = 6 },
+  { format = 'q6_K', rows = 9, start = 8 },
+  { format = 'f32', rows = 17, start = 12 },
+}
+
 --- The byte offsets a tensor of `format` may start at, word and half-word.
 local function starts(format: string): { number }
   return if format == 'f32' then { 0, 4 } else { 0, 2, 4, 6 }
@@ -423,6 +431,47 @@ suite.describe('@jess/tensor on a GPU', function()
     local found = read(output, 4)
     expect(found[1] ~= found[1]).toBe(true)
     expect({ found[2], found[3], found[4] }).toEqual({ 0, 3, 0 })
+  end)
+
+  suite.it('multiplies several matrices by one position in one pass', function()
+    local columns = 256
+    local input = random(columns, 1)
+    local parts: { tensor.Joined } = {}
+    local bindings: { [string]: tensor.Bindable } = { input = held(input) }
+    local words: { number } = {}
+    local checks: { { expected: { number }, sizes: { number }, output: tensor.Tensor } } = {}
+    for number, joined in Joined do
+      local bytes = weights(joined.format, joined.rows * columns, joined.start)
+      local expected, sizes = oracle.multiply(joined.format, bytes, joined.start, joined.rows, columns, input)
+      local matrix = tensor.view(loaded(bytes), joined.start, joined.format, { joined.rows, columns })
+      local window = tensor.windows(device, matrix)[1]
+      local suffix = if number == 1 then '' else tostring(number)
+      local output = held(nil, joined.rows)
+      bindings[`weights{suffix}`], bindings[`output{suffix}`] = window.range, output
+      parts[number] = { format = joined.format, rows = joined.rows, phase = window.phase }
+      words[number] = window.word
+      checks[number] = { expected = expected, sizes = sizes, output = output }
+    end
+
+    local spec = { parts = parts, columns = columns, packed = device.packedHalves, subgroup = engine.subgroup }
+    expect(tensor.kernels.joins(spec)).toBe(true)
+    local bound = engine:bind(tensor.kernels.multiplies(spec), bindings)
+    bound:at { words[1], 0, words[2], words[3] }
+    bound:run(1)
+    for number, check in checks do
+      within(`part {number}`, read(check.output, #check.expected), check.expected, function(index)
+        return (columns + 8) * Unit * check.sizes[index]
+      end)
+    end
+  end)
+
+  suite.it('joins no more matrices than it has bindings for', function()
+    local part: tensor.Joined = { format = 'q4_K', rows = 8, phase = 0 }
+    expect(tensor.kernels.joins { parts = { part, part, part }, columns = 256 }).toBe(true)
+    expect(tensor.kernels.joins { parts = { part, part, part, part }, columns = 256 }).toBe(false)
+    expect(function() tensor.kernels.multiplies { parts = {}, columns = 256, packed = false } end).toThrow(
+      "@jess/tensor: these 0 matrices can't be multiplied in one pass"
+    )
   end)
 
   for _, columns in { 1, 3, 4, 63, 64, 100 } do

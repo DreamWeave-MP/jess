@@ -11,6 +11,7 @@ local kernels = require '@self/kernels'
 export type Kernel = kernels.Kernel
 export type Step = kernels.Step
 export type Attention = kernels.Attention
+export type Joined = kernels.Joined
 export type Graph = makeGraph.Graph
 export type Model = makeGraph.Model
 export type Value = makeGraph.Value
@@ -423,6 +424,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
 | `halves` | `columns` | `input` | `output` | |
 | `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
+| `multiplies` | `parts`, `columns`, `packed`, `subgroup` | `input`, `weights`, `weights2`, `weights3` | `output`, `output2`, `output3` | first words of parts 1, 2 (`z`), and 3 (`w`) |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps` | `input1` and on | `output` | |
 | `norm` | `columns`, `epsilon`, `center`, `subgroup` | `input`, `weight`, `bias` | `output` | |
@@ -485,6 +487,8 @@ as many columns as the product, a row for each of `input`'s.
 A graph has room for `positions` a run and takes any number up to that, and a run makes nothing once
 there has been one like it. A matrix is multiplied by several positions at once, which is slower for
 one, so a run of one position has plans of its own, `model.single`, over the same kept buffers.
+Its multiplies of one input, one after another, are one pass there, where each whole matrix fits a
+binding and `tensor.kernels.joins` says they can be: one multiply needn't end before the next starts.
 Every index is a whole number below the rows of what it is looked up in: a run of any other is refused.
 A graph compiles once. `limits` bounds what a graph from a file may ask for, and one past it is refused as it is built.
 `bytes` counts what its plans hold at once: what is kept, and the values a run makes from the first pass
