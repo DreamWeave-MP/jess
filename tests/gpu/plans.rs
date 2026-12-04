@@ -286,7 +286,7 @@ fn a_plan_draws_tests_depth_samples_and_reads_back() {
         return;
     };
     let scene = scene(&gpu);
-    let plan = gpu.plan(&scene.graph, scene.work.clone(), VIEWPORT).unwrap();
+    let plan = gpu.timed_plan(&scene.graph, scene.work.clone(), VIEWPORT).unwrap();
     assert_eq!(plan.order(), ["opaque", "overlay", "present", "readBack"], "debug is culled");
     assert_eq!(plan.allocations(), 2, "the color target and the depth target");
 
@@ -296,7 +296,11 @@ fn a_plan_draws_tests_depth_samples_and_reads_back() {
     assert_eq!(copied(&pixels, 2, 8), [0, 153, 0, 255]);
     assert_eq!(copied(&pixels, SIZE - 2, 8), [153, 0, 0, 255]);
 
-    // Each drawing pass is timed where the device can; a copy never is.
+    // Each drawing pass of a timed plan is timed where the device can; a copy never is, and nothing of
+    // a plan not asked to be.
+    let untimed = gpu.plan(&scene.graph, scene.work.clone(), VIEWPORT).unwrap();
+    run_scene(&gpu, &untimed, &scene.sets);
+    assert!(gpu.timings(&untimed).unwrap().is_none());
     let timings = gpu.timings(&plan).unwrap();
     if gpu.info().timestamps {
         let timings = timings.expect("a device with timestamps times its plans");

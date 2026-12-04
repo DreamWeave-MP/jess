@@ -477,6 +477,7 @@ impl Plan {
             self.work.clone(),
             Some(viewport),
             Some(Arc::clone(&self.controls)),
+            self.timing.is_some(),
         )?;
         for (position, planned) in plan.passes.iter().enumerate() {
             if let PlannedWork::Copy(copy) = &planned.work {
@@ -809,16 +810,33 @@ impl Gpu {
     /// its pass doesn't use as its declaration does, or that doesn't fit its pipeline; a resource
     /// the device can't allocate.
     pub fn plan(&self, graph: &RenderGraph, work: Vec<Work>, viewport: impl Into<Option<Extent>>) -> Result<Plan, GpuError> {
-        self.plan_with(graph, work, viewport.into(), None)
+        self.plan_with(graph, work, viewport.into(), None, false)
     }
 
-    /// A plan of `graph` with `controls`, a plan's it was resized from, or new ones.
+    /// A plan as [`Gpu::plan`] makes one, that times each of its passes on a device that times passes,
+    /// for [`Gpu::timings`]. Each pass is recorded apart to be timed, where an untimed plan records the
+    /// dispatches it makes one after another together, at less cost to the CPU.
+    ///
+    /// # Errors
+    ///
+    /// What [`Gpu::plan`] refuses.
+    pub fn timed_plan(
+        &self,
+        graph: &RenderGraph,
+        work: Vec<Work>,
+        viewport: impl Into<Option<Extent>>,
+    ) -> Result<Plan, GpuError> {
+        self.plan_with(graph, work, viewport.into(), None, true)
+    }
+
+    /// A plan of `graph` with `controls`, a plan's it was resized from, or new ones, timed if `timed`.
     fn plan_with(
         &self,
         graph: &RenderGraph,
         work: Vec<Work>,
         viewport: Option<Extent>,
         controls: Option<Arc<Controls>>,
+        timed: bool,
     ) -> Result<Plan, GpuError> {
         if viewport.is_none() {
             check_unsized(graph)?;
@@ -855,7 +873,7 @@ impl Gpu {
                 sources,
             });
         }
-        let timing = self.timing(&passes)?;
+        let timing = if timed { self.timing(&passes)? } else { None };
         let controls = controls.unwrap_or_else(|| {
             Arc::new(Controls {
                 enabled: passes.iter().map(|_| AtomicBool::new(true)).collect(),
@@ -914,8 +932,8 @@ impl Gpu {
         .map(Some)
     }
 
-    /// How long each pass of `plan`'s last run took on the GPU, in the order they ran; `None` on a
-    /// device that doesn't time passes. A plan that hasn't run reports zeros. Reading them waits
+    /// How long each pass of `plan`'s last run took on the GPU, in the order they ran; `None` for a
+    /// plan not made by [`Gpu::timed_plan`], or on a device that doesn't time passes. A plan that hasn't run reports zeros. Reading them waits
     /// for that run to finish.
     ///
     /// # Errors
@@ -1230,13 +1248,30 @@ impl Gpu {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            for (&position, recording) in running.iter().zip(&recorded) {
-                let planned = &plan.passes[position];
+            // An untimed plan records dispatches that come one after another in one compute pass, which
+            // costs the CPU a fraction of a pass each.
+            let pass_at = |next: usize| &graph.passes()[plan.passes[running[next]].index];
+            let mut next = 0;
+            while next < running.len() {
+                let position = running[next];
+                let pass = pass_at(next);
+                if plan.timing.is_none() && shared_dispatch(&recorded[next], pass).is_some() {
+                    let mut merged = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    while let Some((pipeline, groups, workgroups)) = recorded
+                        .get(next)
+                        .and_then(|recording| shared_dispatch(recording, pass_at(next)))
+                    {
+                        compute::dispatch(&mut merged, pipeline, groups, workgroups);
+                        next += 1;
+                    }
+                    continue;
+                }
                 let timed = plan
                     .timing
                     .as_ref()
                     .and_then(|timing| timing.first[position].map(|first| (&*timing.set, first)));
-                recording.encode(&mut encoder, &graph.passes()[planned.index], &live, timed);
+                recorded[next].encode(&mut encoder, pass, &live, timed);
+                next += 1;
             }
             if let Some(timing) = &plan.timing {
                 encoder.resolve_query_set(&timing.set, 0..timing.count, &timing.resolve, 0);
@@ -1522,6 +1557,23 @@ impl Recording<'_> {
     }
 }
 
+/// What a dispatch records: its pipeline, its bind groups, and its workgroups.
+type Dispatch<'a> = (&'a ComputePipeline, [Option<&'a BindGroup>; 3], [u32; 3]);
+
+/// The dispatch `recording` of `pass` makes, where it can share a compute pass with those beside
+/// it: one that clears what it writes first can't, the clear being recorded outside any pass.
+fn shared_dispatch<'a>(recording: &Recording<'a>, pass: &Pass) -> Option<Dispatch<'a>> {
+    let Recording::Compute {
+        pipeline,
+        groups,
+        workgroups,
+    } = recording
+    else {
+        return None;
+    };
+    let clears = pass.outputs.iter().any(|output| matches!(output.load, LoadOp::Clear(_)));
+    (!clears).then_some((*pipeline, *groups, *workgroups))
+}
 /// `mutex`'s value: a plan's state stays whole whatever panicked holding it.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

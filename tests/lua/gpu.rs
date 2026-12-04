@@ -1476,6 +1476,7 @@ const FRAME_PLAN: &str = r"
             end
 
             local plan = device:plan({
+              timed = true,
               name = 'scene',
               viewport = { width = 16, height = 16 },
               targets = {

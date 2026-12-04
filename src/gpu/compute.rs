@@ -172,6 +172,17 @@ pub fn encode(
             end_of_pass_write_index: Some(first + 1),
         }),
     });
+    dispatch(&mut pass, pipeline, groups, workgroups);
+}
+
+/// Records a dispatch whose groups and workgroups were checked into `pass`, beside whatever else it
+/// holds: wgpu keeps what each dispatch uses apart, and puts a barrier between two that need one.
+pub fn dispatch(
+    pass: &mut wgpu::ComputePass<'_>,
+    pipeline: &ComputePipeline,
+    groups: [Option<&BindGroup>; 3],
+    workgroups: [u32; 3],
+) {
     pass.set_pipeline(&pipeline.raw);
     for (group, bound) in (0..).zip(groups) {
         if let Some(bound) = bound {

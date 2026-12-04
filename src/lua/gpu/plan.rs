@@ -47,7 +47,7 @@ impl LuaGpuPlan {
 
 const FUNCTION: &str = "GpuDevice:plan";
 
-const PLAN_KEYS: [&str; 5] = ["buffers", "name", "passes", "targets", "viewport"];
+const PLAN_KEYS: [&str; 6] = ["buffers", "name", "passes", "targets", "timed", "viewport"];
 
 const TARGET_KEYS: [&str; 10] = [
     "format", "height", "imported", "kept", "layers", "mips", "name", "samples", "scale", "width",
@@ -708,14 +708,15 @@ fn copy_pass(frame: &Frame<'_>, graph: &RenderGraph, fields: &TableView<'_>, pas
         .region(CopyRegion { from, to, size: amount }))
 }
 
-/// `device:plan { name, viewport, targets, buffers, passes }`.
+/// `device:plan { name, viewport, targets, buffers, passes, timed }`.
 fn plan(this: &LuaGpuDevice, call: &Call<'_>, desc: ValueView<'_>) -> l3i::Result<Owned<LuaGpuPlan>> {
     if !desc.is_table() {
         return Err(error(format!("{FUNCTION} takes a table, not {}", kind(desc))));
     }
     let site = crate::lua::shader::call_site(call);
-    let (graph, work, viewport) = call.with_frame(|frame| {
+    let (graph, work, viewport, timed) = call.with_frame(|frame| {
         let fields = options(frame, FUNCTION, "the plan", desc, &PLAN_KEYS)?;
+        let timed = flag(frame, FUNCTION, &fields, "timed", false)?;
         let name = text(frame, "the plan", &fields, "name")?.unwrap_or_else(|| "plan".to_owned());
         let viewport = fields.raw_get(frame, "viewport")?;
         let viewport = if viewport.is_nil() {
@@ -734,12 +735,14 @@ fn plan(this: &LuaGpuDevice, call: &Call<'_>, desc: ValueView<'_>) -> l3i::Resul
             work.push(done);
             Ok(())
         })?;
-        Ok((graph, work, viewport))
+        Ok((graph, work, viewport, timed))
     })?;
-    let plan = this
-        .gpu
-        .plan(&graph, work, viewport)
-        .map_err(|problem| gpu_error(FUNCTION, &problem))?;
+    let plan = if timed {
+        this.gpu.timed_plan(&graph, work, viewport)
+    } else {
+        this.gpu.plan(&graph, work, viewport)
+    };
+    let plan = plan.map_err(|problem| gpu_error(FUNCTION, &problem))?;
     Ok(Owned(LuaGpuPlan {
         gpu: this.gpu.clone(),
         sets: this.sets.clone(),

@@ -1119,13 +1119,14 @@ export type GpuCopyRegion = {
 }
 
 --- What `GpuDevice:plan` compiles: a render graph's targets, buffers, and passes, for a viewport
---- if anything in it is sized by one.
+--- if anything in it is sized by one, timing each pass if `timed`.
 export type GpuPlanDesc = {
   name: string?,
   viewport: { width: number, height: number }?,
   targets: { GpuPlanTarget }?,
   buffers: { GpuPlanBuffer }?,
   passes: { GpuPlanPass },
+  timed: boolean?,
 }
 
 --- A render graph compiled for its device and a viewport: the passes that run, in `order`, and the
@@ -1133,7 +1134,7 @@ export type GpuPlanDesc = {
 --- every pass once, in one submission, with a texture or buffer for each imported one by name,
 --- drawing from `sets` or the device's own; `resized` is the same plan for another viewport,
 --- `dump` the compiled graph, `stats` what each pass of the last run drew, and `timings` how long
---- each took on the GPU, on a device with `timestamps`. `setEnabled` leaves passes out of later runs or puts them back,
+--- each took on the GPU, for a plan made `timed` on a device with `timestamps`. `setEnabled` leaves passes out of later runs or puts them back,
 --- `setRegion` changes what a copy pass copies, and `setWorkgroups` how much a compute pass runs, in
 --- this plan and every plan resized from it.
 --- `read` and `readLater` read a kept target or buffer as the last run left it, and `bytes` and
@@ -2504,7 +2505,7 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `power` | The adapter `jess.gpu.device` asked for: `low` or `high`. |
 | `limits` | `textureSize`, the widest or tallest 2D texture; `textureLayers`, the most layers an array texture has; `bufferSize`, the largest buffer in bytes; `storageBindingSize`, the most bytes a program binds as one storage buffer; `storageBuffers`, the most storage buffers one stage binds; `storageOffsetAlignment`, what the offset of a bound range is a multiple of; and `workgroups`, the most workgroups a dispatch has on one axis. The device opens with the adapter's own buffer and storage limits, so they vary: a portable script checks `storageBindingSize` before it binds more than 128 MiB and `bufferSize` before it makes a buffer past 256 MiB. A binding or a program over a limit is refused, naming the limit. |
 | `pipelines` | How many pipelines the device compiled, and how many times `GpuDevice:pipeline` gave back one it already had. |
-| `timestamps` | Whether the device times passes, which `GpuPlan:timings` reports. |
+| `timestamps` | Whether the device times passes, which a plan made `timed` reports in `GpuPlan:timings`. |
 | `indirectFirstInstance` | Whether an indirect draw may start at an instance other than 0: nearly every Vulkan, Metal, and Direct3D 12 device can, OpenGL can from 4.2 with `ARB_shader_draw_parameters`, and OpenGL ES can't. Where it can't, a pass refuses a draw whose arguments a script wrote to start past instance 0; arguments the GPU wrote (a storage buffer, or a buffer a plan's pass writes) can't be read first, and such a draw is dropped or starts at instance 0, as the driver likes. Binding the instances from `instancesOffset` does the same job on every device. |
 | `baseVertex` | Whether an indexed draw may give a `baseVertex`: everything but OpenGL ES before 3.2. Where it can't, a draw that gives one is refused. |
 | `depthBiasClamp` | Whether a pipeline's [depth bias](#depth-bias) may have a `clamp`: nearly every Vulkan, Metal, and Direct3D 12 device, and no OpenGL one. Where it can't, a pipeline that gives one is refused. |
@@ -3072,6 +3073,7 @@ Compiles a [render graph](@/docs/contributing/render-graph.md) for the device: t
 | `targets` | `{ name, format, scale \| width and height, mips, layers, samples, imported, kept }`: a color or depth target the viewport's size times `scale` (1 by default), or a fixed size, of `mips` levels and `layers` layers (1 of each by default) and `samples` samples a texel (1, or 4 for a multisampled target of one level and one layer). An `imported` one is given to each run, a window's backbuffer, say; a `kept` one is the plan's from run to run (below). |
 | `buffers` | `{ name, size \| image and scale, imported, kept }`: `size` bytes, a multiple of 4, or room for all of an `image` target of that format at the viewport's size times `scale` (1 by default), each row padded as a copy lays it out, so a copy of a whole target fits it at any viewport. |
 | `passes` | What runs: below. |
+| `timed` | Whether runs time each pass, for `timings`, on a device with `timestamps`. A timed pass is recorded apart, where an untimed plan records the compute passes that run one after another together, which costs the CPU a fraction as much. Off unless asked. |
 
 Every pass has a `name` and a `kind`, and may name an `owner`: whoever declared it, a package or a subsystem, for profilers and graph inspectors to attribute it to. It is the plan's `name` unless the pass says otherwise, and never empty. What a pass reads and writes depends on the kind:
 
@@ -3116,7 +3118,7 @@ Mistakes in the description name the pass: `GpuDevice:plan: pass present uses no
 | `setWorkgroups(pass, workgroups)` | Changes how many workgroups a compute pass runs from the next run on: a count, or one to three of them, from 1 to the device's `workgroups` limit on each axis. It is checked now, and applied at the next commit. |
 | `resized(width, height)` | The same plan for another viewport, its targets made again at the new size. A plan with no viewport has no other size, and refuses. It shares the passes left out, the regions, and the workgroups with the plan it was resized from, both ways, as the plan a window shows does. |
 | `dump()` | The compiled graph: the passes in order, where each was declared (the `device:plan` call: a pass is a table, with no place of its own), what each reads and writes, what was culled, every target's lifetime, and what shares memory. |
-| `timings()` | How long each pass of the last run took on the GPU, in milliseconds, in the order they ran; a copy pass has no `ms`. `nil` on a device without `timestamps`. Asking waits for that run to finish, so ask once in a while, not every frame. |
+| `timings()` | How long each pass of the last run took on the GPU, in milliseconds, in the order they ran; a copy pass has no `ms`. `nil` for a plan not made `timed`, or on a device without `timestamps`. Asking waits for that run to finish, so ask once in a while, not every frame. |
 | `stats()` | What each pass of the last run gave the GPU to draw, in the order they ran: `{ pass, ran, draws, indirect, instances, vertices, primitives }`. `ran` is false for a pass the run left out, whose counts are all zero. `draws` are the draws that drew something; `indirect` ones are counted apart, since their counts are the GPU's; `vertices` is each draw's count (of vertices, or of indices) times its instances, and `primitives` the triangles, lines, or points that makes, which is the most a strip drawn through indices can be. Reading them costs nothing: they are counted as the run records. A run refused before it records anything leaves the counts of the run before it. |
 
 `tostring(plan)` is `GpuPlan(name, 4 of 5 passes, 640×480)`.
