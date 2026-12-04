@@ -435,7 +435,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
 {{ api_symbol(value="@jess/tensor.Graph") }}
 
 `engine:graph` starts a graph: nodes with static shapes, checked as they are added, whose errors name
-the node. `compile` makes a [`GpuPlan`](@/docs/api/gpu.md) of it, a compute pass a kernel, so a
+the node. A node's name is its own: a graph refuses another node of it, and one named `<name> halves`
+beside a node called `<name>`, which a device with matrices may hold as halves under that name. `compile` makes a [`GpuPlan`](@/docs/api/gpu.md) of it, a compute pass a kernel, so a
 forward pass is one submission and `model.plans[1]:timings()` names every kernel. Weights stay the
 buffers they are. Activations are the plan's, and share memory; what `keep` names, and the keys and
 values of each attention, stay from run to run.

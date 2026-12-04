@@ -162,6 +162,7 @@ local function graph(tools: Tools, options: Options): Graph
   local caches: { [string]: boolean } = {}
   -- The values that are held as halves too.
   local halved: { [string]: string } = {}
+  local isHalves: { [string]: boolean } = {}
   local nodes, bytes = 0, 0
   -- The rows of the smallest matrix an index is looked up in.
   local rowsLeast = math.huge
@@ -184,10 +185,19 @@ local function graph(tools: Tools, options: Options): Graph
   end
 
   --- A buffer of `numbers` floats: of `one` of them in a run of one position.
-  local function plan(name: string, numbers: number, one: number, kept: boolean?): string
+  local function plan(name: string, numbers: number, one: number, kept: boolean?, halves: boolean?): string
     if buffers[name] then
       fail(name, 'another node has its name, or a buffer named after one')
     end
+
+    -- A device with matrices holds some values as halves too, named after them: a name that would
+    -- be one is refused on every device, so a graph that compiles on one compiles on all.
+    local of = if string.sub(name, -7) == ' halves' then string.sub(name, 1, -8) else nil
+    if not halves and (buffers[`{name} halves`] or (of and buffers[of] and not isHalves[of])) then
+      fail(name, 'a value\'s halves may have its name')
+    end
+
+    isHalves[name] = halves or nil
 
     local size = math.ceil(numbers / 4) * 16
     least[name] = math.ceil(one / 4) * 16
@@ -314,7 +324,7 @@ local function graph(tools: Tools, options: Options): Graph
     end
 
     local called = `{input.name} halves`
-    plan(called, room(input) * input.columns / 2, input.columns / 2)
+    plan(called, room(input) * input.columns / 2, input.columns / 2, nil, true)
     local kernel = kernels.halves { columns = input.columns }
     add(called, kernel, true, { input = input.name, output = called })
     halved[input.name] = called

@@ -457,6 +457,15 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       made:lookup('embedding', given.embedding.tensor)
     end).toThrow('bad\'s embedding: another node has its name')
 
+    -- The name a value's halves have on a device with matrices is refused on every device.
+    for _, names in { { 'embedding', 'embedding halves' }, { 'embedding halves', 'embedding' } } do
+      expect(function()
+        local made = graph()
+        made:lookup(names[1], given.embedding.tensor)
+        made:lookup(names[2], given.embedding.tensor)
+      end).toThrow(`bad's {names[2]}: a value's halves may have its name`)
+    end
+
     expect(function()
       local made = graph()
       made:norm('norm', made:lookup('embedding', given.embedding.tensor), given.embedding.tensor, 1e-5)
