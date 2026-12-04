@@ -270,6 +270,19 @@ fn multiplies_matrices(adapter: &wgpu::Adapter) -> bool {
         })
 }
 
+/// Whether this process has opened a device.
+static OPENED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process has opened a device.
+///
+/// One that leaves its objects to the process's exit frees them first if it has: a driver may still
+/// be at work on threads of its own, and a process that exits with a device alive takes the driver
+/// down under them (NVIDIA's compiler crashes).
+#[must_use]
+pub fn opened() -> bool {
+    OPENED.load(Ordering::Acquire)
+}
+
 /// One adapter and the device opened on it.
 pub struct Gpu {
     /// The process-wide instance the adapter was found through, which surfaces are made on.
@@ -478,6 +491,7 @@ impl Gpu {
             matrices,
             matrices_asked,
         };
+        OPENED.store(true, Ordering::Release);
         Ok(Gpu {
             instance,
             adapter: contained::Contained::new(adapter),
