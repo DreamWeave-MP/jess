@@ -246,7 +246,13 @@ suite.describe('matrices', function()
 
   suite.it('give no number for weights that halves don\'t hold', function()
     -- The scales of a block, the bytes of its groups' scales and values, and whether they fit.
-    for _, case in { { 0x7bff, 0xff, false }, { 0x7800, 0x55, false }, { 0x5000, 0x55, true } } do
+    -- 0x5c00 scales its groups by 5376: weights of 26880 fit, though 15 of it would not.
+    for _, case in {
+      { 0x7bff, 0xff, false },
+      { 0x7800, 0x55, false },
+      { 0x5000, 0x55, true },
+      { 0x5c00, 0x55, true },
+    } do
       local bytes = buffer.create(144 * 32)
       for base = 0, buffer.len(bytes) - 1, 144 do
         for offset = 4, 143 do

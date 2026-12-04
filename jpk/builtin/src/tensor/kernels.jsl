@@ -341,22 +341,24 @@ function kernels.multiplyHalves(spec: {
           local place = side * format.elements // 2
           for number = side * size + 1, (side + 1) * size do
             local group = groups[number]
-            -- A value of a group is at most 15. A row with a weight that doesn't fit a half gives
-            -- NaNs, as `halves` has it.
             local scale = assert(group.scale)
-            local largest = shader.abs(scale) * 15
-            if group.offset then
-              largest += shader.abs(group.offset)
-            end
-
-            local lost = shader.select(shader.less(largest, LargestHalf), uint(0), uint(FloatNaN))
-            spoiled:set(shader.bitOr(spoiled.value, lost))
+            local most: ShaderExpr? = nil
             for _, values in group.values do
               local scaled = values * scale
               local weights = if group.offset then scaled - group.offset else scaled
+              local magnitudes = shader.abs(weights)
+              local largest = shader.max(
+                shader.max(magnitudes.x, magnitudes.y),
+                shader.max(magnitudes.z, magnitudes.w)
+              )
+              most = if most then shader.max(most, largest) else largest
               tile:write(mine * uint(format.elements) + uint(place), weights)
               place += 4
             end
+
+            -- A row with a weight that doesn't fit a half gives NaNs, as `halves` has it.
+            local fits = shader.less(assert(most), LargestHalf)
+            spoiled:set(shader.bitOr(spoiled.value, shader.select(fits, uint(0), uint(FloatNaN))))
           end
         end
 
