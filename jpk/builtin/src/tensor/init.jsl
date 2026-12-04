@@ -423,7 +423,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 |---|---|---|---|---|
 | `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
 | `halves` | `columns` | `input` | `output` | |
-| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `tiled` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
+| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `multiplies` | `parts`, `columns`, `packed`, `subgroup` | `input`, `weights`, `weights2`, `weights3` | `output`, `output2`, `output3` | first words of parts 1, 2 (`z`), and 3 (`w`) |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps` | `input1` and on | `output` | |
@@ -451,10 +451,11 @@ has four whole numbers a run can change without a pipeline or a bind group being
   a NaN, as does all a row gives that has a weight past it, and stays one through every step after it. A graph with room for at least 64 positions uses it on such a device for any run of
   more than one, so a device opened without `matrices` gives the exact answers. It writes up to the next sixteen
   positions past a run's last.
-  With `tiled` true, a workgroup of four subgroups takes 128 rows, each subgroup a quarter of its
-  rows and positions: rows in whole 128s, positions in whole 32s, and only where every subgroup is
-  32 wide, which `leastSubgroup` and `mostSubgroup` say. A graph tiles where
-  `tensor.kernels.tilesWell` says it is the faster: matrices of many rows.
+  With `split` 2 or 4, a workgroup of that many subgroups takes 32 rows for each and every
+  subgroup multiplies all of them by its share of the positions: rows in whole multiples of that,
+  positions in whole sixteens for each subgroup, and only where every subgroup is 32 wide, which
+  `leastSubgroup` and `mostSubgroup` say. A graph splits as `tensor.kernels.splitHalves` says is
+  the fastest: more for matrices of more rows.
 - `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and
   `{ 'multiply', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
   `tanh`, and `gelu` (its `tanh` approximation) nothing.

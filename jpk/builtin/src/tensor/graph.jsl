@@ -472,8 +472,6 @@ local function graph(tools: Tools, options: Options): Graph
           bindings.added = added.name
         end
 
-        -- Four subgroups split a bigger workgroup where every subgroup is 32 wide.
-        local tiled: boolean? = device.limits.leastSubgroup == 32 and device.limits.mostSubgroup == 32
         local wide = {
           format = matrix.format,
           rows = window.rows,
@@ -483,11 +481,12 @@ local function graph(tools: Tools, options: Options): Graph
           positions = room(input),
           packed = device.packedHalves,
           added = if added then true else nil,
-          tiled = tiled,
+          split = 1 :: number?,
         }
 
-        if tiled and not kernels.tilesWell(wide) then
-          wide.tiled = false
+        -- Subgroups split a bigger workgroup where every subgroup is 32 wide.
+        if device.limits.leastSubgroup == 32 and device.limits.mostSubgroup == 32 then
+          wide.split = kernels.splitHalves(wide)
         end
 
         if

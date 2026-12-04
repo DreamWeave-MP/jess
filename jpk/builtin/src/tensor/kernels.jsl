@@ -307,9 +307,8 @@ local Wide, Side, Narrow, Crowd = 128, 16, 32, 128
 --- reads start in other banks.
 local Tall, Chunk, Stride = 32, 32, 40
 
---- The rows a workgroup of a tiled `multiplyHalves` takes instead, and as many invocations: four
---- subgroups of 32, which split them in two and its positions in two.
-local Tiled = 128
+--- The subgroups of 32 that may split a workgroup of `multiplyHalves`, most first.
+local Splits = { 4, 2 }
 
 --- Whether `multiplyHalves` can multiply this much: whole matrices of a format of 256-element blocks.
 function kernels.multipliesHalves(spec: {
@@ -319,36 +318,55 @@ function kernels.multipliesHalves(spec: {
   total: number,
   phase: number,
   positions: number,
-  tiled: boolean?,
+  split: number?,
 }): boolean
+  local split = spec.split or 1
   return (spec.format == 'q4_K' or spec.format == 'q6_K')
     and spec.phase == 0
-    and spec.rows % (if spec.tiled then Tiled else Tall) == 0
-    -- A tiled workgroup gives each subgroup whole matrices of positions.
-    and (not spec.tiled or spec.positions % (2 * Side) == 0)
+    and table.find({ 1, 2, 4 }, split) ~= nil
+    and spec.rows % (Tall * split) == 0
+    -- A split workgroup gives each subgroup whole matrices of positions.
+    and spec.positions % (Side * split) == 0
     -- Its results start on whole sixteens of bytes, whichever position's they are.
     and spec.total % 4 == 0
     and spec.columns % 256 == 0
     and spec.positions % Side == 0
 end
 
---- Whether a tiled `multiplyHalves` is the faster for this much: where its bigger workgroups still
---- make `Crowd` of them at their widest. Measured, not derived.
-function kernels.tilesWell(spec: {
+--- How many subgroups `multiplyHalves` is fastest split between, on a device whose subgroups are
+--- always 32 wide: the most whose bigger workgroups still make `Crowd` of them at their widest, or 1.
+--- Measured, not derived.
+function kernels.splitHalves(spec: {
   format: string,
   rows: number,
   columns: number,
   total: number,
   phase: number,
   positions: number,
-  tiled: boolean?,
-}): boolean
-  return kernels.multipliesHalves(spec) and spec.rows // Tiled * math.ceil(spec.positions / Wide) >= Crowd
+}): number
+  for _, split in Splits do
+    local fits = kernels.multipliesHalves {
+      format = spec.format,
+      rows = spec.rows,
+      columns = spec.columns,
+      total = spec.total,
+      phase = spec.phase,
+      positions = spec.positions,
+      split = split,
+    }
+
+    if fits and spec.rows // (Tall * split) * math.ceil(spec.positions / Wide) >= Crowd then
+      return split
+    end
+  end
+
+  return 1
 end
 
 --- `multiply` over halves, by a device's own matrices: `positions` is all a run has room for, and
---- the rows past a shorter run's last hold nothing. A `tiled` one gives each of four subgroups a
---- quarter of a bigger workgroup's work, on a device whose subgroups are always 32 wide.
+--- the rows past a shorter run's last hold nothing. With `split` above 1, a workgroup of that many
+--- subgroups of 32 takes as many times the rows, each subgroup a share of its positions: only on a
+--- device whose subgroups are always 32 wide.
 function kernels.multiplyHalves(spec: {
   format: string,
   rows: number,
@@ -358,30 +376,32 @@ function kernels.multiplyHalves(spec: {
   positions: number,
   packed: boolean,
   added: boolean?,
-  tiled: boolean?,
+  split: number?,
 }): Kernel
   if not kernels.multipliesHalves(spec) then
     error(`@jess/tensor: multiplyHalves can't multiply {spec.format} {spec.rows}x{spec.columns}`)
   end
 
   local format, rows, columns, total = formats.of(spec.format), spec.rows, spec.columns, spec.total
-  local tall = if spec.tiled then Tiled else Tall
-  -- The subgroups a tiled workgroup splits its rows and its positions between.
-  local split = if spec.tiled then 2 else 1
+  local split = spec.split or 1
+  local tall = Tall * split
+  -- Each subgroup takes a whole matrix of positions at least.
+  local unit = Side * split
+  local narrow = math.max(Narrow, unit)
   local together = math.min(Wide, spec.positions)
-  while together > Narrow and rows // tall * math.ceil(spec.positions / together) < Crowd do
-    together = math.max(Narrow, math.ceil(together / 2 / (Side * split)) * Side * split)
+  while together > narrow and rows // tall * math.ceil(spec.positions / together) < Crowd do
+    together = math.max(narrow, math.ceil(together / 2 / unit) * unit)
   end
   local count = columns // format.elements
   -- A workgroup takes `tall` rows, an invocation each, and `together` positions, a chunk of
   -- `Chunk` columns at a time: it unpacks the rows' weights of the chunk into memory it shares,
   -- then multiplies them sixteen by sixteen by the activations, which it reads where they are. A
   -- position past the run reads what the matrix moves back inside the buffer, and is never written.
-  -- Each subgroup takes its share of both.
-  local tiles, parts = tall // split // Side, together // split // Side
-  local tiledName = if spec.tiled then ' tiled' else ''
+  -- Each subgroup takes every row and its share of the positions.
+  local tiles, parts = tall // Side, together // split // Side
+  local splitName = if split > 1 then ` split {split}` else ''
   return compute(
-    `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}{if spec.added then ' added' else ''}{tiledName}`,
+    `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}{if spec.added then ' added' else ''}{splitName}`,
     { tall },
     true,
     if spec.added
@@ -394,13 +414,8 @@ function kernels.multiplyHalves(spec: {
       local first = frame.group.x * uint(tall)
       local position = frame.group.y * uint(together)
       local left = pass.count[uint(0)] - position
-      -- The subgroup's first row and first position in the workgroup's.
-      local across, down = uint(0), uint(0)
-      if spec.tiled then
-        local subgroup = frame.builtin.subgroupId
-        across = shader.bitAnd(subgroup, uint(1)) * uint(tall // split)
-        down = shader.shiftRight(subgroup, uint(1)) * uint(together // split)
-      end
+      -- The subgroup's first position in the workgroup's.
+      local down = if split > 1 then frame.builtin.subgroupId * uint(together // split) else uint(0)
       local sums: { { ShaderMatrix } } = {}
       local lefts: { ShaderFactor } = {}
       for tile = 1, tiles do
@@ -457,7 +472,7 @@ function kernels.multiplyHalves(spec: {
           shader.barrier()
           for step = 0, Chunk // Side - 1 do
             for tile, factor in lefts do
-              factor:load(weighed, (across + uint((tile - 1) * Side)) * uint(Stride) + uint(step * Side), uint(Stride))
+              factor:load(weighed, uint((tile - 1) * Side * Stride + step * Side), uint(Stride))
             end
 
             for part = 1, parts do
@@ -479,7 +494,7 @@ function kernels.multiplyHalves(spec: {
           local skipped = down + uint((part - 1) * Side)
           shader.when(shader.less(skipped, left), function()
             local from = position + skipped
-            local row = first + across + uint((tile - 1) * Side)
+            local row = first + uint((tile - 1) * Side)
             sum:write(pass.output, from * uint(total) + frame.at.y + row, uint(total))
           end)
         end
