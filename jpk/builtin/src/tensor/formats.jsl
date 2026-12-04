@@ -46,7 +46,7 @@ local Formats: { [string]: Format } = {
   q8_0 = { name = 'q8_0', elements = 32, halves = 17, whole = false, together = 8, slices = 4, sliceRows = 4 },
   q4_0 = { name = 'q4_0', elements = 32, halves = 9, whole = false, together = 4, slices = 4, sliceRows = 4 },
   q4_K = { name = 'q4_K', elements = 256, halves = 72, whole = false, together = 4, slices = 16, sliceRows = 4 },
-  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false, together = 4, slices = 8, sliceRows = 2 },
+  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false, together = 4, slices = 16, sliceRows = 2 },
 }
 
 local formats = {}
@@ -267,26 +267,28 @@ local function q4KSlice(at: At, block: ShaderExpr, slice: ShaderExpr, packed: bo
   }
 end
 
---- Slice `slice` of 8 reads eight bytes of each quarter of a q6_K block's low bits and the eight of
---- its high bits that complete them: eight elements of each of four groups of sixteen.
+--- A slice of a q6_K block reads a run of bytes of each quarter of one half's low bits, and the bytes
+--- of its high bits that complete them: as many elements of each of four groups of 32.
 local function q6KSlice(at: At, block: ShaderExpr, slice: ShaderExpr, packed: boolean): { Slice }
-  local half, quarter = slice / uint(4), slice % uint(4)
+  local each = assert(Formats.q6_K.slices) // 2
+  local bytes = 32 // each
+  local half, stretch = slice / uint(each), slice % uint(each)
   local scale = halfOf(at(block + uint(104)), false, packed)
-  -- Group `quarter / 2` of each 32 elements: bytes half * 8 + quarter / 2 + 2 * group of the
+  -- Scale `stretch * bytes / 16` of each 32 elements: bytes half * 8 + that + 2 * group of the
   -- scales, the first two groups' in one word and the last two's in the next.
   local scaleWords = { at(block + uint(96) + half * uint(4)), at(block + uint(98) + half * uint(4)) }
-  local shift = quarter / uint(2) * uint(8)
+  local shift = stretch * uint(bytes) / uint(16) * uint(8)
   local function groupScale(group: number): ShaderExpr
     local word = shader.shiftRight(scaleWords[group // 2 + 1], shift + uint(group % 2 * 16))
     return scale * signedBytes(word).x
   end
 
-  local lowBits = block + half * uint(32) + quarter * uint(4)
-  local highBits = block + uint(64) + half * uint(16) + quarter * uint(4)
+  local lowBits = block + half * uint(32) + stretch * uint(bytes // 2)
+  local highBits = block + uint(64) + half * uint(16) + stretch * uint(bytes // 2)
   local slices: { Slice } = {}
   for group = 0, 3 do
     local values: { ShaderExpr } = {}
-    for part = 0, 1 do
+    for part = 0, bytes // 4 - 1 do
       local word = at(lowBits + uint(group % 2 * 16 + part * 2))
       local bits = shader.shiftRight(at(highBits + uint(part * 2)), uint(group * 2))
       local upper = shader.shiftLeft(shader.bitAnd(bits, uint(0x03030303)), uint(4))
@@ -297,7 +299,7 @@ local function q6KSlice(at: At, block: ShaderExpr, slice: ShaderExpr, packed: bo
     slices[group + 1] = {
       scale = groupScale(group),
       values = values,
-      place = half * uint(32) + quarter * uint(2) + uint(group * 8),
+      place = half * uint(32) + stretch * uint(bytes // 4) + uint(group * 8),
     }
   end
 
