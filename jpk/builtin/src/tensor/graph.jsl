@@ -165,7 +165,7 @@ local function graph(tools: Tools, options: Options): Graph
   -- The values that are held as halves too.
   local halved: { [string]: string } = {}
   local isHalves: { [string]: boolean } = {}
-  local nodes, bytes = 0, 0
+  local nodes, bytes, largest = 0, 0, 0
   -- The rows of the smallest matrix an index is looked up in.
   local rowsLeast = math.huge
   local compiled = false
@@ -174,10 +174,17 @@ local function graph(tools: Tools, options: Options): Graph
     error(`@jess/tensor: {title}'s {name}: {problem}`)
   end
 
-  --- A buffer of the device's own, counted with the plan's.
-  local function count(name: string, size: number)
-    bytes += size
-    if bytes > mostBytes then
+  --- A buffer of the device's own, counted with the plan's. The plan lets a `transient` one share
+  --- memory with those no pass uses beside it, so only the largest is counted here, and what it
+  --- holds at once when the graph compiles.
+  local function count(name: string, size: number, transient: boolean?)
+    if transient then
+      largest = math.max(largest, size)
+    else
+      bytes += size
+    end
+
+    if bytes + largest > mostBytes then
       fail(name, `the graph takes more than {mostBytes} bytes`)
     end
 
@@ -203,7 +210,7 @@ local function graph(tools: Tools, options: Options): Graph
 
     local size = math.ceil(numbers / 4) * 16
     least[name] = math.ceil(one / 4) * 16
-    count(name, size)
+    count(name, size, not kept)
     buffers[name] = { name = name, size = size, kept = kept or nil }
     table.insert(order, name)
     return name
@@ -600,7 +607,12 @@ local function graph(tools: Tools, options: Options): Graph
     end,
     keep = function(_: Graph, value: Value)
       check('keep', value)
-      buffers[value.name].kept = true
+      local described = buffers[value.name]
+      if not described.kept then
+        -- Counted as transient when it was made: kept, it is held all the while.
+        described.kept = true
+        count(value.name, assert(described.size))
+      end
     end,
     compile = function(_: Graph): Model
       -- A run's numbers are in buffers of the graph's, so two models of it would share them.
@@ -649,6 +661,60 @@ local function graph(tools: Tools, options: Options): Graph
           if described.kept and user[name] then
             crossing[name] = crossing[name] or device:buffer(assert(described.size), 'storage')
           end
+        end
+      end
+
+      -- What the plans hold at once: what is kept or crosses slices, all the while, and in each plan,
+      -- each other buffer from the first pass that uses it to the last, which the plan lets share
+      -- memory with those no pass uses beside it.
+      local held = bytes
+      for name, made in crossing do
+        if not buffers[name].kept then
+          held += made.size
+        end
+      end
+
+      for _, alone in if several then { false, true } else { false } do
+        for _, part in sliced do
+          local first, last = {}, {}
+          for index, pass in part do
+            for _, given in pass.bindings do
+              if type(given) ~= 'string' then
+                continue
+              end
+
+              local described = buffers[given]
+              if described and not described.kept and not crossing[given] then
+                first[given] = first[given] or index
+                last[given] = index
+              end
+            end
+          end
+
+          local starting: { [number]: { string } }, ending: { [number]: { string } } = {}, {}
+          for name, index in first do
+            starting[index] = starting[index] or {}
+            table.insert(starting[index], name)
+            ending[last[name]] = ending[last[name]] or {}
+            table.insert(ending[last[name]], name)
+          end
+
+          local now, most = 0, 0
+          for index in part do
+            for _, name in starting[index] or {} do
+              now += if alone then least[name] else assert(buffers[name].size)
+              most = math.max(most, now)
+              if held + most > mostBytes then
+                fail(name, `the graph takes more than {mostBytes} bytes`)
+              end
+            end
+
+            for _, name in ending[index] or {} do
+              now -= if alone then least[name] else assert(buffers[name].size)
+            end
+          end
+
+          held += most
         end
       end
 

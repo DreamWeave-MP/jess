@@ -448,6 +448,9 @@ there has been one like it. A matrix is multiplied by several positions at once,
 one, so a run of one position has plans of its own, `model.single`, over the same kept buffers.
 Every index is a whole number below the rows of what it is looked up in: a run of any other is refused.
 A graph compiles once. `limits` bounds what a graph from a file may ask for, and one past it is refused as it is built.
+`bytes` counts what its plans hold at once: what is kept, and the values a run makes from the first pass
+that uses each to the last, which share memory where no pass uses them together. The most of those
+at once is known when the graph compiles, which refuses one past it.
 
 {{ api_symbol(value="@jess/tensor.Model") }}
 

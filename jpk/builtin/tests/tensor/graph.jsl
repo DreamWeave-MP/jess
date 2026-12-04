@@ -505,6 +505,25 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     expect(function() engine:graph { positions = 8, capacity = 4 } end).toThrow('not 8 of 4')
   end)
 
+  suite.it('counts what a run holds at once, not all it makes', function()
+    -- Values of 40 positions of 32 floats, 5120 bytes each: a run holds one, the next, and the
+    -- kept last at once, though it makes 17.
+    local given = network 'f32'
+    local function chain(bytes: number): tensor.Graph
+      local made = engine:graph { name = 'chain', positions = Positions, capacity = Capacity, limits = { bytes = bytes } }
+      local state = made:lookup('embedding', given.embedding.tensor)
+      for index = 1, 16 do
+        state = made:multiply(`step{index}`, state, given.layers[1].query.tensor)
+      end
+
+      made:keep(state)
+      return made
+    end
+
+    chain(4 * 5120):compile()
+    expect(function() chain(3 * 5120 - 1):compile() end).toThrow('the graph takes more than 15359 bytes')
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')
