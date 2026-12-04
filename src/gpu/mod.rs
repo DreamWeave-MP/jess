@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
 pub use bind::{BindGroup, Binding, BufferRange};
@@ -209,6 +209,45 @@ static FALLBACK: OnceLock<wgpu::Instance> = OnceLock::new();
 /// Held while a device opens: OpenGL's contexts belong to a thread, and enumerating its adapters
 /// from two threads at once fails in EGL with `BadAccess`.
 static OPENING: Mutex<()> = Mutex::new(());
+
+/// A device on OpenGL, and whether it was lost.
+type SharedDevice = (wgpu::Device, wgpu::Queue, Arc<AtomicBool>);
+
+/// The device every [`Gpu`] on OpenGL shares, plain and not. wgpu keeps a device's state in its
+/// context, and every adapter on OpenGL shares the instance's one context, so two devices of their
+/// own would draw with each other's state. One that was lost is replaced by the next to open.
+static SHARED: Mutex<[Option<SharedDevice>; 2]> = Mutex::new([None, None]);
+
+/// The device `adapter` opens with `descriptor`: on OpenGL, the one every device shares.
+fn request_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+    plain: bool,
+) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
+    let request = || {
+        let _entered = gate::enter();
+        block_on(adapter.request_device(descriptor)).map_err(|error| GpuError::Device(error.to_string()))
+    };
+    if adapter.get_info().backend != wgpu::Backend::Gl {
+        return request();
+    }
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    let slot = &mut shared[usize::from(plain)];
+    if let Some((device, queue, lost)) = slot.as_ref()
+        && !lost.load(Ordering::Acquire)
+    {
+        let found = (device.clone(), queue.clone());
+        drop(shared);
+        return Ok(found);
+    }
+    let (device, queue) = request()?;
+    let lost = Arc::new(AtomicBool::new(false));
+    let told = Arc::clone(&lost);
+    device.set_device_lost_callback(move |_, _| told.store(true, Ordering::Release));
+    *slot = Some((device.clone(), queue.clone(), lost));
+    drop(shared);
+    Ok((device, queue))
+}
 
 /// An instance of `backends`, unless `WGPU_BACKEND` names others.
 fn instance(backends: wgpu::Backends) -> wgpu::Instance {
@@ -386,13 +425,7 @@ impl Gpu {
             },
             ..wgpu::DeviceDescriptor::default()
         };
-        if adapter.get_info().backend == wgpu::Backend::Gl {
-            gate::keep();
-        }
-        let entered = gate::enter();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&descriptor)).map_err(|error| GpuError::Device(error.to_string()))?;
-        drop(entered);
+        let (device, queue) = request_device(&adapter, &descriptor, plain)?;
         // An error no scope catches would panic in wgpu's default handler; every call here opens a
         // scope, so this only ever sees what slips past one, and drops it rather than abort.
         device.on_uncaptured_error(Arc::new(|_| {}));
