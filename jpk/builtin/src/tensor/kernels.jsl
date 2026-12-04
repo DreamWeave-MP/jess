@@ -1562,110 +1562,113 @@ function kernels.attend(spec: Attention): Kernel
       local count = shader.min(frame.at.x + position + uint(1), uint(capacity))
       local start = span * uint(Span)
       local first = position * uint(heads) + keyHead * uint(sharing)
-      -- Each head's scores, then probabilities, a run of the span's rows each; and their largest
-      -- and sums, halved in place.
-      local chances, folded = shader.shared(shader.float, entries), shader.shared(shader.float, entries)
-      -- The span's keys, a row a fourth longer than its parts so that rows fall in other banks.
-      local stride = width + 1
-      local tile = shader.shared(shader.vec4, Span * stride)
-      local function everyEntry(body: (entry: ShaderExpr, head: ShaderExpr, row: ShaderExpr) -> ())
-        each(math.ceil(entries / size), function(round)
-          local entry = round * uint(size) + index
-          local function run() body(entry, entry / uint(Span), entry % uint(Span)) end
+      -- A span past every row the position sees counts for nothing, and `gather` never reads it.
+      shader.when(shader.less(start, count), function()
+        -- Each head's scores, then probabilities, a run of the span's rows each; and their largest
+        -- and sums, halved in place.
+        local chances, folded = shader.shared(shader.float, entries), shader.shared(shader.float, entries)
+        -- The span's keys, a row a fourth longer than its parts so that rows fall in other banks.
+        local stride = width + 1
+        local tile = shader.shared(shader.vec4, Span * stride)
+        local function everyEntry(body: (entry: ShaderExpr, head: ShaderExpr, row: ShaderExpr) -> ())
+          each(math.ceil(entries / size), function(round)
+            local entry = round * uint(size) + index
+            local function run() body(entry, entry / uint(Span), entry % uint(Span)) end
 
-          if entries % size == 0 then
-            run()
+            if entries % size == 0 then
+              run()
+              return
+            end
+
+            shader.when(shader.less(entry, uint(entries)), run)
+          end)
+        end
+
+        --- `combine` over each head's run in `folded`, which its first then holds.
+        local function fold(combine: (left: ShaderExpr, right: ShaderExpr) -> ShaderExpr)
+          local apart = Span // 2
+          while apart >= 1 do
+            shader.barrier()
+            everyEntry(function(entry, _, row)
+              shader.when(shader.less(row, uint(apart)), function()
+                shader.write(folded, entry, combine(folded[entry], folded[entry + uint(apart)]))
+              end)
+            end)
+
+            apart //= 2
+          end
+
+          shader.barrier()
+        end
+
+        -- Neighbouring invocations read neighbouring parts of a row. A row past what the position sees
+        -- reads the last it sees, and counts for nothing.
+        each(math.ceil(Span * width / size), function(round)
+          local item = round * uint(size) + index
+          local function load()
+            local row, part = item / uint(width), item % uint(width)
+            local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
+            shader.write(tile, row * uint(stride) + part, keys[key + part])
+          end
+
+          if Span * width % size == 0 then
+            load()
             return
           end
 
-          shader.when(shader.less(entry, uint(entries)), run)
+          shader.when(shader.less(item, uint(Span * width)), load)
         end)
-      end
-
-      --- `combine` over each head's run in `folded`, which its first then holds.
-      local function fold(combine: (left: ShaderExpr, right: ShaderExpr) -> ShaderExpr)
-        local apart = Span // 2
-        while apart >= 1 do
-          shader.barrier()
-          everyEntry(function(entry, _, row)
-            shader.when(shader.less(row, uint(apart)), function()
-              shader.write(folded, entry, combine(folded[entry], folded[entry + uint(apart)]))
-            end)
-          end)
-
-          apart //= 2
-        end
 
         shader.barrier()
-      end
-
-      -- Neighbouring invocations read neighbouring parts of a row. A row past what the position sees
-      -- reads the last it sees, and counts for nothing.
-      each(math.ceil(Span * width / size), function(round)
-        local item = round * uint(size) + index
-        local function load()
-          local row, part = item / uint(width), item % uint(width)
-          local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
-          shader.write(tile, row * uint(stride) + part, keys[key + part])
-        end
-
-        if Span * width % size == 0 then
-          load()
-          return
-        end
-
-        shader.when(shader.less(item, uint(Span * width)), load)
-      end)
-
-      shader.barrier()
-      everyEntry(function(entry, head, row)
-        local seen = shader.less(start + row, count)
-        local key = row * uint(stride)
-        local asked = (first + head) * uint(width)
-        local sum = shader.var(0)
-        each(width, function(part) sum:set(sum.value + shader.dot(query[asked + part], tile[key + part])) end)
-        local score = shader.select(seen, sum.value * (1 / math.sqrt(dimensions)), Unseen)
-        shader.write(chances, entry, score)
-        shader.write(folded, entry, score)
-      end)
-
-      fold(shader.max)
-      local tops = shader.shared(shader.float, sharing)
-      everyEntry(function(entry, head, row)
-        local largest = folded[head * uint(Span)]
-        shader.write(chances, entry, shader.select(shader.less(start + row, count), shader.exp(chances[entry] - largest), 0))
-        shader.when(shader.equal(row, uint(0)), function() shader.write(tops, head, largest) end)
-      end)
-
-      -- Every largest is read before the sums take its place.
-      shader.barrier()
-      everyEntry(function(entry) shader.write(folded, entry, chances[entry]) end)
-      fold(add)
-
-      -- What the span's rows give each head, its parts taken by neighbouring invocations. A row past
-      -- what the position sees reads the last it sees, and weighs nothing: every read is made at once.
-      local base = (first * uint(spans) + span) * uint(width + 1)
-      each(math.ceil(width * sharing / size), function(round)
-        local output = round * uint(size) + index
-        shader.when(shader.less(output, uint(width * sharing)), function()
-          local head, part = output / uint(width), output % uint(width)
-          local mixed: ShaderExpr? = nil
-          for offset = 0, Span - 1 do
-            local row = shader.min(start + uint(offset), count - uint(1))
-            local value = values[(row * uint(keyHeads) + keyHead) * uint(width) + part]
-            local weighed = value * chances[head * uint(Span) + uint(offset)]
-            mixed = if mixed then mixed + weighed else weighed
-          end
-
-          shader.write(frame.pass.spans, base + head * uint(spans * (width + 1)) + part, assert(mixed))
+        everyEntry(function(entry, head, row)
+          local seen = shader.less(start + row, count)
+          local key = row * uint(stride)
+          local asked = (first + head) * uint(width)
+          local sum = shader.var(0)
+          each(width, function(part) sum:set(sum.value + shader.dot(query[asked + part], tile[key + part])) end)
+          local score = shader.select(seen, sum.value * (1 / math.sqrt(dimensions)), Unseen)
+          shader.write(chances, entry, score)
+          shader.write(folded, entry, score)
         end)
-      end)
 
-      -- The first entry of each head's run writes what the span's largest score and sum were.
-      everyEntry(function(entry, head, row)
-        shader.when(shader.equal(row, uint(0)), function()
-          local place = base + head * uint(spans * (width + 1)) + uint(width)
-          shader.write(frame.pass.spans, place, shader.vec4(tops[head], folded[entry], 0, 0))
+        fold(shader.max)
+        local tops = shader.shared(shader.float, sharing)
+        everyEntry(function(entry, head, row)
+          local largest = folded[head * uint(Span)]
+          shader.write(chances, entry, shader.select(shader.less(start + row, count), shader.exp(chances[entry] - largest), 0))
+          shader.when(shader.equal(row, uint(0)), function() shader.write(tops, head, largest) end)
+        end)
+
+        -- Every largest is read before the sums take its place.
+        shader.barrier()
+        everyEntry(function(entry) shader.write(folded, entry, chances[entry]) end)
+        fold(add)
+
+        -- What the span's rows give each head, its parts taken by neighbouring invocations. A row past
+        -- what the position sees reads the last it sees, and weighs nothing: every read is made at once.
+        local base = (first * uint(spans) + span) * uint(width + 1)
+        each(math.ceil(width * sharing / size), function(round)
+          local output = round * uint(size) + index
+          shader.when(shader.less(output, uint(width * sharing)), function()
+            local head, part = output / uint(width), output % uint(width)
+            local mixed: ShaderExpr? = nil
+            for offset = 0, Span - 1 do
+              local row = shader.min(start + uint(offset), count - uint(1))
+              local value = values[(row * uint(keyHeads) + keyHead) * uint(width) + part]
+              local weighed = value * chances[head * uint(Span) + uint(offset)]
+              mixed = if mixed then mixed + weighed else weighed
+            end
+
+            shader.write(frame.pass.spans, base + head * uint(spans * (width + 1)) + part, assert(mixed))
+          end)
+        end)
+
+        -- The first entry of each head's run writes what the span's largest score and sum were.
+        everyEntry(function(entry, head, row)
+          shader.when(shader.equal(row, uint(0)), function()
+            local place = base + head * uint(spans * (width + 1)) + uint(width)
+            shader.write(frame.pass.spans, place, shader.vec4(tops[head], folded[entry], 0, 0))
+          end)
         end)
       end)
     end,
