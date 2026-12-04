@@ -815,6 +815,16 @@ impl Lowering<'_> {
     /// `function(resources, operands)`: a texture function of the resources, then the
     /// expression's value operands.
     fn texture_call(&mut self, function: &str, resources: &[ResourceId], expression: &Expression) {
+        // A mip level is given signed: naga's GLSL passes a `u32` on to `textureSize` and
+        // `texelFetch`, which take only an `int`, so OpenGL refuses the program.
+        let level = match *expression {
+            Expression::TextureLoad { level, .. }
+            | Expression::TextureQuery {
+                query: TextureQuery::Dimensions(Some(level)),
+                ..
+            } => Some(level),
+            _ => None,
+        };
         emit!(self, "{function}(");
         for (position, resource) in resources.iter().enumerate() {
             if position > 0 {
@@ -824,6 +834,12 @@ impl Lowering<'_> {
         }
         for operand in expression.operands().iter() {
             emit!(self, ", ");
+            if Some(*operand) == level && self.type_of(*operand) == Type::UInt {
+                emit!(self, "i32(");
+                self.operand(*operand);
+                emit!(self, ")");
+                continue;
+            }
             self.operand(*operand);
         }
         emit!(self, ")");
