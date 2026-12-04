@@ -522,8 +522,8 @@ impl Gpu {
         &self.info
     }
 
-    /// Runs `work` inside error scopes for validation and memory, turning what they catch into a
-    /// [`GpuError::Backend`].
+    /// Runs `work` inside error scopes for validation, memory and the driver's own failures,
+    /// turning what they catch into a [`GpuError::Backend`].
     fn checked<T>(&self, work: impl FnOnce() -> T) -> Result<T, GpuError> {
         checked_on(&self.device, work)
     }
@@ -543,8 +543,13 @@ fn checked_on<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, G
     let (value, caught) = guarded(device, || {
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // A driver that can't compile what wgpu wrote for it says so as an internal error.
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let value = work();
-        (value, block_on(validation.pop()).or_else(|| block_on(memory.pop())))
+        let internal = block_on(internal.pop());
+        let validation = block_on(validation.pop());
+        let memory = block_on(memory.pop());
+        (value, validation.or(internal).or(memory))
     })?;
     if let Some(error) = caught {
         return Err(GpuError::Backend(error.to_string()));
