@@ -520,7 +520,12 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       plan(name, room(input) * input.columns, input.columns)
-      local kernel = kernels.norm { columns = input.columns, epsilon = epsilon, center = bias ~= nil }
+      local kernel = kernels.norm {
+        columns = input.columns,
+        epsilon = epsilon,
+        center = bias ~= nil,
+        subgroup = tools.subgroup,
+      }
       add(name, kernel, input.each, bindings)
       return made(name, input.columns, input.each)
     end,
@@ -594,7 +599,13 @@ local function graph(tools: Tools, options: Options): Graph
       }
 
       add(`{name} store`, remember, true, remembering, step)
-      local spec = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
+      local spec = {
+        heads = heads,
+        sharing = sharing,
+        dimensions = dimensions,
+        capacity = capacity,
+        subgroup = tools.subgroup,
+      }
       local each = heads * kernels.spans(capacity) * (dimensions + 4)
       local spans = plan(`{name} spans`, positions * each, each)
       add(

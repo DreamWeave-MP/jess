@@ -10,6 +10,7 @@ local kernels = require '@self/kernels'
 
 export type Kernel = kernels.Kernel
 export type Step = kernels.Step
+export type Attention = kernels.Attention
 export type Graph = makeGraph.Graph
 export type Model = makeGraph.Model
 export type Value = makeGraph.Value
@@ -404,7 +405,8 @@ is the program itself, for a pipeline of your own.
 
 An engine on a device whose `subgroups` is true runs `tensor.kernels.subgroups` once as it is made,
 to see whether a subgroup holds invocations with neighbouring indices. Where one does, `subgroup` is
-the least a subgroup holds, which `multiply` and graphs use to add a row's sums without a barrier.
+the least a subgroup holds, which `multiply`, `norm`, `softmax`, `gather`, and graphs use to add up
+what a row's invocations found with fewer barriers.
 
 {{ api_symbol(value="@jess/tensor.Bound") }}
 
@@ -423,14 +425,14 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps` | `input1` and on | `output` | |
-| `norm` | `columns`, `epsilon`, `center` | `input`, `weight`, `bias` | `output` | |
-| `softmax` | `columns`, `heads`, `causal` | | `values` | first position |
+| `norm` | `columns`, `epsilon`, `center`, `subgroup` | `input`, `weight`, `bias` | `output` | |
+| `softmax` | `columns`, `heads`, `causal`, `subgroup` | | `values` | first position |
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
 | `subgroups` | | | `places` | |
 | `remember` | `heads`, `dimensions`, `halves`, `turned` | `key`, `value`, `turns` | `keys`, `values` | first position |
 | `attend` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys`, `values` | `spans` | first position |
-| `gather` | `heads`, `sharing`, `dimensions`, `capacity` | `spans` | `output` | first position |
+| `gather` | `heads`, `sharing`, `dimensions`, `capacity`, `subgroup` | `spans` | `output` | first position |
 | `topChunks` | `total`, `count` | `input` | `found` | |
 | `topMerge` | `lists`, `count` | `found` | `best` | |
 

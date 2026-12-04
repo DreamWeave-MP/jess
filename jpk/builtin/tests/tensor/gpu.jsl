@@ -466,7 +466,9 @@ suite.describe('@jess/tensor on a GPU', function()
     suite.it(`normalizes {columns}`, function()
       local input, weight, bias = random(columns * 2, 3), random(columns, 2), random(columns, 2)
       for _, center in { false, true } do
-        local kernel = tensor.kernels.norm({ columns = columns, epsilon = 1e-2, center = center })
+        -- A centered row adds by shuffling, where the device can.
+        local subgroup = if center then engine.subgroup else nil
+        local kernel = tensor.kernels.norm({ columns = columns, epsilon = 1e-2, center = center, subgroup = subgroup })
         local output = held(nil, columns * 2)
         local buffers: { [string]: tensor.Bindable } = {
           input = held(input),
@@ -502,7 +504,9 @@ suite.describe('@jess/tensor on a GPU', function()
 
       input = exactly(input)
       local values = held(input)
-      engine:bind(tensor.kernels.softmax({ columns = columns }), { values = values }):run(2)
+      -- An odd number of columns adds by shuffling, where the device can.
+      local subgroup = if columns % 2 == 1 then engine.subgroup else nil
+      engine:bind(tensor.kernels.softmax({ columns = columns, subgroup = subgroup }), { values = values }):run(2)
       local expected = oracle.softmax(table.move(input, 1, columns, 1, {}))
       local second = oracle.softmax(table.move(input, columns + 1, columns * 2, 1, {}))
       table.move(second, 1, columns, columns + 1, expected)
@@ -581,7 +585,9 @@ suite.describe('@jess/tensor on a GPU', function()
 
   suite.it('attends over a cache it fills, one position or many at a time', function()
     local heads, sharing, dimensions, capacity = 4, 2, 8, 70
-    local shape = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
+    local shape: tensor.Attention = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
+    local subgrouped: tensor.Attention =
+      { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity, subgroup = engine.subgroup }
     local shared = heads // sharing
     local rowsHeld = capacity * shared * dimensions
     local keys, values = held(nil, rowsHeld), held(nil, rowsHeld)
@@ -607,7 +613,8 @@ suite.describe('@jess/tensor on a GPU', function()
       local output = held(nil, #query)
       local steps = {
         engine:bind(tensor.kernels.attend(shape), { query = held(query), keys = keys, values = values, spans = spans }),
-        engine:bind(tensor.kernels.gather(shape), { spans = spans, output = output }),
+        -- An odd run gathers by shuffling, where the device can.
+        engine:bind(tensor.kernels.gather(if positions % 2 == 1 then subgrouped else shape), { spans = spans, output = output }),
       }
 
       for _, bound in steps do
