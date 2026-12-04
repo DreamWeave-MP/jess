@@ -22,6 +22,8 @@ export type Options = {
   --- How many parts a run is cut into, each a plan and a submission of its own: 1 by default. What
   --- goes from one part to another shares no memory, so more parts hold more.
   slices: number?,
+  --- Whether its plans time each pass, for `GpuPlan:timings`, which costs every run time on the CPU.
+  timed: boolean?,
   --- The most the graph may ask for: 4096 nodes, 16384 passes, and 4 GiB by default.
   limits: Limits?,
 }
@@ -750,6 +752,7 @@ local function graph(tools: Tools, options: Options): Graph
             name = if alone then `{named} alone` else named,
             buffers = declared,
             passes = described,
+            timed = options.timed,
           }
 
           made.plans[number], made.imports[number] = plan, given
