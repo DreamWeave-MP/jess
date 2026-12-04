@@ -544,38 +544,32 @@ local function graph(tools: Tools, options: Options): Graph
         end
       end
 
-      local asked, known = query.name, key.name
+      local asked = query.name
       local base = looking.base
+      local halves = looking.halves == true
+      local angles: GpuBuffer? = nil
       if base then
         if not (base >= 1 and base < 2 ^ 64) then
           fail(name, `its base is at least 1, not {base}`)
         end
 
-        local halves = looking.halves == true
         local turnKey = `{base} {dimensions}`
-        local angles = turns[turnKey]
-        if not angles then
+        local made = turns[turnKey]
+        if not made then
           count(name, capacity * dimensions * 4)
           local numbers = tools.turns(capacity, dimensions, base)
-          angles = device:buffer(buffer.len(numbers), 'storage')
-          angles:write(0, numbers)
-          turns[turnKey] = angles
+          made = device:buffer(buffer.len(numbers), 'storage')
+          made:write(0, numbers)
+          turns[turnKey] = made
         end
 
+        angles = made
         asked = plan(`{name} query`, positions * heads * dimensions, heads * dimensions)
-        known = plan(`{name} key`, positions * held, held)
         add(
           `{name} turn query`,
           kernels.rotate { heads = heads, dimensions = dimensions, halves = halves },
           true,
-          { input = query.name, turns = angles, output = asked },
-          step
-        )
-        add(
-          `{name} turn key`,
-          kernels.rotate { heads = heads // sharing, dimensions = dimensions, halves = halves },
-          true,
-          { input = key.name, turns = angles, output = known },
+          { input = query.name, turns = made, output = asked },
           step
         )
       end
@@ -583,9 +577,20 @@ local function graph(tools: Tools, options: Options): Graph
       local keys = plan(`{name} keys`, capacity * held, capacity * held, true)
       local answers = plan(`{name} values`, capacity * held, capacity * held, true)
       caches[keys], caches[answers] = true, true
-      local store = kernels.store { columns = held }
-      add(`{name} store keys`, store, true, { input = known, cache = keys }, step)
-      add(`{name} store values`, store, true, { input = value.name, cache = answers }, step)
+      -- The keys are turned as they are stored, beside the values.
+      local remembering: { [string]: Binding } = { key = key.name, value = value.name, keys = keys, values = answers }
+      if angles then
+        remembering.turns = angles
+      end
+
+      local remember = kernels.remember {
+        heads = heads // sharing,
+        dimensions = dimensions,
+        halves = halves,
+        turned = angles ~= nil,
+      }
+
+      add(`{name} store`, remember, true, remembering, step)
       local spec = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
       local each = heads * kernels.spans(capacity) * (dimensions + 4)
       local spans = plan(`{name} spans`, positions * each, each)

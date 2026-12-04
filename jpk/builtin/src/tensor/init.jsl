@@ -399,6 +399,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `softmax` | `columns`, `heads`, `causal` | | `values` | first position |
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
+| `remember` | `heads`, `dimensions`, `halves`, `turned` | `key`, `value`, `turns` | `keys`, `values` | first position |
 | `attend` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys`, `values` | `spans` | first position |
 | `gather` | `heads`, `sharing`, `dimensions`, `capacity` | `spans` | `output` | first position |
 | `topChunks` | `total`, `count` | `input` | `found` | |
@@ -422,8 +423,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
   `tanh`, and `gelu` (its `tanh` approximation) nothing.
 - `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it
   takes the row's mean away first, and adds `bias`.
-- `rotate` reads the cosines and sines of `tensor.turns`.
-- Attention is `rotate`, `store` for keys and for values, `attend`, and `gather`. A position sees
+- `rotate` reads the cosines and sines of `tensor.turns`. `remember` stores keys and values in their
+  caches, with `turned` turning the keys as `rotate` would on the way, by the same `turns`.
+- Attention is `rotate` for the queries, `remember`, `attend`, and `gather`. A position sees
   itself and those before it. `attend` takes the cache 16 rows a workgroup, and writes what each
   span gives each head to `spans`, which holds `tensor.kernels.spans(capacity)` × (`dimensions` + 4)
   numbers a head a position; `gather` puts each head's spans together.

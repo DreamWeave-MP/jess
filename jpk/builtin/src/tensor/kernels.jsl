@@ -1224,6 +1224,49 @@ function kernels.store(spec: { columns: number }): Kernel
   )
 end
 
+--- Puts rows of `key` and `value`, from row `at.y`, into the caches `keys` and `values`, from row
+--- `at.x`: `heads` heads of `dimensions` a row. With `turned` each key's pairs are turned first, as
+--- `rotate` turns them, by the angles of the position it is stored at.
+function kernels.remember(spec: { heads: number, dimensions: number, halves: boolean?, turned: boolean }): Kernel
+  local heads, dimensions = spec.heads, spec.dimensions
+  positive('remember', { heads = heads, ['half of its dimensions'] = dimensions / 2 })
+  local pairs, halves, turned = dimensions // 2, spec.halves == true, spec.turned
+  local reads: { [string]: ShaderType } = { key = shader.float, value = shader.float }
+  if turned then
+    reads.turns = shader.float
+  end
+
+  return compute(
+    `remember {heads}x{dimensions} {halves} {turned}`,
+    { WorkgroupSize },
+    true,
+    reads,
+    { keys = shader.float, values = shader.float },
+    function(frame)
+      local key, value = frame.pass.key, frame.pass.value
+      shader.when(shader.less(frame.id.x, uint(heads * pairs)), function()
+        local head, pair = frame.id.x / uint(pairs), frame.id.x % uint(pairs)
+        local within = head * uint(dimensions) + (if halves then pair else pair * uint(2))
+        local apart = uint(if halves then pairs else 1)
+        local from = (frame.at.y + frame.id.y) * uint(heads * dimensions) + within
+        local to = (frame.at.x + frame.id.y) * uint(heads * dimensions) + within
+        local left, right = key[from], key[from + apart]
+        if turned then
+          local turn = (frame.at.x + frame.id.y) * uint(dimensions) + pair * uint(2)
+          local cosine, sine = frame.pass.turns[turn], frame.pass.turns[turn + uint(1)]
+          left, right = left * cosine - right * sine, left * sine + right * cosine
+        end
+
+        shader.write(frame.pass.keys, to, left)
+        shader.write(frame.pass.keys, to + apart, right)
+        shader.write(frame.pass.values, to, value[from])
+        shader.write(frame.pass.values, to + apart, value[from + apart])
+      end)
+    end,
+    function(positions) return { groups(heads * pairs), positions } end
+  )
+end
+
 --- How many rows of a cache a workgroup of `attend` takes.
 local Span = 16
 

@@ -537,6 +537,46 @@ suite.describe('@jess/tensor on a GPU', function()
     end)
   end
 
+  for _, halves in { false, true } do
+    suite.it(`stores keys and values, turning the keys {if halves then 'by halves' else 'by neighbors'}`, function()
+      for _, turned in { false, true } do
+        for _, dimensions in { 2, 6, 64 } do
+          local heads, first, positions, base = 3, 5, 4, 10000
+          local key, value = random(heads * dimensions * positions, 1), random(heads * dimensions * positions, 1)
+          -- Rows before and after those it stores keep what they held.
+          local rows = (first + positions + 2) * heads * dimensions
+          local keys, values = held(table.create(rows, 7)), held(table.create(rows, 7))
+          local kernel = tensor.kernels.remember {
+            heads = heads,
+            dimensions = dimensions,
+            halves = halves,
+            turned = turned,
+          }
+
+          local bindings: { [string]: tensor.Bindable } = { key = held(key), value = held(value), keys = keys, values = values }
+          if turned then
+            bindings.turns = loaded(tensor.turns(first + positions + 2, dimensions, base))
+          end
+
+          local bound = engine:bind(kernel, bindings)
+          bound:at { first }
+          bound:run(positions)
+          local expectedKeys, expectedValues = table.create(rows, 7), table.create(rows, 7)
+          for row = 0, heads * positions - 1 do
+            local values = table.move(key, row * dimensions + 1, (row + 1) * dimensions, 1, {})
+            local stored = if turned then oracle.rotate(values, first + row // heads, base, halves) else values
+            local start = (first * heads + row) * dimensions
+            table.move(stored, 1, dimensions, start + 1, expectedKeys)
+            table.move(value, row * dimensions + 1, (row + 1) * dimensions, start + 1, expectedValues)
+          end
+
+          within(`{kernel.key} keys`, read(keys, rows), expectedKeys, function() return 8 * Unit end)
+          expect(read(values, rows)).toEqual(expectedValues)
+        end
+      end
+    end)
+  end
+
   suite.it('attends over a cache it fills, one position or many at a time', function()
     local heads, sharing, dimensions, capacity = 4, 2, 8, 70
     local shape = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
