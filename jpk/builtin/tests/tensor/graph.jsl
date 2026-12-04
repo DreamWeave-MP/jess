@@ -533,10 +533,13 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local model = graph:compile()
     model:run({ 0, 1 }, 0)
     device:commit()
-    local other = device:buffer(16, 'storage')
-    -- Room for the run's four buffers, and not for its workgroups.
+    -- Room for the run's four buffers, and not for its workgroups. What fills it makes nothing on
+    -- the GPU: tens of thousands of writes leave a driver of some machines stuck.
+    local filler = engine:graph { positions = 1, capacity = 1 }
+    filler:keep(filler:lookup('rows', embedding.tensor))
+    local plan = filler:compile().plans[1]
     while device.room.changes > 4 do
-      other:write(0, words { 0 })
+      plan:setWorkgroups(plan.order[1], 1)
     end
 
     expect(function() model:run({ 4, 5, 6, 7 }, 0) end).toThrow('no room for another change')
