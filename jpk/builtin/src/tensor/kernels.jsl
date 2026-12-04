@@ -59,6 +59,8 @@ local MostLanes = 32
 local MostWideLanes = 256
 local Busy = 32768
 local LongRow = 4
+--- How many lanes a round of a reduction folds into one.
+local Fold = 8
 
 local kernels = {}
 
@@ -665,17 +667,24 @@ local function multiplyEach(
       shader.write(shared, index + uint((number - 1) * size), mine.sum.value)
     end
 
-    local apart = lanes // 2
-    while apart >= 1 do
+    -- A round folds up to `Fold` lanes into one, so that few barriers are passed.
+    local remaining = lanes
+    while remaining > 1 do
+      local kept = remaining // math.min(Fold, remaining)
       shader.barrier()
-      shader.when(shader.less(lane, uint(apart)), function()
+      shader.when(shader.less(lane, uint(kept)), function()
         for number = 0, count - 1 do
           local place = index + uint(number * size)
-          shader.write(shared, place, shared[place] + shared[place + uint(apart)])
+          local folded = shared[place]
+          for other = 1, remaining // kept - 1 do
+            folded += shared[place + uint(other * kept)]
+          end
+
+          shader.write(shared, place, folded)
         end
       end)
 
-      apart //= 2
+      remaining = kept
     end
 
     shader.barrier()
@@ -1027,14 +1036,20 @@ local function workgroup(
 ): ShaderExpr
   local held = shader.shared(shader.float, size)
   shader.write(held, index, value)
-  local apart = size // 2
-  while apart >= 1 do
+  local remaining = size
+  while remaining > 1 do
+    local kept = remaining // math.min(Fold, remaining)
     shader.barrier()
-    shader.when(shader.less(index, uint(apart)), function()
-      shader.write(held, index, combine(held[index], held[index + uint(apart)]))
+    shader.when(shader.less(index, uint(kept)), function()
+      local folded = held[index]
+      for other = 1, remaining // kept - 1 do
+        folded = combine(folded, held[index + uint(other * kept)])
+      end
+
+      shader.write(held, index, folded)
     end)
 
-    apart //= 2
+    remaining = kept
   end
 
   shader.barrier()
