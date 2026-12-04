@@ -144,9 +144,11 @@ local Shapes: { Shape } = {
   { format = 'q4_0', rows = 4, columns = 64 },
   { format = 'q4_K', rows = 1, columns = 256 },
   { format = 'q4_K', rows = 66, columns = 512 },
+  { format = 'q4_K', rows = 3, columns = 2304 },
   { format = 'q6_K', rows = 1, columns = 256 },
   { format = 'q6_K', rows = 3, columns = 768 },
   { format = 'q6_K', rows = 65, columns = 512 },
+  { format = 'q6_K', rows = 5, columns = 1280 },
 }
 
 local function described(shape: Shape): string return `{shape.format} {shape.rows}×{shape.columns}` end

@@ -51,8 +51,14 @@ type Held = {
 
 local WorkgroupSize = 64
 
---- The most invocations that share a row of a decode step's multiply.
+--- The most invocations that share a row of a decode step's multiply, unless it has too few rows
+--- to keep the device busy: then up to `MostWideLanes`, until it has `Busy` invocations in all.
+--- Measured on the model's shapes, more lanes serve long rows and fewer rows an invocation short
+--- ones: lanes go up first only while each keeps `LongRow` units to read.
 local MostLanes = 32
+local MostWideLanes = 256
+local Busy = 32768
+local LongRow = 4
 
 local kernels = {}
 
@@ -440,10 +446,25 @@ local function multiplyEach(
     lanes *= 2
   end
 
-  local each = WorkgroupSize // lanes
   -- An invocation that reads slices reads them of `count` rows, so that what it reads of the
   -- activations, many times the bytes of the weights, serves them all.
   local count = format.sliceRows or 1
+  local function idle(): boolean return rows * lanes // count < Busy end
+
+  while idle() and units >= lanes * 2 * LongRow and lanes < MostWideLanes do
+    lanes *= 2
+  end
+
+  while idle() and count > 1 do
+    count //= 2
+  end
+
+  while idle() and lanes < units and lanes < MostWideLanes do
+    lanes *= 2
+  end
+
+  local size = math.max(WorkgroupSize, lanes)
+  local each = size // lanes
   local quarters = if columns % 4 == 0 then columns // 4 else columns
 
   local function body(frame: Frame)
@@ -602,9 +623,9 @@ local function multiplyEach(
     end
 
     -- Each row's sums in a run of the workgroup's size, halved until its first lane holds them all.
-    local shared = shader.shared(shader.float, WorkgroupSize * count)
+    local shared = shader.shared(shader.float, size * count)
     for number, mine in held do
-      shader.write(shared, index + uint((number - 1) * WorkgroupSize), mine.sum.value)
+      shader.write(shared, index + uint((number - 1) * size), mine.sum.value)
     end
 
     local apart = lanes // 2
@@ -612,7 +633,7 @@ local function multiplyEach(
       shader.barrier()
       shader.when(shader.less(lane, uint(apart)), function()
         for number = 0, count - 1 do
-          local place = index + uint(number * WorkgroupSize)
+          local place = index + uint(number * size)
           shader.write(shared, place, shared[place] + shared[place + uint(apart)])
         end
       end)
@@ -624,7 +645,7 @@ local function multiplyEach(
     shader.when(shader.equal(lane, uint(0)), function()
       for number, mine in held do
         shader.when(shader.less(mine.row, uint(rows)), function()
-          local sums = shared[index + uint((number - 1) * WorkgroupSize)]
+          local sums = shared[index + uint((number - 1) * size)]
           shader.write(frame.pass.output, frame.group.y * uint(total) + frame.at.y + mine.row, sums)
         end)
       end
@@ -632,8 +653,8 @@ local function multiplyEach(
   end
 
   return compute(
-    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {count}`,
-    { WorkgroupSize },
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {count} of {lanes}`,
+    { size },
     true,
     { input = elementOf(columns), weights = shader.uint },
     { output = shader.float },
