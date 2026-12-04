@@ -21,6 +21,7 @@ mod commit;
 mod compute;
 mod contained;
 mod draw_set;
+mod gate;
 mod live;
 mod load;
 mod pass;
@@ -236,7 +237,7 @@ pub struct Gpu {
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     instance: &'static wgpu::Instance,
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
-    adapter: wgpu::Adapter,
+    adapter: contained::Contained<wgpu::Adapter>,
     device: contained::Contained<wgpu::Device>,
     queue: contained::Contained<wgpu::Queue>,
     info: GpuInfo,
@@ -323,6 +324,12 @@ impl Gpu {
         let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         let mut found = None;
         'search: for (instance, backends) in [(&PRIMARY, wgpu::Backends::PRIMARY), (&FALLBACK, wgpu::Backends::GL)] {
+            // Every adapter wgpu finds on OpenGL shares the instance's one context, which only
+            // one thread at a time may make current.
+            if backends == wgpu::Backends::GL {
+                gate::keep();
+            }
+            let _entered = gate::enter();
             let instance: &'static wgpu::Instance = instance.get_or_init(|| self::instance(backends));
             for force_fallback_adapter in [false, true] {
                 let options = wgpu::RequestAdapterOptions {
@@ -379,8 +386,13 @@ impl Gpu {
             },
             ..wgpu::DeviceDescriptor::default()
         };
+        if adapter.get_info().backend == wgpu::Backend::Gl {
+            gate::keep();
+        }
+        let entered = gate::enter();
         let (device, queue) =
             pollster::block_on(adapter.request_device(&descriptor)).map_err(|error| GpuError::Device(error.to_string()))?;
+        drop(entered);
         // An error no scope catches would panic in wgpu's default handler; every call here opens a
         // scope, so this only ever sees what slips past one, and drops it rather than abort.
         device.on_uncaptured_error(Arc::new(|_| {}));
@@ -435,7 +447,7 @@ impl Gpu {
         };
         Ok(Gpu {
             instance,
-            adapter,
+            adapter: contained::Contained::new(adapter),
             device: contained::Contained::new(device),
             queue: contained::Contained::new(queue),
             info,
@@ -511,6 +523,7 @@ fn checked_on<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, G
 /// Luau would end the process. What wgpu was in the middle of is unknown then, so the device is
 /// given up, and what is asked of it afterwards fails.
 fn guarded<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, GpuError> {
+    let _entered = gate::enter();
     panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
         // A second panic says nothing the first didn't.
         drop(panic::catch_unwind(AssertUnwindSafe(|| device.destroy())));

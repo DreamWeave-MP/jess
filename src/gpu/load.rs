@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::buffer::check_range;
+use super::contained::Contained;
 use super::live::{Kind, Live, Token};
 use super::{Buffer, Gpu, GpuError, checked_on, guarded, polled};
 
@@ -248,8 +249,8 @@ impl Gpu {
         let (jobs, waiting) = channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let worker = Worker {
-            device: (*self.device).clone(),
-            queue: (*self.queue).clone(),
+            device: Contained::new((*self.device).clone()),
+            queue: Contained::new((*self.queue).clone()),
             live: Arc::clone(&self.live),
             stopping: Arc::clone(&stopping),
             staging: Vec::new(),
@@ -270,15 +271,15 @@ impl Gpu {
 
 /// A staging buffer, mapped for the next chunk once `ready` says so.
 struct Staging {
-    raw: wgpu::Buffer,
+    raw: Contained<wgpu::Buffer>,
     ready: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>,
     _live: Token,
 }
 
 /// The loading thread.
 struct Worker {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: Contained<wgpu::Device>,
+    queue: Contained<wgpu::Queue>,
     live: Arc<Live>,
     stopping: Arc<AtomicBool>,
     staging: Vec<Staging>,
@@ -367,7 +368,7 @@ impl Worker {
                 })
             })?;
             self.staging.push(Staging {
-                raw,
+                raw: Contained::new(raw),
                 ready: Arc::new(Mutex::new(Some(Ok(())))),
                 _live: self.live.sized(Kind::Buffer, CHUNK),
             });

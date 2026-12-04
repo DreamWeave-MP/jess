@@ -87,6 +87,8 @@ impl Gpu {
     where
         W: Into<wgpu::SurfaceTarget<'static>> + Clone + Send + 'static,
     {
+        // OpenGL makes its context current for a surface and what it offers.
+        let _entered = super::gate::enter();
         let raw = self.raw_surface(window.clone().into())?;
         let capabilities = raw.get_capabilities(&self.adapter);
         if capabilities.formats.is_empty() {

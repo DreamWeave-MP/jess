@@ -7,6 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 
 /// Something of wgpu's. A panic while it is freed goes no further: a script's objects are freed by
 /// Luau's collector, which a panic would end the process from. What it had left to free is leaked.
+/// It is freed inside the [gate](super::gate), as every call into wgpu is.
 pub struct Contained<T>(ManuallyDrop<T>);
 
 impl<T> Contained<T> {
@@ -44,6 +45,7 @@ impl<T: fmt::Debug> fmt::Debug for Contained<T> {
 
 impl<T> Drop for Contained<T> {
     fn drop(&mut self) {
+        let _entered = super::gate::enter();
         let freed = panic::catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: this is the only place that drops it, and nothing reads it after.
             unsafe { ManuallyDrop::drop(&mut self.0) };
