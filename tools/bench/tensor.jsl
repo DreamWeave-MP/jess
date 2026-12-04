@@ -36,7 +36,7 @@ for _, shape in Shapes do
     local embedding = arena:tensor('f32', { 64, columns })
     local line = `{rows}x{columns} {format}`
     for _, positions in { 1, 32 } do
-      local graph = engine:graph { name = 'timed', positions = positions, capacity = 64 }
+      local graph = engine:graph { name = 'timed', positions = positions, capacity = 64, timed = true }
       local answer = graph:multiply('multiply', graph:lookup('input', embedding), weights)
       graph:keep(answer)
       local model = graph:compile()
