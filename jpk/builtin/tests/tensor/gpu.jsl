@@ -10,6 +10,13 @@ local tensor = require '@jess/tensor'
 local test = require '@jess/test'
 local expect = test.expect
 local suite = test.new()
+-- A report comes at the end, so a case that never ends is known by the last number said.
+local case = 0
+suite.beforeEach(function()
+  case += 1
+  print(`case {case}`)
+end)
+
 
 local Unit = 2 ^ -23
 

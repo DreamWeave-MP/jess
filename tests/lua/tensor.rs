@@ -2,6 +2,7 @@
 //! (`jpk/builtin/tests/tensor`), run here because a package's tests can't skip a machine without one.
 
 use std::fs::{self, File};
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -38,6 +39,10 @@ fn suite(test: &str, name: &str) {
         }
         thread::sleep(Duration::from_millis(50));
     };
+    if status.is_none() {
+        // Past the harness, which shows nothing of a test that doesn't end: what follows may not.
+        io::stderr().write_all(&fs::read(&said).unwrap()).unwrap();
+    }
     // Where one that never ends is stuck, which a Mac can say of a process.
     let stuck = if status.is_none() && cfg!(target_os = "macos") {
         let sampled = Command::new("sample").arg(child.id().to_string()).arg("3").output();
@@ -50,7 +55,6 @@ fn suite(test: &str, name: &str) {
     };
     if status.is_none() {
         child.kill().unwrap();
-        child.wait().unwrap();
     }
     let output = fs::read(&said).unwrap();
     assert!(
