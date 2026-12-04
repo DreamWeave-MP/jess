@@ -21,6 +21,9 @@ export type Format = {
   --- was fastest where they were measured.
   slices: number?,
   sliceRows: number?,
+  --- The largest a whole number of a block is, in size: what its weights are no larger than, scaled,
+  --- with the offset's size beside.
+  extent: number?,
 }
 
 --- Part of a block: `values` are whole numbers, four to a vector in element order. Each stands for
@@ -43,10 +46,10 @@ local Formats: { [string]: Format } = {
   f32 = { name = 'f32', elements = 1, halves = 2, whole = true, together = 16 },
   u32 = { name = 'u32', elements = 1, halves = 2, whole = true, together = 16 },
   f16 = { name = 'f16', elements = 1, halves = 1, whole = false, together = 16 },
-  q8_0 = { name = 'q8_0', elements = 32, halves = 17, whole = false, together = 8, slices = 4, sliceRows = 4 },
-  q4_0 = { name = 'q4_0', elements = 32, halves = 9, whole = false, together = 4, slices = 4, sliceRows = 4 },
-  q4_K = { name = 'q4_K', elements = 256, halves = 72, whole = false, together = 4, slices = 16, sliceRows = 4 },
-  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false, together = 4, slices = 16, sliceRows = 2 },
+  q8_0 = { name = 'q8_0', elements = 32, halves = 17, whole = false, together = 8, slices = 4, sliceRows = 4, extent = 128 },
+  q4_0 = { name = 'q4_0', elements = 32, halves = 9, whole = false, together = 4, slices = 4, sliceRows = 4, extent = 8 },
+  q4_K = { name = 'q4_K', elements = 256, halves = 72, whole = false, together = 4, slices = 16, sliceRows = 4, extent = 15 },
+  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false, together = 4, slices = 16, sliceRows = 2, extent = 32 },
 }
 
 local formats = {}

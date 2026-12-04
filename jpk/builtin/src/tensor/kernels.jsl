@@ -283,11 +283,17 @@ function kernels.halves(spec: { columns: number }): Kernel
   )
 end
 
---- The most positions `multiplyHalves` holds at once, and the sixteen a matrix does.
-local Wide, Side = 128, 16
+--- The most positions `multiplyHalves` holds at once, and the sixteen a matrix does. It holds fewer,
+--- down to `Narrow`, where a matrix has too few rows for `Crowd` workgroups: what was fastest where it
+--- was measured.
+local Wide, Side, Narrow, Crowd = 128, 16, 32, 128
 
---- Whether `multiplyHalves` can multiply this much: whole matrices of a format whose blocks are 256
---- elements on whole words.
+--- The rows a workgroup of `multiplyHalves` takes, the columns it unpacks at once, and the halves
+--- a row of them takes in the memory it shares: eight more than it holds, so that the rows a matrix
+--- reads start in other banks.
+local Tall, Chunk, Stride = 32, 32, 40
+
+--- Whether `multiplyHalves` can multiply this much: whole matrices of a format of 256-element blocks.
 function kernels.multipliesHalves(spec: {
   format: string,
   rows: number,
@@ -296,9 +302,9 @@ function kernels.multipliesHalves(spec: {
   phase: number,
   positions: number,
 }): boolean
-  return spec.format == 'q4_K'
+  return (spec.format == 'q4_K' or spec.format == 'q6_K')
     and spec.phase == 0
-    and spec.rows % Side == 0
+    and spec.rows % Tall == 0
     -- Its results start on whole sixteens of bytes, whichever position's they are.
     and spec.total % 4 == 0
     and spec.columns % 256 == 0
@@ -322,100 +328,114 @@ function kernels.multiplyHalves(spec: {
 
   local format, rows, columns, total = formats.of(spec.format), spec.rows, spec.columns, spec.total
   local together = math.min(Wide, spec.positions)
+  while together > Narrow and rows // Tall * math.ceil(spec.positions / together) < Crowd do
+    together = math.max(Narrow, math.ceil(together / 2 / Side) * Side)
+  end
   local count = columns // format.elements
+  -- A workgroup takes `Tall` rows, an invocation each, and `together` positions, a chunk of
+  -- `Chunk` columns at a time: it unpacks the rows' weights of the chunk into memory it shares,
+  -- then multiplies them sixteen by sixteen by the activations, which it reads where they are. A
+  -- position past the run reads what the matrix moves back inside the buffer, and is never written.
+  local tiles, parts = Tall // Side, together // Side
   return compute(
     `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}`,
-    { Side * 2 },
+    { Tall },
     true,
     { halves = shader.uint, weights = shader.uint, count = shader.uint },
     { output = shader.float },
     function(frame)
-      local pass = frame.pass
-      local tile = shader.halves(Side * format.elements)
-      local first = frame.group.x * uint(Side)
-      local mine = shader.bitAnd(frame.index, uint(Side - 1))
-      local half = shader.shiftRight(frame.index, uint(4))
+      local pass, index = frame.pass, frame.index
+      local weighed = shader.halves(Tall * Stride)
+      local first = frame.group.x * uint(Tall)
       local position = frame.group.y * uint(together)
       local left = pass.count[uint(0)] - position
-      local sums: { ShaderMatrix } = {}
-      for part = 1, together // Side do
-        sums[part] = shader.matrix()
-      end
-
-      local function eachSum(body: (sum: ShaderMatrix, start: ShaderExpr) -> ())
-        for part, sum in sums do
-          local skipped = (part - 1) * Side
-          shader.when(shader.less(uint(skipped), left), function()
-            body(sum, position + uint(skipped))
-          end)
+      local sums: { { ShaderMatrix } } = {}
+      local lefts: { ShaderFactor } = {}
+      for tile = 1, tiles do
+        sums[tile], lefts[tile] = {}, shader.factor 'left'
+        for part = 1, parts do
+          sums[tile][part] = shader.matrix()
         end
       end
 
+      local right = shader.factor 'right'
       local spoiled = shader.var(uint(0))
       each(count, function(block)
-        local row = (first + mine) * uint(count) + block
-        local start = frame.at.x + row * uint(format.halves // 2)
-        -- Half the invocations unpack the first half of a block, and half the second.
-        local function unpack(side: number)
-          local groups = formats.decode(format, reader(pass.weights, start, 0), spec.packed)
-          local size = #groups // 2
-          local place = side * format.elements // 2
-          for number = side * size + 1, (side + 1) * size do
-            local group = groups[number]
-            local scale = assert(group.scale)
-            local most: ShaderExpr? = nil
-            for _, values in group.values do
-              local scaled = values * scale
-              local weights = if group.offset then scaled - group.offset else scaled
-              local magnitudes = shader.abs(weights)
-              local largest = shader.max(
-                shader.max(magnitudes.x, magnitudes.y),
-                shader.max(magnitudes.z, magnitudes.w)
-              )
-              most = if most then shader.max(most, largest) else largest
-              tile:write(mine * uint(format.elements) + uint(place), weights)
-              place += 4
-            end
-
-            -- A row with a weight that doesn't fit a half gives NaNs, as `halves` has it.
-            local fits = shader.less(assert(most), LargestHalf)
-            spoiled:set(shader.bitOr(spoiled.value, shader.select(fits, uint(0), uint(FloatNaN))))
+        local start, _, odd = aligned(frame.at.x, 0, format.halves, (first + index) * uint(count) + block)
+        local fours: { ShaderExpr } = {}
+        local bound: ShaderExpr? = nil
+        for _, group in formats.decode(format, reader(pass.weights, start, 0, odd), spec.packed) do
+          local scale = assert(group.scale)
+          local most = shader.abs(scale) * assert(format.extent)
+          most = if group.offset then most + shader.abs(group.offset) else most
+          bound = if bound then shader.max(bound, most) else most
+          for _, values in group.values do
+            local scaled = values * scale
+            table.insert(fours, if group.offset then scaled - group.offset else scaled)
           end
         end
 
-        shader.when(
-          shader.equal(half, uint(0)),
-          function() unpack(0) end,
-          function() unpack(1) end
-        )
-        shader.barrier()
-        each(format.elements // Side, function(part)
-          local column = part * uint(Side)
-          local across = block * uint(format.elements) + column
-          eachSum(function(sum, from)
-            local place = from * uint(columns) + across
-            sum:add(tile, column, uint(format.elements), pass.halves, place, uint(columns))
-          end)
+        for chunk = 0, format.elements // Chunk - 1 do
+          for number = 1, Chunk // 4 do
+            weighed:write(index * uint(Stride) + uint((number - 1) * 4), fours[chunk * Chunk // 4 + number])
+          end
+
+          shader.barrier()
+          for step = 0, Chunk // Side - 1 do
+            for tile, factor in lefts do
+              factor:load(weighed, uint((tile - 1) * Side * Stride + step * Side), uint(Stride))
+            end
+
+            for part = 1, parts do
+              local column = block * uint(format.elements) + uint(chunk * Chunk + step * Side)
+              right:load(pass.halves, (position + uint((part - 1) * Side)) * uint(columns) + column, uint(columns))
+              for tile = 1, tiles do
+                sums[tile][part]:addProduct(lefts[tile], right)
+              end
+            end
+          end
+
+          shader.barrier()
+        end
+
+        -- A row with a weight that doesn't fit a half gives NaNs, as `halves` has it. What its
+        -- scales allow is enough to clear nearly every block, so only the rest look at each weight.
+        shader.when(shader.notEqual(shader.less(assert(bound), LargestHalf), true), function()
+          local most: ShaderExpr? = nil
+          for _, weights in fours do
+            local magnitudes = shader.abs(weights)
+            local biggest = shader.max(shader.max(magnitudes.x, magnitudes.y), shader.max(magnitudes.z, magnitudes.w))
+            most = if most then shader.max(most, biggest) else biggest
+          end
+
+          local lost = shader.select(shader.less(assert(most), LargestHalf), uint(0), uint(FloatNaN))
+          spoiled:set(shader.bitOr(spoiled.value, lost))
         end)
-        shader.barrier()
       end)
 
-      eachSum(function(sum, from)
-        sum:write(pass.output, from * uint(total) + frame.at.y + first, uint(total))
-      end)
+      for tile = 1, tiles do
+        for part, sum in sums[tile] do
+          local skipped = (part - 1) * Side
+          shader.when(shader.less(uint(skipped), left), function()
+            local from = position + uint(skipped)
+            sum:write(pass.output, from * uint(total) + frame.at.y + first + uint((tile - 1) * Side), uint(total))
+          end)
+        end
+      end
+
       -- Over what the matrices wrote. Halves can't carry a NaN there: a float that is one is written
       -- as any half the driver likes.
       shader.barrier()
       shader.when(shader.notEqual(spoiled.value, uint(0)), function()
         each(together, function(number)
           shader.when(shader.less(number, shader.bitAnd(left + uint(Side - 1), uint(0xfffffff0))), function()
-            local place = (position + number) * uint(total) + frame.at.y + first + mine
+            local place = (position + number) * uint(total) + frame.at.y + first + index
             shader.write(pass.output, place, shader.bitcastFloat(spoiled.value))
           end)
         end)
       end)
     end,
-    function(positions) return { rows // Side, math.ceil(positions / together) } end
+    function(positions) return { rows // Tall, math.ceil(positions / together) } end
   )
 end
 

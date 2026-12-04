@@ -29,11 +29,20 @@ local function floats(values: { number }): GpuBuffer
   return made
 end
 
-local function weights(rows: number, columns: number): buffer
-  local size = oracle.bytes('q4_K', rows * columns)
+--- Random blocks of `format`, q4_K or q6_K, whose scales are at most a half.
+local function weights(format: string, rows: number, columns: number): buffer
+  local size = oracle.bytes(format, rows * columns)
   local bytes = buffer.create(math.ceil(size / 16) * 16)
   for index = 0, size - 1 do
     buffer.writeu8(bytes, index, math.random(0, 255))
+  end
+
+  if format == 'q6_K' then
+    for base = 0, size - 1, 210 do
+      buffer.writeu16(bytes, base + 208, math.random(0, 0x3800))
+    end
+
+    return bytes
   end
 
   for base = 0, size - 1, 144 do
@@ -107,12 +116,14 @@ suite.describe('matrices', function()
     return
   end
 
-  for _, shape in { { 16, 256 }, { 48, 512 } } do
-    local rows, columns = shape[1], shape[2]
-    suite.it(`multiply q4_K {rows}×{columns}`, function()
-      for _, positions in if columns == 256 then { 16, 144 } else { 64 } do
+  -- A q6_K block takes 105 halves, so a row of one starts in the middle of a word every other row.
+  for _, shape in { { 'q4_K', 32, 256 }, { 'q4_K', 96, 512 }, { 'q6_K', 32, 256 }, { 'q6_K', 96, 512 } } do
+    local format, rows, columns = shape[1] :: string, shape[2] :: number, shape[3] :: number
+    suite.it(`multiply {format} {rows}×{columns}`, function()
+      -- 80 positions are held 32 at a time where a matrix has few rows, so the last workgroup holds 16.
+      for _, positions in if columns == 256 then { 16, 80, 144 } else { 64 } do
         for _, now in { 1, positions - 15, positions } do
-          local bytes = weights(rows, columns)
+          local bytes = weights(format, rows, columns)
           local values: { number } = {}
           for index = 1, positions * columns do
             values[index] = math.random(-1024, 1024) / 1000
@@ -124,9 +135,9 @@ suite.describe('matrices', function()
             values[index] = buffer.readf32(exact, (index - 1) * 4)
           end
 
-          local expected, sizes = oracle.multiply('q4_K', bytes, 0, rows, columns, values)
+          local expected, sizes = oracle.multiply(format, bytes, 0, rows, columns, values)
           local kernel = tensor.kernels.multiplyHalves {
-            format = 'q4_K',
+            format = format,
             rows = rows,
             columns = columns,
             -- Four more rows before and after, as another window of the matrix would be.
@@ -192,7 +203,7 @@ suite.describe('matrices', function()
     local embedding = device:buffer(buffer.len(rows), 'storage')
     embedding:write(0, rows)
     local function matrix(first: buffer?): (buffer, tensor.Tensor)
-      local bytes = first or weights(32, columns)
+      local bytes = first or weights('q4_K', 32, columns)
       local held = device:buffer(buffer.len(bytes), 'storage')
       held:write(0, bytes)
       return bytes, tensor.view(held, 0, 'q4_K', { 32, columns })
@@ -308,6 +319,10 @@ suite.describe('matrices', function()
       local spec = { format = 'q4_K', rows = 32, columns = 256, total = total, phase = 0, positions = 64, packed = true }
       expect(tensor.kernels.multipliesHalves(spec)).toBe(fits)
     end
+
+    -- A workgroup takes 32 rows.
+    local spec = { format = 'q4_K', rows = 48, columns = 256, total = 48, phase = 0, positions = 64, packed = true }
+    expect(tensor.kernels.multipliesHalves(spec)).toBe(false)
   end)
 
   suite.it('move back inside what holds them', function()
