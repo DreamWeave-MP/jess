@@ -16,6 +16,11 @@ export type Format = {
   --- How many positions a matrix of it is multiplied by at once, which is what was fastest where it
   --- was measured: unpacked weights cost little to hold, and packed ones crowd out the sums.
   together: number,
+  --- How many invocations share a block, each reading its own words of it, where they can, and how
+  --- many rows each reads at once: what it reads of the activations serves them all. Both are what
+  --- was fastest where they were measured.
+  slices: number?,
+  sliceRows: number?,
 }
 
 --- Part of a block: `values` are whole numbers, four to a vector in element order. Each stands for
@@ -26,14 +31,22 @@ export type Group = { scale: ShaderExpr?, offset: ShaderExpr?, values: { ShaderE
 --- and `half(half)` the 16 bits there, low in a `UInt`.
 export type Reader = { word: (half: number) -> ShaderExpr, half: (half: number) -> ShaderExpr }
 
+--- The word that starts at a half of a row, which only the GPU knows.
+export type At = (half: ShaderExpr) -> ShaderExpr
+
+--- Part of a block as one of the invocations sharing it reads it: `values` are vectors of whole
+--- numbers whose first element is `place` fours into the block, each standing for
+--- `scale * value - offset`.
+export type Slice = { scale: ShaderExpr, offset: ShaderExpr?, values: { ShaderExpr }, place: ShaderExpr }
+
 local Formats: { [string]: Format } = {
   f32 = { name = 'f32', elements = 1, halves = 2, whole = true, together = 16 },
   u32 = { name = 'u32', elements = 1, halves = 2, whole = true, together = 16 },
   f16 = { name = 'f16', elements = 1, halves = 1, whole = false, together = 16 },
-  q8_0 = { name = 'q8_0', elements = 32, halves = 17, whole = false, together = 8 },
-  q4_0 = { name = 'q4_0', elements = 32, halves = 9, whole = false, together = 4 },
-  q4_K = { name = 'q4_K', elements = 256, halves = 72, whole = false, together = 4 },
-  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false, together = 4 },
+  q8_0 = { name = 'q8_0', elements = 32, halves = 17, whole = false, together = 8, slices = 4, sliceRows = 4 },
+  q4_0 = { name = 'q4_0', elements = 32, halves = 9, whole = false, together = 4, slices = 4, sliceRows = 4 },
+  q4_K = { name = 'q4_K', elements = 256, halves = 72, whole = false, together = 4, slices = 8, sliceRows = 4 },
+  q6_K = { name = 'q6_K', elements = 256, halves = 105, whole = false, together = 4, slices = 8, sliceRows = 2 },
 }
 
 local formats = {}
@@ -185,6 +198,110 @@ local function q6K(read: Reader, packed: boolean): { Group }
   return groups
 end
 
+--- The low or high 16 bits of a word, as the float they hold.
+local function halfOf(word: ShaderExpr, high: boolean, packed: boolean): ShaderExpr
+  local bits = if high then shader.shiftRight(word, uint(16)) else shader.bitAnd(word, uint(0xffff))
+  return formats.half(bits, packed)
+end
+
+--- Slice `slice` of 4 reads two of the eight words of a q8_0 block.
+local function q8Slice(at: At, block: ShaderExpr, slice: ShaderExpr, packed: boolean): { Slice }
+  local first = block + uint(1) + slice * uint(4)
+  return {
+    {
+      scale = halfOf(at(block), false, packed),
+      values = { signedBytes(at(first)), signedBytes(at(first + uint(2))) },
+      place = slice * uint(2),
+    },
+  }
+end
+
+--- Slice `slice` of 4 reads one of the four words of a q4_0 block: four elements from its low
+--- nibbles, and the four sixteen later from its high ones.
+local function q4Slice(at: At, block: ShaderExpr, slice: ShaderExpr, packed: boolean): { Slice }
+  local word = at(block + uint(1) + slice * uint(2))
+  local scale = halfOf(at(block), false, packed)
+  return {
+    { scale = scale, values = { unsignedBytes(low(word)) - 8 }, place = slice },
+    { scale = scale, values = { unsignedBytes(high(word)) - 8 }, place = slice + uint(4) },
+  }
+end
+
+--- Slice `slice` of 8 reads four of the 32 words of a q4_K block's numbers: sixteen elements of an
+--- even group from their low nibbles, and the sixteen beside them of the odd group after it from
+--- their high ones.
+local function q4KSlice(at: At, block: ShaderExpr, slice: ShaderExpr, packed: boolean): { Slice }
+  local header = at(block)
+  local scale, least = halfOf(header, false, packed), halfOf(header, true, packed)
+  local words = { at(block + uint(2)), at(block + uint(4)), at(block + uint(6)) }
+  local six, two = uint(0x3f3f3f3f), uint(0x30303030)
+  local function upper(word: ShaderExpr): ShaderExpr
+    return shader.bitAnd(shader.shiftRight(word, uint(2)), two)
+  end
+
+  -- The groups are 2 * pair and the one after; their scales are the x and y of a vector of four
+  -- groups' scales, or its z and w, as are their minimums.
+  local pair = slice / uint(2)
+  local later, second = shader.greaterEqual(pair, uint(2)), shader.equal(pair % uint(2), uint(1))
+  local function pick(first: ShaderExpr, last: ShaderExpr): (ShaderExpr, ShaderExpr)
+    local four = shader.select(later, unsignedBytes(last), unsignedBytes(first))
+    return shader.select(second, four.z, four.x), shader.select(second, four.w, four.y)
+  end
+
+  local scaleEven, scaleOdd = pick(shader.bitAnd(words[1], six), shader.bitOr(low(words[3]), upper(words[1])))
+  local leastEven, leastOdd = pick(shader.bitAnd(words[2], six), shader.bitOr(high(words[3]), upper(words[2])))
+  local first = block + uint(8) + slice * uint(8)
+  local lows: { ShaderExpr }, highs: { ShaderExpr } = {}, {}
+  for index = 0, 3 do
+    local word = at(first + uint(index * 2))
+    lows[index + 1] = unsignedBytes(low(word))
+    highs[index + 1] = unsignedBytes(high(word))
+  end
+
+  local place = pair * uint(16) + slice % uint(2) * uint(4)
+  return {
+    { scale = scale * scaleEven, offset = least * leastEven, values = lows, place = place },
+    { scale = scale * scaleOdd, offset = least * leastOdd, values = highs, place = place + uint(8) },
+  }
+end
+
+--- Slice `slice` of 8 reads eight bytes of each quarter of a q6_K block's low bits and the eight of
+--- its high bits that complete them: eight elements of each of four groups of sixteen.
+local function q6KSlice(at: At, block: ShaderExpr, slice: ShaderExpr, packed: boolean): { Slice }
+  local half, quarter = slice / uint(4), slice % uint(4)
+  local scale = halfOf(at(block + uint(104)), false, packed)
+  -- Group `quarter / 2` of each 32 elements: bytes half * 8 + quarter / 2 + 2 * group of the
+  -- scales, the first two groups' in one word and the last two's in the next.
+  local scaleWords = { at(block + uint(96) + half * uint(4)), at(block + uint(98) + half * uint(4)) }
+  local shift = quarter / uint(2) * uint(8)
+  local function groupScale(group: number): ShaderExpr
+    local word = shader.shiftRight(scaleWords[group // 2 + 1], shift + uint(group % 2 * 16))
+    return scale * signedBytes(word).x
+  end
+
+  local lowBits = block + half * uint(32) + quarter * uint(4)
+  local highBits = block + uint(64) + half * uint(16) + quarter * uint(4)
+  local slices: { Slice } = {}
+  for group = 0, 3 do
+    local values: { ShaderExpr } = {}
+    for part = 0, 1 do
+      local word = at(lowBits + uint(group % 2 * 16 + part * 2))
+      local bits = shader.shiftRight(at(highBits + uint(part * 2)), uint(group * 2))
+      local upper = shader.shiftLeft(shader.bitAnd(bits, uint(0x03030303)), uint(4))
+      local lower = if group < 2 then low(word) else high(word)
+      values[part + 1] = unsignedBytes(shader.bitOr(lower, upper)) - 32
+    end
+
+    slices[group + 1] = {
+      scale = groupScale(group),
+      values = values,
+      place = half * uint(32) + quarter * uint(2) + uint(group * 8),
+    }
+  end
+
+  return slices
+end
+
 local Decoders: { [string]: (Reader, boolean) -> { Group } } = {
   q8_0 = q8,
   q4_0 = q4,
@@ -200,6 +317,23 @@ function formats.decode(format: Format, read: Reader, packed: boolean): { Group 
   end
 
   return decode(read, packed)
+end
+
+local Slicers: { [string]: (At, ShaderExpr, ShaderExpr, boolean) -> { Slice } } = {
+  q8_0 = q8Slice,
+  q4_0 = q4Slice,
+  q4_K = q4KSlice,
+  q6_K = q6KSlice,
+}
+
+--- Slice `slice` of the `slices` of the block that starts at half `block` of a row, read by `at`.
+function formats.slice(format: Format, at: At, block: ShaderExpr, slice: ShaderExpr, packed: boolean): { Slice }
+  local decode = Slicers[format.name]
+  if not decode then
+    error(`@jess/tensor: {format.name} has no slices to decode`)
+  end
+
+  return decode(at, block, slice, packed)
 end
 
 return table.freeze(formats)
