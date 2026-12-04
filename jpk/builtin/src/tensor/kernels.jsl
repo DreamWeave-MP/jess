@@ -948,22 +948,51 @@ function kernels.chain(spec: { columns: number, inputs: number, steps: { Step } 
   )
 end
 
---- The sum over a row of what `body` makes of each element.
-local function rowSum(
-  place: ShaderExpr,
-  columns: number,
-  first: ShaderExpr,
-  body: (value: ShaderExpr) -> ShaderExpr
+--- The invocations of a workgroup that works through one row together.
+local Wide = 256
+
+--- What `combine` makes of `value` over a workgroup of `size`, a power of two: halved in memory the
+--- workgroup shares until the first invocation holds it. Every invocation reaches it, and gets it.
+local function workgroup(
+  value: ShaderExpr,
+  index: ShaderExpr,
+  size: number,
+  combine: (left: ShaderExpr, right: ShaderExpr) -> ShaderExpr
 ): ShaderExpr
-  local sum = shader.var(one(shader.float(0), columns % 4 == 0))
-  local count = if columns % 4 == 0 then columns // 4 else columns
-  each(count, function(index) sum:set(sum.value + body(place[first + index])) end)
-  local total = sum.value
-  return if columns % 4 == 0 then shader.dot(total, shader.vec4(1, 1, 1, 1)) else total
+  local held = shader.shared(shader.float, size)
+  shader.write(held, index, value)
+  local apart = size // 2
+  while apart >= 1 do
+    shader.barrier()
+    shader.when(shader.less(index, uint(apart)), function()
+      shader.write(held, index, combine(held[index], held[index + uint(apart)]))
+    end)
+
+    apart //= 2
+  end
+
+  shader.barrier()
+  return held[uint(0)]
+end
+
+local function add(left: ShaderExpr, right: ShaderExpr): ShaderExpr return left + right end
+
+--- Runs `body` over the places of `count` that invocation `index` of `Wide` takes: its own, and
+--- every `Wide`th after it.
+local function strided(count: number, index: ShaderExpr, body: (place: ShaderExpr) -> ())
+  each(math.ceil(count / Wide), function(round)
+    local place = index + round * uint(Wide)
+    if count % Wide == 0 then
+      body(place)
+      return
+    end
+
+    shader.when(shader.less(place, uint(count)), function() body(place) end)
+  end)
 end
 
 --- Each row over the root of its mean square, times `weight`; with `center`, each row less its mean
---- first, times `weight` plus `bias`.
+--- first, times `weight` plus `bias`. A workgroup takes a row.
 function kernels.norm(spec: { columns: number, epsilon: number, center: boolean }): Kernel
   local columns = spec.columns
   positive('norm', { columns = columns })
@@ -977,70 +1006,85 @@ function kernels.norm(spec: { columns: number, epsilon: number, center: boolean 
 
   return compute(
     `norm {columns} {spec.epsilon} {spec.center}`,
-    { WorkgroupSize },
+    { Wide },
     false,
     reads,
     { output = element },
     function(frame)
-      local input, index = frame.pass.input, frame.id.x
-      shader.when(shader.less(index, uint(count)), function()
-        local first = frame.id.y * uint(count)
-        local mean: ShaderExpr? = nil
-        if spec.center then
-          mean = one(rowSum(input, columns, first, function(value) return value end) / columns, vectors)
-        end
+      local input, index = frame.pass.input, frame.index
+      local first = frame.group.y * uint(count)
+      local function total(body: (value: ShaderExpr) -> ShaderExpr): ShaderExpr
+        local sum = shader.var(one(shader.float(0), vectors))
+        strided(count, index, function(place) sum:set(sum.value + body(input[first + place])) end)
+        local mine = if vectors then shader.dot(sum.value, shader.vec4(1, 1, 1, 1)) else sum.value
+        return workgroup(mine, index, Wide, add)
+      end
 
-        local squares = rowSum(input, columns, first, function(value)
-          local centered = if mean then value - mean else value
-          return centered * centered
-        end)
+      local mean: ShaderExpr? = nil
+      if spec.center then
+        mean = one(total(function(value) return value end) / columns, vectors)
+      end
 
-        local scale = shader.inverseSqrt(squares / columns + spec.epsilon)
-        local value = input[first + index]
+      local squares = total(function(value)
         local centered = if mean then value - mean else value
-        local result = centered * scale * frame.pass.weight[index]
+        return centered * centered
+      end)
+
+      local scale = shader.inverseSqrt(squares / columns + spec.epsilon)
+      strided(count, index, function(place)
+        local value = input[first + place]
+        local centered = if mean then value - mean else value
+        local result = centered * scale * frame.pass.weight[place]
         if spec.center then
-          result += frame.pass.bias[index]
+          result += frame.pass.bias[place]
         end
 
-        shader.write(frame.pass.output, first + index, result)
+        shader.write(frame.pass.output, first + place, result)
       end)
     end,
-    function(positions) return { groups(count), positions } end
+    function(positions) return { 1, positions } end
   )
 end
 
 --- Each row as probabilities: `columns` of them, or with `causal` the first `at.x` + position + 1
---- of them, `heads` rows a position, the rest left as they were.
+--- of them, `heads` rows a position, the rest left as they were. A workgroup takes a row.
 function kernels.softmax(spec: { columns: number, heads: number?, causal: boolean? }): Kernel
   local columns, heads = spec.columns, spec.heads or 1
   positive('softmax', { columns = columns, heads = heads })
   local causal = spec.causal == true
   return compute(
     `softmax {columns} {heads} {causal}`,
-    { 1 },
+    { Wide },
     causal,
     {},
     { values = shader.float },
     function(frame)
-      local values = frame.pass.values
-      local first = (frame.id.y * uint(heads) + frame.id.x) * uint(columns)
-      local count = uint(columns)
-      if causal then
-        count = shader.min(frame.at.x + frame.id.y + uint(1), count)
+      local values, index = frame.pass.values, frame.index
+      local first = (frame.group.y * uint(heads) + frame.group.x) * uint(columns)
+      local count = if causal then shader.min(frame.at.x + frame.group.y + uint(1), uint(columns)) else nil
+      local function within(body: (place: ShaderExpr) -> ())
+        strided(columns, index, function(place)
+          if not count then
+            body(place)
+            return
+          end
+
+          shader.when(shader.less(place, count), function() body(place) end)
+        end)
       end
 
-      local most, sum = shader.var(values[first]), shader.var(0)
-      shader.loop(count, function(index) most:set(shader.max(most.value, values[first + index])) end)
-      shader.loop(count, function(index)
-        local value = shader.exp(values[first + index] - most.value)
+      local most = shader.var(values[first])
+      within(function(place) most:set(shader.max(most.value, values[first + place])) end)
+      local largest = workgroup(most.value, index, Wide, shader.max)
+      local sum = shader.var(0)
+      within(function(place)
+        local value = shader.exp(values[first + place] - largest)
         sum:set(sum.value + value)
-        shader.write(values, first + index, value)
+        shader.write(values, first + place, value)
       end)
 
-      shader.loop(count, function(index)
-        shader.write(values, first + index, values[first + index] / sum.value)
-      end)
+      local whole = workgroup(sum.value, index, Wide, add)
+      within(function(place) shader.write(values, first + place, values[first + place] / whole) end)
     end,
     function(positions) return { heads, positions } end
   )
@@ -1133,34 +1177,63 @@ function kernels.scores(spec: Attention): Kernel
   )
 end
 
---- Each head's answer at each position: the values a cache holds, each times its probability.
+--- Each head's answer at each position: the values a cache holds, each times its probability. A
+--- workgroup's invocations take neighbouring fours of a head's values, in strands that each take
+--- every so many rows, and add what the strands found in memory they share.
 function kernels.mix(spec: Attention): Kernel
   local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
   positive('mix', { heads = heads, ['value heads'] = heads / sharing, capacity = capacity })
   positive('mix', { ['dimensions over 4'] = dimensions / 4 })
   local width = dimensions // 4
+  local lanes = 1
+  while lanes < width and lanes < Wide do
+    lanes *= 2
+  end
+
+  local strands = Wide // lanes
   return compute(
     `mix {heads}/{sharing}x{dimensions} of {capacity}`,
-    { WorkgroupSize },
+    { Wide },
     true,
     { scores = shader.float, values = shader.vec4 },
     { output = shader.vec4 },
     function(frame)
-      local scores, values = frame.pass.scores, frame.pass.values
-      local part, head, position = frame.id.x, frame.id.y, frame.id.z
-      shader.when(shader.less(part, uint(width)), function()
-        local count = shader.min(frame.at.x + position + uint(1), uint(capacity))
-        local weights = (position * uint(heads) + head) * uint(capacity)
-        local sum = shader.var(shader.vec4(0, 0, 0, 0))
-        shader.loop(count, function(row)
+      local scores, values, index = frame.pass.scores, frame.pass.values, frame.index
+      local part, strand = frame.group.x * uint(lanes) + index % uint(lanes), index / uint(lanes)
+      local head, position = frame.group.y, frame.group.z
+      -- A part past the head's last reads its last, and writes nothing: every invocation reaches
+      -- the barriers.
+      local read = shader.min(part, uint(width - 1))
+      local count = shader.min(frame.at.x + position + uint(1), uint(capacity))
+      local weights = (position * uint(heads) + head) * uint(capacity)
+      local sum = shader.var(shader.vec4(0, 0, 0, 0))
+      local rounds = (count + uint(strands - 1)) / uint(strands)
+      shader.loop(rounds, function(round)
+        local row = round * uint(strands) + strand
+        shader.when(shader.less(row, count), function()
           local held = (row * uint(heads // sharing) + head / uint(sharing)) * uint(width)
-          sum:set(sum.value + values[held + part] * scores[weights + row])
+          sum:set(sum.value + values[held + read] * scores[weights + row])
+        end)
+      end)
+
+      local shared = shader.shared(shader.vec4, Wide)
+      shader.write(shared, index, sum.value)
+      local apart = strands // 2
+      while apart >= 1 do
+        shader.barrier()
+        shader.when(shader.less(strand, uint(apart)), function()
+          shader.write(shared, index, shared[index] + shared[index + uint(apart * lanes)])
         end)
 
-        shader.write(frame.pass.output, (position * uint(heads) + head) * uint(width) + part, sum.value)
+        apart //= 2
+      end
+
+      shader.barrier()
+      shader.when(shader.logicalAnd(shader.equal(strand, uint(0)), shader.less(part, uint(width))), function()
+        shader.write(frame.pass.output, (position * uint(heads) + head) * uint(width) + part, shared[index])
       end)
     end,
-    function(positions) return { groups(width), heads, positions } end
+    function(positions) return { math.ceil(width / lanes), heads, positions } end
   )
 end
 
