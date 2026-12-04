@@ -86,6 +86,27 @@ pub enum LocalKind {
     LoopIndex,
     /// A 16×16 matrix of floats a subgroup keeps: `shader.matrix`. It is never read as a value.
     Matrix,
+    /// A 16×16 matrix of halves loaded to be one side of products: `shader.factor`. It is never read
+    /// as a value.
+    Factor(Side),
+}
+
+/// Which side of a product a [`LocalKind::Factor`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// Its rows are a stride apart where it is loaded.
+    Left,
+    /// Its columns are a stride apart where it is loaded.
+    Right,
+}
+
+/// What a [`Statement::FactorLoad`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FactorSource {
+    /// Halves a workgroup shares.
+    Halves(SharedId),
+    /// A `Read` buffer of `UInt`s, read as halves and nothing else.
+    Storage(StorageId),
 }
 
 /// A local of one stage: function-scoped, zero until something stores into it.
@@ -203,6 +224,29 @@ pub enum Statement {
         right: StorageId,
         /// Its first half and the halves between its columns, `UInt`s.
         right_at: [ExpressionId; 2],
+        /// Where the author wrote it, if known.
+        origin: Option<SourceOrigin>,
+    },
+    /// Loads a factor: 16×16 halves, its rows `stride` apart for a left one and its columns for a
+    /// right one. Every invocation of the workgroup gives the same numbers.
+    FactorLoad {
+        /// A [`LocalKind::Factor`].
+        factor: LocalId,
+        /// What holds it.
+        from: FactorSource,
+        /// Its first half and the halves between its rows or columns, `UInt`s.
+        at: [ExpressionId; 2],
+        /// Where the author wrote it, if known.
+        origin: Option<SourceOrigin>,
+    },
+    /// Adds to a matrix the product of two loaded factors, a left and a right.
+    MatrixProduct {
+        /// A [`LocalKind::Matrix`].
+        matrix: LocalId,
+        /// A left [`LocalKind::Factor`].
+        left: LocalId,
+        /// A right [`LocalKind::Factor`].
+        right: LocalId,
         /// Where the author wrote it, if known.
         origin: Option<SourceOrigin>,
     },
@@ -344,12 +388,15 @@ fn place_block(block: &[Statement], stage: Stage, id: u32, placements: &mut Plac
                     use_here(*value, origin, placements);
                 }
             }
-            Statement::MatrixWrite { at, origin, .. } => {
+            Statement::MatrixWrite { at, origin, .. } | Statement::FactorLoad { at, origin, .. } => {
                 for value in at {
                     use_here(*value, origin, placements);
                 }
             }
-            Statement::Barrier { .. } | Statement::MatrixClear { .. } | Statement::Discard { .. } => {}
+            Statement::Barrier { .. }
+            | Statement::MatrixClear { .. }
+            | Statement::MatrixProduct { .. }
+            | Statement::Discard { .. } => {}
         }
     }
 }
@@ -396,6 +443,8 @@ fn walk_block(
             | Statement::MatrixClear { .. }
             | Statement::MatrixAdd { .. }
             | Statement::MatrixWrite { .. }
+            | Statement::FactorLoad { .. }
+            | Statement::MatrixProduct { .. }
             | Statement::Discard { .. } => {}
         }
     }
@@ -493,6 +542,8 @@ impl Spread {
                 | Statement::MatrixClear { .. }
                 | Statement::MatrixAdd { .. }
                 | Statement::MatrixWrite { .. }
+                | Statement::FactorLoad { .. }
+                | Statement::MatrixProduct { .. }
                 | Statement::Discard { .. } => {}
             }
         }

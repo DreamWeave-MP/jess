@@ -7,7 +7,7 @@ use crate::shader::expression::{
     BinaryOperator, Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, SourceOrigin, Step,
     Swizzle, TextureQuery, UnaryOperator,
 };
-use crate::shader::flow::{Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
+use crate::shader::flow::{FactorSource, Local, LocalId, LocalKind, Shared, SharedId, Side, Stage, Statement};
 use crate::shader::interface::{
     Access, AtomicOp, Attribute, AttributeId, DataType, Element, Field, Frequency, Rate, Resource, ResourceId, ResourceKind,
     StorageBuffer, StorageId, StructDecl, StructId, Uniform, UniformId,
@@ -1280,6 +1280,61 @@ impl Site<'_> {
         self.matrix_statement(statement, &[left.1[0], left.1[1], right.1[0], right.1[1]])
     }
 
+    /// A 16×16 matrix of halves to load and take products of, as `side` of them.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one.
+    pub fn factor(&mut self, side: Side) -> Result<LocalId, ValidationError> {
+        self.computing()?;
+        Ok(self.builder.program.local(Local {
+            ty: Type::Float,
+            stage: Stage::Compute,
+            kind: LocalKind::Factor(side),
+            origin: self.origin.clone(),
+        }))
+    }
+
+    /// Loads `factor` from shared halves or a buffer: the first half and the stride between its rows,
+    /// for a left one, or its columns, for a right one.
+    ///
+    /// # Errors
+    ///
+    /// Values from another program or of another type, a local that isn't a factor, a buffer that
+    /// isn't `Read` and of `UInt`s, or a constant place past the end.
+    pub fn load_factor(&mut self, factor: LocalId, from: FactorSource, at: [Value; 2]) -> Result<(), ValidationError> {
+        let side = match self.builder.program.locals.get(factor.index()).map(|local| local.kind) {
+            Some(LocalKind::Factor(side)) => side,
+            _ => Side::Left,
+        };
+        self.local_of(factor, Some(LocalKind::Factor(side)))?;
+        let statement = Statement::FactorLoad {
+            factor,
+            from,
+            at: at.map(|value| value.expression),
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &at)
+    }
+
+    /// Adds to `matrix` the product of a loaded left factor and a loaded right one.
+    ///
+    /// # Errors
+    ///
+    /// A local that isn't a matrix, or a factor of the wrong side.
+    pub fn add_product(&mut self, matrix: LocalId, left: LocalId, right: LocalId) -> Result<(), ValidationError> {
+        self.local_of(matrix, Some(LocalKind::Matrix))?;
+        self.local_of(left, Some(LocalKind::Factor(Side::Left)))?;
+        self.local_of(right, Some(LocalKind::Factor(Side::Right)))?;
+        let statement = Statement::MatrixProduct {
+            matrix,
+            left,
+            right,
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &[])
+    }
+
     /// Writes a matrix's columns, a stride apart, to a buffer: the first float and the stride.
     ///
     /// # Errors
@@ -1360,8 +1415,9 @@ impl Site<'_> {
                 used: stage,
             }));
         }
-        // A matrix is never a value.
-        let kind = kind.or_else(|| (declared.kind == LocalKind::Matrix).then_some(LocalKind::Var));
+        // A matrix or a factor is never a value.
+        let kind =
+            kind.or_else(|| matches!(declared.kind, LocalKind::Matrix | LocalKind::Factor(_)).then_some(LocalKind::Var));
         if let Some(expected) = kind
             && declared.kind != expected
         {

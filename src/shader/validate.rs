@@ -7,7 +7,7 @@ use crate::shader::expression::{
     BinaryOperator, Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, SourceOrigin, Step,
     Swizzle, TextureQuery, UnaryOperator, VaryingId,
 };
-use crate::shader::flow::{self, LocalId, LocalKind, Placements, SharedId, Stage, Statement};
+use crate::shader::flow::{self, FactorSource, LocalId, LocalKind, Placements, SharedId, Side, Stage, Statement};
 use crate::shader::fold::{Arithmetic, evaluate};
 use crate::shader::interface::{
     Access, Attribute, AttributeId, DataType, Element, Frequency, Rate, ResourceId, ResourceKind, StorageBuffer, StorageId,
@@ -675,6 +675,10 @@ impl fmt::Display for ValidationErrorKind {
                 LocalKind::Var => formatter.write_str("a loop's index is stored into: only a shader.var is"),
                 LocalKind::LoopIndex => formatter.write_str("a loop counts with a shader.var: it needs an index of its own"),
                 LocalKind::Matrix => formatter.write_str("a matrix is added to or written: only a shader.matrix is"),
+                LocalKind::Factor(Side::Left) => formatter.write_str("a matrix's product takes a left shader.factor first"),
+                LocalKind::Factor(Side::Right) => {
+                    formatter.write_str("a matrix's product takes a right shader.factor second")
+                }
             },
             ValidationErrorKind::Matrix { problem } => write!(formatter, "{problem}"),
             ValidationErrorKind::StoreType { declared, stored } => {
@@ -1780,7 +1784,7 @@ fn local_type(program: &Program, local: LocalId, stage: u8) -> Result<Type, Vali
             used: stage_of(foreign),
         });
     }
-    if declared.kind == LocalKind::Matrix {
+    if matches!(declared.kind, LocalKind::Matrix | LocalKind::Factor(_)) {
         return Err(ValidationErrorKind::LocalKindMismatch {
             expected: LocalKind::Var,
         });
@@ -2315,6 +2319,7 @@ fn local_noun(kind: LocalKind) -> &'static str {
         LocalKind::Var => "a shader.var",
         LocalKind::LoopIndex => "a loop's index",
         LocalKind::Matrix => "a shader.matrix",
+        LocalKind::Factor(_) => "a shader.factor",
     }
 }
 
@@ -2559,6 +2564,41 @@ pub fn matrix_error(
             .find(|place| !place.is_multiple_of(multiple))
             .map(|found| MatrixProblem::Unaligned { found, multiple })
     };
+    // A matrix of shared halves: they fit one, and its last half is inside them.
+    let halves = |shared: SharedId, at: &[ExpressionId; 2]| {
+        let Some(declared) = program.shared.get(shared.index()) else {
+            return Some(MatrixProblem::Undefined);
+        };
+        if declared.length < 256 {
+            return Some(MatrixProblem::Short(declared.length));
+        }
+        let last = constant(&at[0])
+            .zip(constant(&at[1]))
+            .map(|(first, stride)| stride.saturating_mul(15).saturating_add(15).saturating_add(first));
+        place(at).or_else(|| unaligned(at, READ_MULTIPLE)).or_else(|| {
+            last.filter(|last| *last >= declared.length)
+                .map(|last| MatrixProblem::PastEnd {
+                    last,
+                    length: declared.length,
+                })
+        })
+    };
+    // A matrix of a buffer read as halves and nothing else.
+    let storage = |storage: StorageId, at: &[ExpressionId; 2]| {
+        let buffer = program.storage.get(storage.index())?;
+        if buffer.access != Access::Read || buffer.element != Element::Value(Type::UInt) {
+            return Some(MatrixProblem::Input(buffer.name.clone()));
+        }
+        let loaded = program.expressions.iter().any(|expression| match expression {
+            Expression::Load(place) => place.root == PlaceRoot::Storage(storage),
+            Expression::StorageLength(length) => *length == storage,
+            _ => false,
+        });
+        if loaded {
+            return Some(MatrixProblem::InputLoaded(buffer.name.clone()));
+        }
+        place(at).or_else(|| unaligned(at, READ_MULTIPLE))
+    };
     if stage != Stage::Compute {
         return Some(MatrixProblem::Stage);
     }
@@ -2589,40 +2629,11 @@ pub fn matrix_error(
             right,
             right_at,
             ..
-        } => {
-            let Some(declared) = program.shared.get(left.index()) else {
-                return Some(MatrixProblem::Undefined);
-            };
-            if declared.length < 256 {
-                return Some(MatrixProblem::Short(declared.length));
-            }
-            let buffer = program.storage.get(right.index())?;
-            if buffer.access != Access::Read || buffer.element != Element::Value(Type::UInt) {
-                return Some(MatrixProblem::Input(buffer.name.clone()));
-            }
-            let loaded = program.expressions.iter().any(|expression| match expression {
-                Expression::Load(place) => place.root == PlaceRoot::Storage(*right),
-                Expression::StorageLength(storage) => storage == right,
-                _ => false,
-            });
-            if loaded {
-                return Some(MatrixProblem::InputLoaded(buffer.name.clone()));
-            }
-            let last = constant(&left_at[0])
-                .zip(constant(&left_at[1]))
-                .map(|(first, stride)| stride.saturating_mul(15).saturating_add(15).saturating_add(first));
-            place(left_at)
-                .or_else(|| place(right_at))
-                .or_else(|| unaligned(left_at, READ_MULTIPLE))
-                .or_else(|| unaligned(right_at, READ_MULTIPLE))
-                .or_else(|| {
-                    last.filter(|last| *last >= declared.length)
-                        .map(|last| MatrixProblem::PastEnd {
-                            last,
-                            length: declared.length,
-                        })
-                })
-        }
+        } => halves(*left, left_at).or_else(|| storage(*right, right_at)),
+        Statement::FactorLoad { from, at, .. } => match from {
+            FactorSource::Halves(shared) => halves(*shared, at),
+            FactorSource::Storage(buffer) => storage(*buffer, at),
+        },
         Statement::MatrixWrite { output, at, .. } => {
             let buffer = program.storage.get(output.index())?;
             if buffer.access != Access::ReadWrite || buffer.element != Element::Value(Type::Float) {
@@ -2739,12 +2750,29 @@ fn check_statements(
             | Statement::SharedWrite { origin, .. }
             | Statement::MatrixClear { origin, .. }
             | Statement::MatrixAdd { origin, .. }
-            | Statement::MatrixWrite { origin, .. } => {
-                if let Statement::MatrixClear { matrix, .. }
-                | Statement::MatrixAdd { matrix, .. }
-                | Statement::MatrixWrite { matrix, .. } = statement
-                    && let Err(kind) = local_of(*matrix, LocalKind::Matrix)
-                {
+            | Statement::MatrixWrite { origin, .. }
+            | Statement::FactorLoad { origin, .. }
+            | Statement::MatrixProduct { origin, .. } => {
+                // The locals it names, and the kind each must be.
+                let named: Vec<(LocalId, LocalKind)> = match statement {
+                    Statement::MatrixClear { matrix, .. }
+                    | Statement::MatrixAdd { matrix, .. }
+                    | Statement::MatrixWrite { matrix, .. } => vec![(*matrix, LocalKind::Matrix)],
+                    Statement::FactorLoad { factor, .. } => {
+                        let side = match program.locals.get(factor.index()).map(|local| local.kind) {
+                            Some(LocalKind::Factor(side)) => side,
+                            _ => Side::Left,
+                        };
+                        vec![(*factor, LocalKind::Factor(side))]
+                    }
+                    Statement::MatrixProduct { matrix, left, right, .. } => vec![
+                        (*matrix, LocalKind::Matrix),
+                        (*left, LocalKind::Factor(Side::Left)),
+                        (*right, LocalKind::Factor(Side::Right)),
+                    ],
+                    _ => Vec::new(),
+                };
+                if let Some(kind) = named.iter().find_map(|(local, kind)| local_of(*local, *kind).err()) {
                     report(errors, kind, origin);
                 } else if let Some(problem) = matrix_error(program, stage, statement, types) {
                     report(errors, ValidationErrorKind::Matrix { problem }, origin);
@@ -2860,21 +2888,31 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
     flow::walk(&program.bodies[Stage::Compute as usize], &known, &mut |statement, agreed| {
         let direct = direct.next().unwrap_or(false);
         let (places, origin): (&[&[ExpressionId]], _) = match statement {
-            Statement::Barrier { origin } | Statement::MatrixClear { origin, .. } => (&[], origin),
+            Statement::Barrier { origin }
+            | Statement::MatrixClear { origin, .. }
+            | Statement::MatrixProduct { origin, .. } => (&[], origin),
             Statement::MatrixAdd {
                 left_at,
                 right_at,
                 origin,
                 ..
             } => (&[left_at, right_at], origin),
-            Statement::MatrixWrite { at, origin, .. } => (&[at], origin),
+            Statement::MatrixWrite { at, origin, .. } | Statement::FactorLoad { at, origin, .. } => (&[at], origin),
             _ => return,
         };
         let problem = if !agreed {
             MatrixProblem::Alone
         } else if !places.iter().copied().flatten().copied().all(known) {
             MatrixProblem::Apart
-        } else if !direct && matches!(statement, Statement::MatrixAdd { .. } | Statement::MatrixWrite { .. }) {
+        } else if !direct
+            && matches!(
+                statement,
+                Statement::MatrixAdd { .. }
+                    | Statement::MatrixWrite { .. }
+                    | Statement::FactorLoad { .. }
+                    | Statement::MatrixProduct { .. }
+            )
+        {
             MatrixProblem::Local
         } else {
             return;

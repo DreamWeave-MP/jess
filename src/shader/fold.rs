@@ -162,7 +162,11 @@ impl Program {
 fn forward_statements(block: &mut [Statement], forward: &[ExpressionId]) {
     for statement in block {
         match statement {
-            Statement::Emit(_) | Statement::Barrier { .. } | Statement::MatrixClear { .. } | Statement::Discard { .. } => {}
+            Statement::Emit(_)
+            | Statement::Barrier { .. }
+            | Statement::MatrixClear { .. }
+            | Statement::MatrixProduct { .. }
+            | Statement::Discard { .. } => {}
             Statement::SharedWrite { index, value, .. } => {
                 *index = forward[index.index()];
                 *value = forward[value.index()];
@@ -172,7 +176,7 @@ fn forward_statements(block: &mut [Statement], forward: &[ExpressionId]) {
                     *value = forward[value.index()];
                 }
             }
-            Statement::MatrixWrite { at, .. } => {
+            Statement::MatrixWrite { at, .. } | Statement::FactorLoad { at, .. } => {
                 for value in at {
                     *value = forward[value.index()];
                 }

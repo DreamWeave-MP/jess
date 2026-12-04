@@ -2,8 +2,8 @@
 
 use jess::shader::wgsl;
 use jess::shader::{
-    Access, BinaryOperator, Builtin, Element, Frequency, LocalId, MatrixProblem, ProgramBuilder, Rate, Site, Stage,
-    StorageId, Swizzle, Type, ValidationError, ValidationErrorKind, Value,
+    Access, BinaryOperator, Builtin, Element, FactorSource, Frequency, LocalId, LocalKind, MatrixProblem, ProgramBuilder,
+    Rate, Side, Site, Stage, StorageId, Swizzle, Type, ValidationError, ValidationErrorKind, Value,
 };
 
 fn buffers(site: &mut Site<'_>) -> [StorageId; 2] {
@@ -238,5 +238,115 @@ fn what_a_workgroup_does_together_is_where_all_of_it_is() {
             site.write_matrix(matrix, output, [group, stride]).unwrap();
         }),
         []
+    );
+}
+
+/// Factors are loaded once and multiplied into any number of matrices: a left one from shared
+/// halves read across, a right one from a buffer read down.
+#[test]
+fn factors_lower_to_loads_and_products() {
+    let mut builder = ProgramBuilder::compute([32, 1, 1]);
+    let mut site = builder.site();
+    let [input, output] = buffers(&mut site);
+    site.enter(Stage::Compute).unwrap();
+    let halves = site.halves(256).unwrap();
+    let (zero, stride) = (site.uint(0), site.uint(16));
+    let one = site.float(1.0).unwrap();
+    site.write_halves(halves, zero, one).unwrap();
+    site.barrier().unwrap();
+    let (first, second) = (site.matrix().unwrap(), site.matrix().unwrap());
+    let left = site.factor(Side::Left).unwrap();
+    let right = site.factor(Side::Right).unwrap();
+    site.load_factor(left, FactorSource::Halves(halves), [zero, stride]).unwrap();
+    site.load_factor(right, FactorSource::Storage(input), [zero, stride]).unwrap();
+    site.add_product(first, left, right).unwrap();
+    site.add_product(second, left, right).unwrap();
+    site.write_matrix(first, output, [zero, stride]).unwrap();
+    site.write_matrix(second, output, [stride, stride]).unwrap();
+    let source = wgsl::lower(&builder.finish().unwrap()).unwrap().source;
+    for line in [
+        "var<storage, read> b_pass_input: array<f16>;",
+        "var l2: coop_mat16x16<f16, A>;",
+        "var l3: coop_mat16x16<f16, B>;",
+        "let source = max(min(16u, (256u - 16u) / 15u), 0u) / 8u * 8u;",
+        "l2 = coopLoadT<coop_mat16x16<f16, A>>(&h0[source_at], source);",
+        "let source = max(min(16u, (arrayLength(&b_pass_input) - 16u) / 15u), 0u) / 8u * 8u;",
+        "l3 = coopLoad<coop_mat16x16<f16, B>>(&b_pass_input[source_at], source);",
+        "l0 = coopMultiplyAdd(l2, l3, l0);",
+        "l1 = coopMultiplyAdd(l2, l3, l1);",
+    ] {
+        assert!(source.contains(line), "{line}\n{source}");
+    }
+}
+
+#[test]
+fn a_badly_used_factor_is_refused() {
+    let mut builder = ProgramBuilder::compute([32, 1, 1]);
+    let mut site = builder.site();
+    let [input, output] = buffers(&mut site);
+    site.enter(Stage::Compute).unwrap();
+    let halves = site.halves(256).unwrap();
+    let short = site.halves(255).unwrap();
+    let (zero, one, stride) = (site.uint(0), site.uint(1), site.uint(16));
+    let matrix = site.matrix().unwrap();
+    let left = site.factor(Side::Left).unwrap();
+    let right = site.factor(Side::Right).unwrap();
+    let at = [zero, stride];
+    let mismatch = |result: Result<(), ValidationError>| match result.unwrap_err().kind {
+        ValidationErrorKind::LocalKindMismatch { expected } => expected,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(mismatch(site.add_product(matrix, right, left)), LocalKind::Factor(Side::Left));
+    assert_eq!(mismatch(site.add_product(matrix, left, left)), LocalKind::Factor(Side::Right));
+    assert_eq!(mismatch(site.add_product(left, left, right)), LocalKind::Matrix);
+    assert_eq!(
+        mismatch(site.load_factor(matrix, FactorSource::Halves(halves), at)),
+        LocalKind::Factor(Side::Left)
+    );
+    assert_eq!(
+        problem(site.load_factor(left, FactorSource::Halves(short), at)),
+        MatrixProblem::Short(255)
+    );
+    assert_eq!(
+        problem(site.load_factor(left, FactorSource::Halves(halves), [stride, stride])),
+        MatrixProblem::PastEnd { last: 271, length: 256 }
+    );
+    assert_eq!(
+        problem(site.load_factor(right, FactorSource::Storage(input), [one, stride])),
+        MatrixProblem::Unaligned { found: 1, multiple: 8 }
+    );
+    assert_eq!(
+        problem(site.load_factor(right, FactorSource::Storage(output), at)),
+        MatrixProblem::Input("output".to_owned())
+    );
+    // A factor is never a value.
+    assert!(matches!(
+        site.read_local(left).unwrap_err().kind,
+        ValidationErrorKind::LocalKindMismatch { .. }
+    ));
+}
+
+#[test]
+fn a_factor_is_loaded_where_all_of_the_workgroup_is() {
+    assert_eq!(
+        together(|site, own, _, matrix, [input, _]| {
+            let three = site.uint(3);
+            let condition = site.binary(BinaryOperator::Less, own, three).unwrap();
+            let (left, right) = (site.factor(Side::Left).unwrap(), site.factor(Side::Right).unwrap());
+            let at = [site.uint(0), site.uint(16)];
+            site.begin_if(condition).unwrap();
+            site.load_factor(right, FactorSource::Storage(input), at).unwrap();
+            site.add_product(matrix, left, right).unwrap();
+            site.end_if().unwrap();
+        }),
+        [MatrixProblem::Alone, MatrixProblem::Alone]
+    );
+    assert_eq!(
+        together(|site, own, _, _, [input, _]| {
+            let right = site.factor(Side::Right).unwrap();
+            let stride = site.uint(16);
+            site.load_factor(right, FactorSource::Storage(input), [own, stride]).unwrap();
+        }),
+        [MatrixProblem::Apart]
     );
 }

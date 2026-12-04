@@ -637,10 +637,20 @@ declare extern type ShaderHalves with
   __tostring: (self: ShaderHalves) -> string
 end
 
+--- A 16×16 matrix of halves, from `shader.factor`, to take products of: `:load` reads it from shared
+--- halves or a storage buffer of `UInt`s read as halves, a left one's rows `stride` halves apart and
+--- a right one's columns.
+declare extern type ShaderFactor with
+  function load(self, from: ShaderHalves | ShaderExpr, first: ShaderExpr | number, stride: ShaderExpr | number): ()
+  __tostring: (self: ShaderFactor) -> string
+end
+
 --- A 16×16 matrix of floats, from `shader.matrix`. `:add` adds the product of a matrix of shared
 --- halves, its rows `leftStride` apart, and one in a storage buffer of `UInt`s read as halves, its
 --- columns `rightStride` apart; `:write` writes its columns `stride` floats apart, at least 16.
+--- `:addProduct` adds the product of a loaded left factor and a loaded right one.
 declare extern type ShaderMatrix with
+  function addProduct(self, left: ShaderFactor, right: ShaderFactor): ()
   function add(
     self,
     left: ShaderHalves,
@@ -1644,6 +1654,8 @@ export type ShaderModule = {
   --- a matrix, with the same numbers.
   halves: (length: number) -> ShaderHalves,
   matrix: () -> ShaderMatrix,
+  --- A 16×16 matrix of halves to load once and take products of, the `left` or `right` of them.
+  factor: (side: 'left' | 'right') -> ShaderFactor,
   --- Comparisons of two scalars of one type, to a `Bool`: `equal` and `notEqual` any scalars, the
   --- rest `Int`, `UInt`, or `Float`.
   equal: (left: ShaderExpr | number | boolean, right: ShaderExpr | number | boolean) -> ShaderExpr,
@@ -4330,12 +4342,14 @@ print(#total.layout.pass.bindings)
 
 {{ api_symbol(value="jess.shader.halves") }}
 {{ api_symbol(value="jess.shader.matrix") }}
+{{ api_symbol(value="jess.shader.factor") }}
 
 Some GPUs multiply small matrices with hardware made for it. A compute program reaches it with these, and [`shader.barrier`](#shared-memory), on a device whose `matrices` is true:
 
 - **`shader.halves(length)`** is [shared memory](#shared-memory) of `length` half-precision floats, zero at first, that only a matrix reads. `:write(index, value)` stores a `Float`, or a `Vec4f` at four indices in a row, rounding to halves. They count two bytes each toward the 16 KiB.
 - A barrier, and everything about a matrix, run where every invocation of the workgroup agrees to: one inside a `shader.when` or `shader.loop` decided by an invocation's own place is refused.
 - **`shader.matrix()`** is a 16×16 matrix of floats, zero where it is made. `:add(left, leftFirst, leftStride, right, rightFirst, rightStride)` adds a product to it: `left` is shared halves, whose rows start `leftStride` apart, and `right` a `read` storage buffer of `UInt`s, two halves each, whose columns start `rightStride` apart, all counted in halves. `:write(buffer, first, stride)` writes it to a `readWrite` storage buffer of `Float`s, each column `stride` after the one before.
+- **`shader.factor(side)`** is a 16×16 matrix of halves, `'left'` or `'right'`, loaded once to be multiplied into any number of matrices. `:load(from, first, stride)` reads it from shared halves or a `read` storage buffer of `UInt`s, a left one's rows `stride` halves apart and a right one's columns. A matrix's `:addProduct(left, right)` adds their product: where several matrices share a row or a column of what they multiply, loading it once is faster than each `:add` reading it again.
 
 Every invocation of the workgroup gives a matrix the same numbers, which is checked, and the workgroup has 32 invocations or a multiple. Where a matrix begins and its stride are multiples of 8 halves where it is read and of 4 floats where it is written, by a stride of at least 16: a constant that isn't is refused, and any other is rounded down to one. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.
 

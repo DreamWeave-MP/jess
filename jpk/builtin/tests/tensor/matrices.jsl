@@ -70,6 +70,35 @@ end
 suite.describe('matrices', function()
   math.randomseed(20261202)
 
+  -- Only made, so on any device.
+  suite.it('take factors as they are made to', function()
+    local function body(use: (ShaderMatrix, ShaderFactor, ShaderFactor, ShaderHalves, ShaderExpr) -> ()): () -> ()
+      return function()
+        shader.compute {
+          workgroupSize = { 32 },
+          pass = { input = shader.storage(shader.uint), output = shader.storage(shader.float, 'readWrite') },
+          compute = function(input)
+            local halves = shader.halves(256)
+            use(shader.matrix(), shader.factor 'left', shader.factor 'right', halves, input.pass.output)
+          end,
+        }
+      end
+    end
+
+    expect(function() shader.factor(('up' :: unknown) :: 'left') end).toThrow("shader.factor takes 'left' or 'right', not 'up'")
+    expect(body(function(sum, left, right) sum:addProduct(right, left) end))
+      .toThrow("a matrix's product takes a left shader.factor first")
+    expect(body(function(sum, left) sum:addProduct(left, left) end))
+      .toThrow("a matrix's product takes a right shader.factor second")
+    expect(body(function(sum, left) sum:addProduct(left, (sum :: unknown) :: ShaderFactor) end))
+      .toThrow('ShaderMatrix:addProduct takes two shader.factors, not a shader.matrix')
+    expect(body(function(_, left) left:load(shader.uint(0), 0, 16) end))
+      .toThrow('ShaderFactor:load takes shader.halves or a storage buffer')
+    expect(body(function(_, left, _, halves) left:load(halves, 8, 16) end))
+      .toThrow('half 263 is past the end of 256 shared halves')
+    expect(body(function(_, _, right, _, output) right:load(output, 0, 16) end)).toThrow('output')
+  end)
+
   if not device.matrices then
     suite.it('are refused where the device has none', function()
       expect(function() device:pipeline(program(32, 256, 0)) end).toThrow('reports matrices as false')

@@ -111,7 +111,7 @@ pub use expression::{
     BinaryOperator, Builtin, Component, Expression, ExpressionId, Function, Literal, MAX_PLACE_INDICES, MAX_PLACE_STEPS,
     Operands, Place, PlaceRoot, SampleLevel, SourceOrigin, Step, Swizzle, TextureQuery, UnaryOperator, VaryingId,
 };
-pub use flow::{Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
+pub use flow::{FactorSource, Local, LocalId, LocalKind, Shared, SharedId, Side, Stage, Statement};
 pub use interface::{
     Access, AtomicOp, Attribute, AttributeId, DataType, Element, Field, Frequency, Rate, Resource, ResourceId, ResourceKind,
     StorageBuffer, StorageId, StructDecl, StructId, Uniform, UniformId,

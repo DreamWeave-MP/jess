@@ -23,9 +23,10 @@ use std::sync::Arc;
 
 use crate::shader::layout::{GroupLayout, MemberLayout, StructLayout, VertexBufferLayout};
 use crate::shader::{
-    Access, AtomicOp, AttributeId, BinaryOperator, Builtin, DataType, Element, Field, Frequency, Function as ShaderFunction,
-    LocalId, MAX_STRUCTS, MOST_SHARED, Place, PlaceRoot, Program, ProgramBuilder, Rate, ResourceId, ResourceKind, Scalar,
-    SharedId, Site, SourceOrigin, Stage, Step, StorageId, StructId, Swizzle, Type, UnaryOperator, ValidationError, Value,
+    Access, AtomicOp, AttributeId, BinaryOperator, Builtin, DataType, Element, FactorSource, Field, Frequency,
+    Function as ShaderFunction, LocalId, MAX_STRUCTS, MOST_SHARED, Place, PlaceRoot, Program, ProgramBuilder, Rate,
+    ResourceId, ResourceKind, Scalar, SharedId, Side, Site, SourceOrigin, Stage, Step, StorageId, StructId, Swizzle, Type,
+    UnaryOperator, ValidationError, Value,
 };
 use l3i::Runtime;
 use l3i::bind::{ArgView, Call, StackResults};
@@ -388,6 +389,18 @@ unsafe impl Userdata for LuaShaderMatrix {
     const NAME: &'static str = "jess.shader.Matrix";
 }
 
+/// `shader.factor(side)`: 16×16 halves a workgroup loads once and takes products of.
+#[derive(Clone, Debug)]
+pub struct LuaShaderFactor {
+    build: Rc<RefCell<Build>>,
+    local: LocalId,
+}
+
+// SAFETY: an `Rc` to plain Rust state; the destructor never touches the Lua API.
+unsafe impl Userdata for LuaShaderFactor {
+    const NAME: &'static str = "jess.shader.Factor";
+}
+
 /// Somewhere in what a frequency binds that isn't a value yet: `input.material`, a struct member,
 /// an array. Indexing it goes one step further in; a step that reaches a value reads it.
 #[derive(Clone, Debug)]
@@ -743,6 +756,15 @@ fn shader_kind(view: ValueView<'_>) -> String {
     }
     if l3i::userdata::receiver::<LuaShaderVar>(view).is_some() {
         return "a shader.var: read its value with .value".to_owned();
+    }
+    if l3i::userdata::receiver::<LuaShaderMatrix>(view).is_some() {
+        return "a shader.matrix".to_owned();
+    }
+    if l3i::userdata::receiver::<LuaShaderFactor>(view).is_some() {
+        return "a shader.factor".to_owned();
+    }
+    if l3i::userdata::receiver::<LuaShaderHalves>(view).is_some() {
+        return "shader.halves".to_owned();
     }
     if let Some(place) = l3i::userdata::receiver::<LuaShaderPlace>(view) {
         return match &place.at {
@@ -1660,6 +1682,20 @@ fn together(module: &Functions<'_>, shader: &Rc<Shader>) -> l3i::Result<()> {
         let local = at_site(call, &build, |site, _| site.matrix().map_err(invalid))?;
         Ok(Owned(LuaShaderMatrix { build, local }))
     })?;
+    let state = shader.clone();
+    module.function(
+        "factor",
+        move |call: &Call<'_>, side: String| -> l3i::Result<Owned<LuaShaderFactor>> {
+            let side = match side.as_str() {
+                "left" => Side::Left,
+                "right" => Side::Right,
+                _ => return Err(error(format!("shader.factor takes 'left' or 'right', not '{side}'"))),
+            };
+            let build = state.build_for("factor", &[])?;
+            let local = at_site(call, &build, |site, _| site.factor(side).map_err(invalid))?;
+            Ok(Owned(LuaShaderFactor { build, local }))
+        },
+    )?;
     Ok(())
 }
 
@@ -1748,7 +1784,67 @@ fn describe_together(d: &mut ExtensionDescriptor) {
             },
         )
         .untyped();
+    matrix
+        .method(
+            "addProduct",
+            |this: &LuaShaderMatrix, call: &Call<'_>, left: ValueView<'_>, right: ValueView<'_>| -> l3i::Result<()> {
+                const NAME: &str = "ShaderMatrix:addProduct";
+                let wrong =
+                    |view: ValueView<'_>| error(format!("{NAME} takes two shader.factors, not {}", shader_kind(view)));
+                let Some(left) = l3i::userdata::receiver::<LuaShaderFactor>(left) else {
+                    return Err(wrong(left));
+                };
+                let Some(right) = l3i::userdata::receiver::<LuaShaderFactor>(right) else {
+                    return Err(wrong(right));
+                };
+                one_program(&this.build, &left.build)?;
+                one_program(&this.build, &right.build)?;
+                at_site(call, &this.build, |site, _| {
+                    site.add_product(this.local, left.local, right.local).map_err(invalid)
+                })
+            },
+        )
+        .untyped();
     crate::lua::plan::metamethod(&mut matrix, "__tostring", |_: &LuaShaderMatrix| "ShaderMatrix".to_owned());
+}
+
+/// Declares what a matrix is multiplied by.
+fn describe_factors(d: &mut ExtensionDescriptor) {
+    let mut factor = d.userdata::<LuaShaderFactor>(LuaShaderFactor::NAME);
+    factor
+        .tag(TagPolicy::Never)
+        .doc("A 16×16 matrix of halves: `:load` reads it, and a matrix's `:addProduct` multiplies by it.");
+    factor
+        .method(
+            "load",
+            |this: &LuaShaderFactor,
+             call: &Call<'_>,
+             from: ValueView<'_>,
+             first: ValueView<'_>,
+             stride: ValueView<'_>|
+             -> l3i::Result<()> {
+                const NAME: &str = "ShaderFactor:load";
+                let source = if let Some(halves) = l3i::userdata::receiver::<LuaShaderHalves>(from) {
+                    one_program(&this.build, &halves.build)?;
+                    FactorSource::Halves(halves.shared)
+                } else if let Some((place, storage)) = storage_of(from) {
+                    one_program(&this.build, &place.build)?;
+                    FactorSource::Storage(storage)
+                } else {
+                    return Err(error(format!(
+                        "{NAME} takes shader.halves or a storage buffer, not {}",
+                        shader_kind(from)
+                    )));
+                };
+                at_site(call, &this.build, |site, _| {
+                    let first = operand_of(site, NAME, first, Scalar::UInt)?;
+                    let stride = operand_of(site, NAME, stride, Scalar::UInt)?;
+                    site.load_factor(this.local, source, [first, stride]).map_err(invalid)
+                })
+            },
+        )
+        .untyped();
+    crate::lua::plan::metamethod(&mut factor, "__tostring", |_: &LuaShaderFactor| "ShaderFactor".to_owned());
 }
 
 /// `shader.arrayLength(buffer)`: how many elements the storage buffer bound holds, a `UInt`.
@@ -2743,6 +2839,7 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     });
 
     describe_together(d);
+    describe_factors(d);
     describe_bindings(d);
     describe_program(d);
 }

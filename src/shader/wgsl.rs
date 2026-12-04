@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use crate::shader::expression::{
     Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, Step, TextureQuery,
 };
-use crate::shader::flow::{LocalKind, Stage, Statement};
+use crate::shader::flow::{FactorSource, LocalKind, Side, Stage, Statement};
 use crate::shader::interface::{
     Access, AttributeId, DataType, Element, Frequency, Rate, ResourceId, ResourceKind, StorageId,
 };
@@ -419,10 +419,11 @@ impl Lowering<'_> {
         let program = self.program;
         for (index, local) in program.locals.iter().enumerate() {
             if local.stage == stage {
-                let ty = if local.kind == LocalKind::Matrix {
-                    "coop_mat16x16<f32, C>"
-                } else {
-                    wgsl_type(local.ty)
+                let ty = match local.kind {
+                    LocalKind::Matrix => "coop_mat16x16<f32, C>",
+                    LocalKind::Factor(Side::Left) => "coop_mat16x16<f16, A>",
+                    LocalKind::Factor(Side::Right) => "coop_mat16x16<f16, B>",
+                    LocalKind::Var | LocalKind::LoopIndex => wgsl_type(local.ty),
                 };
                 emit!(self, "    var l{index}: {ty};\n");
             }
@@ -544,6 +545,31 @@ impl Lowering<'_> {
                         "{indent}    l{matrix} = coopMultiplyAdd(coopLoadT<coop_mat16x16<f16, A>>({left}), \
                          coopLoad<coop_mat16x16<f16, B>>({right}), l{matrix});\n{indent}}}\n"
                     );
+                }
+                Statement::FactorLoad { factor, from, at, .. } => {
+                    let (array, length) = match from {
+                        FactorSource::Halves(shared) => (
+                            format!("h{}", shared.index()),
+                            format!("{}u", self.program.shared[shared.index()].length),
+                        ),
+                        FactorSource::Storage(storage) => {
+                            let buffer = self.buffer(*storage);
+                            let length = format!("arrayLength(&{buffer})");
+                            (buffer, length)
+                        }
+                    };
+                    let index = factor.index();
+                    let load = match self.program.locals[index].kind {
+                        LocalKind::Factor(Side::Right) => "coopLoad<coop_mat16x16<f16, B>>",
+                        _ => "coopLoadT<coop_mat16x16<f16, A>>",
+                    };
+                    emit!(self, "{indent}{{\n");
+                    let place = self.matrix_at("source", &array, &length, *at, READ_MULTIPLE, &indent);
+                    emit!(self, "{indent}    l{index} = {load}({place});\n{indent}}}\n");
+                }
+                Statement::MatrixProduct { matrix, left, right, .. } => {
+                    let (matrix, left, right) = (matrix.index(), left.index(), right.index());
+                    emit!(self, "{indent}l{matrix} = coopMultiplyAdd(l{left}, l{right}, l{matrix});\n");
                 }
                 Statement::MatrixWrite { matrix, output, at, .. } => {
                     let buffer = self.buffer(*output);

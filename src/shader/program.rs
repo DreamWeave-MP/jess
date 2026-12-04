@@ -1,7 +1,7 @@
 //! A shader program: its declarations, its expression arena, and what each stage outputs.
 
 use crate::shader::expression::{Expression, ExpressionId, Function, SourceOrigin, VaryingId};
-use crate::shader::flow::{Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
+use crate::shader::flow::{FactorSource, Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
 use crate::shader::interface::{
     Attribute, AttributeId, Frequency, Resource, ResourceId, StorageBuffer, StorageId, StructDecl, StructId, Uniform,
     UniformId,
@@ -67,14 +67,21 @@ impl Program {
     /// Whether it multiplies matrices or shares halves, which not every device can.
     pub(crate) fn multiplies_matrices(&self) -> bool {
         self.shared.iter().any(|shared| shared.element.is_none())
-            || self.locals.iter().any(|local| local.kind == LocalKind::Matrix)
+            || self
+                .locals
+                .iter()
+                .any(|local| matches!(local.kind, LocalKind::Matrix | LocalKind::Factor(_)))
     }
 
     /// The buffers read as halves, what a matrix is multiplied by, and those a matrix is written to.
     pub(crate) fn matrix_buffers(&self) -> (Vec<StorageId>, Vec<StorageId>) {
         let (mut read, mut written) = (Vec::new(), Vec::new());
         crate::shader::flow::walk(self.body(Stage::Compute), &|_| false, &mut |statement, _| match statement {
-            Statement::MatrixAdd { right, .. } => read.push(*right),
+            Statement::MatrixAdd { right, .. }
+            | Statement::FactorLoad {
+                from: FactorSource::Storage(right),
+                ..
+            } => read.push(*right),
             Statement::MatrixWrite { output, .. } => written.push(*output),
             _ => {}
         });
