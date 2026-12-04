@@ -379,23 +379,45 @@ function kernels.multiplyHalves(spec: {
       local spoiled = shader.var(uint(0))
       each(count, function(block)
         local start, _, odd = aligned(frame.at.x, 0, format.halves, (first + index) * uint(count) + block)
-        local fours: { ShaderExpr } = {}
-        local bound: ShaderExpr? = nil
-        for _, group in formats.decode(format, reader(pass.weights, start, 0, odd), spec.packed) do
-          local scale = assert(group.scale)
-          local most = shader.abs(scale) * assert(format.extent)
-          most = if group.offset then most + shader.abs(group.offset) else most
-          bound = if bound then shader.max(bound, most) else most
-          for _, values in group.values do
-            local scaled = values * scale
-            table.insert(fours, if group.offset then scaled - group.offset else scaled)
-          end
-        end
-
         for chunk = 0, format.elements // Chunk - 1 do
-          for number = 1, Chunk // 4 do
-            weighed:write(index * uint(Stride) + uint((number - 1) * 4), fours[chunk * Chunk // 4 + number])
+          -- A chunk decodes only its own groups, so an invocation holds no more of a block at once.
+          local fours: { ShaderExpr } = {}
+          local bound: ShaderExpr? = nil
+          local reached = 0
+          for _, group in formats.decode(format, reader(pass.weights, start, 0, odd), spec.packed) do
+            local from = reached
+            reached += #group.values * 4
+            if from < chunk * Chunk or from >= (chunk + 1) * Chunk then
+              continue
+            end
+
+            local scale = assert(group.scale)
+            local most = shader.abs(scale) * assert(format.extent)
+            most = if group.offset then most + shader.abs(group.offset) else most
+            bound = if bound then shader.max(bound, most) else most
+            for _, values in group.values do
+              local scaled = values * scale
+              table.insert(fours, if group.offset then scaled - group.offset else scaled)
+            end
           end
+
+          for number, values in fours do
+            weighed:write(index * uint(Stride) + uint((number - 1) * 4), values)
+          end
+
+          -- A row with a weight that doesn't fit a half gives NaNs, as `halves` has it. What its
+          -- scales allow is enough to clear nearly every chunk, so only the rest look at each weight.
+          shader.when(shader.notEqual(shader.less(assert(bound), LargestHalf), true), function()
+            local most: ShaderExpr? = nil
+            for _, weights in fours do
+              local magnitudes = shader.abs(weights)
+              local biggest = shader.max(shader.max(magnitudes.x, magnitudes.y), shader.max(magnitudes.z, magnitudes.w))
+              most = if most then shader.max(most, biggest) else biggest
+            end
+
+            local lost = shader.select(shader.less(assert(most), LargestHalf), uint(0), uint(FloatNaN))
+            spoiled:set(shader.bitOr(spoiled.value, lost))
+          end)
 
           shader.barrier()
           for step = 0, Chunk // Side - 1 do
@@ -414,20 +436,6 @@ function kernels.multiplyHalves(spec: {
 
           shader.barrier()
         end
-
-        -- A row with a weight that doesn't fit a half gives NaNs, as `halves` has it. What its
-        -- scales allow is enough to clear nearly every block, so only the rest look at each weight.
-        shader.when(shader.notEqual(shader.less(assert(bound), LargestHalf), true), function()
-          local most: ShaderExpr? = nil
-          for _, weights in fours do
-            local magnitudes = shader.abs(weights)
-            local biggest = shader.max(shader.max(magnitudes.x, magnitudes.y), shader.max(magnitudes.z, magnitudes.w))
-            most = if most then shader.max(most, biggest) else biggest
-          end
-
-          local lost = shader.select(shader.less(assert(most), LargestHalf), uint(0), uint(FloatNaN))
-          spoiled:set(shader.bitOr(spoiled.value, lost))
-        end)
       end)
 
       for tile = 1, tiles do
