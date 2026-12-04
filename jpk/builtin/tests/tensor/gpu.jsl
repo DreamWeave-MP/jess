@@ -632,70 +632,83 @@ suite.describe('@jess/tensor on a GPU', function()
     end)
   end
 
-  suite.it('attends over a cache it fills, one position or many at a time', function()
-    local heads, sharing, dimensions, capacity = 4, 2, 8, 70
-    local shape: tensor.Attention = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
-    local subgrouped: tensor.Attention =
-      { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity, subgroup = engine.subgroup }
-    local shared = heads // sharing
-    local rowsHeld = capacity * shared * dimensions
-    local keys, values = held(nil, rowsHeld), held(nil, rowsHeld)
-    local rows: { { number } }, answers: { { number } } = {}, {}
-    local position = 0
-    for _, positions in { 1, 3, 1, 60, 5 } do
-      local key = random(positions * shared * dimensions, 2)
-      local value = random(positions * shared * dimensions, 2)
-      local query = random(positions * heads * dimensions, 2)
-      for row = 0, positions * shared - 1 do
-        table.insert(rows, table.move(key, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
-        table.insert(answers, table.move(value, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
-      end
-
-      local store = tensor.kernels.store({ columns = shared * dimensions })
-      for _, pair in { { held(key), keys }, { held(value), values } } do
-        local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
-        bound:at { position }
-        bound:run(positions)
-      end
-
-      local spans = held(nil, positions * heads * tensor.kernels.spans(capacity) * (dimensions + 4))
-      local output = held(nil, #query)
-      -- A run of whole blocks of four attends a block at a time.
-      local attending = table.clone(shape)
-      attending.block = if positions % 4 == 0 then 4 else nil
-      local steps = {
-        engine:bind(tensor.kernels.attend(attending), { query = held(query), keys = keys, values = values, spans = spans }),
-        -- An odd run gathers by shuffling, where the device can.
-        engine:bind(tensor.kernels.gather(if positions % 2 == 1 then subgrouped else shape), { spans = spans, output = output }),
-      }
-
-      for _, bound in steps do
-        bound:at { position }
-        bound:run(positions, position + positions)
-      end
-
-      local expected: { number } = {}
-      for row = 0, positions * heads - 1 do
-        local seen, group = position + row // heads + 1, row % heads // sharing
-        local asked = table.move(query, row * dimensions + 1, (row + 1) * dimensions, 1, {})
-        local known, told: { { number } } = {}, {}
-        for index = 0, seen - 1 do
-          known[index + 1] = rows[index * shared + group + 1]
-          told[index + 1] = answers[index * shared + group + 1]
+  -- Runs of heads 32 long go over every span in one pass, after a run of one, so it starts past the
+  -- first row: 16 positions at once, which fill a workgroup twice over, then 4, which fill half.
+  for _, case in { { 8, { 1, 3, 1, 60, 5 } }, { 32, { 1, 16, 48 } } } do
+    local dimensions, runs = case[1] :: number, case[2] :: { number }
+    local flashing = dimensions == 32
+    suite.it(`attends over a cache it fills, one position or many at a time{if flashing then ', in one pass' else ''}`, function()
+      local heads, sharing, capacity = 4, 2, 70
+      local shape: tensor.Attention = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
+      local subgrouped: tensor.Attention =
+        { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity, subgroup = engine.subgroup }
+      local shared = heads // sharing
+      local rowsHeld = capacity * shared * dimensions
+      local keys, values = held(nil, rowsHeld), held(nil, rowsHeld)
+      local rows: { { number } }, answers: { { number } } = {}, {}
+      local position = 0
+      for _, positions in runs do
+        local key = random(positions * shared * dimensions, 2)
+        local value = random(positions * shared * dimensions, 2)
+        local query = random(positions * heads * dimensions, 2)
+        for row = 0, positions * shared - 1 do
+          table.insert(rows, table.move(key, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
+          table.insert(answers, table.move(value, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
         end
 
-        table.move(oracle.attend(asked, known, told), 1, dimensions, #expected + 1, expected)
+        local store = tensor.kernels.store({ columns = shared * dimensions })
+        for _, pair in { { held(key), keys }, { held(value), values } } do
+          local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
+          bound:at { position }
+          bound:run(positions)
+        end
+
+        local spans = held(nil, positions * heads * tensor.kernels.spans(capacity) * (dimensions + 4))
+        local output = held(nil, #query)
+        -- A run of whole blocks of four attends a block at a time.
+        local attending = table.clone(shape)
+        attending.block = if positions % 4 == 0 then 4 else nil
+        local steps = {
+          engine:bind(tensor.kernels.attend(attending), { query = held(query), keys = keys, values = values, spans = spans }),
+          -- An odd run gathers by shuffling, where the device can.
+          engine:bind(tensor.kernels.gather(if positions % 2 == 1 then subgrouped else shape), { spans = spans, output = output }),
+        }
+
+        if flashing and positions > 1 then
+          attending.block = if positions == 16 then 16 else 4
+          expect(tensor.kernels.flashes(attending)).toBe(true)
+          steps = { engine:bind(tensor.kernels.flash(attending), { query = held(query), keys = keys, values = values, output = output }) }
+        end
+
+        for _, bound in steps do
+          bound:at { position }
+          bound:run(positions, position + positions)
+        end
+
+        local expected: { number } = {}
+        for row = 0, positions * heads - 1 do
+          local seen, group = position + row // heads + 1, row % heads // sharing
+          local asked = table.move(query, row * dimensions + 1, (row + 1) * dimensions, 1, {})
+          local known, told: { { number } } = {}, {}
+          for index = 0, seen - 1 do
+            known[index + 1] = rows[index * shared + group + 1]
+            told[index + 1] = answers[index * shared + group + 1]
+          end
+
+          table.move(oracle.attend(asked, known, told), 1, dimensions, #expected + 1, expected)
+        end
+
+        -- A score is at most 4·8/√8, so each is off by 16 of its spacings, and a probability by that
+        -- twice over, its exponential, and the sum of as many as there are; a value is at most 2.
+        -- Longer heads score as much higher as their scores' spacings are wider.
+        within(`attention at {position}`, read(output, #query), expected, function()
+          return (2 * 2 * dimensions * 12 + 2 * capacity + 64) * Unit * 2
+        end)
+
+        position += positions
       end
-
-      -- A score is at most 4·8/√8, so each is off by 16 of its spacings, and a probability by that
-      -- twice over, its exponential, and the sum of as many as there are; a value is at most 2.
-      within(`attention at {position}`, read(output, #query), expected, function()
-        return (2 * 16 * 12 + 2 * capacity + 64) * Unit * 2
-      end)
-
-      position += positions
-    end
-  end)
+    end)
+  end
 
   --- The best `count` of `input`: its chunks, then each round of merges `topRounds` says.
   local function top(input: { number }, count: number): tensor.Tensor

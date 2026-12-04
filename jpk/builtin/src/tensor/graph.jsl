@@ -134,8 +134,10 @@ type Pass = {
   at: GpuBuffer?,
   --- The bytes of weights it reads, for cutting a run into parts that take about as long.
   cost: number,
-  --- In a run of one, an earlier pass does what it does.
+  --- A run of one skips it: another pass does what it does.
   joined: boolean?,
+  --- Only a run of one makes it: a run of several has another pass for it.
+  alone: boolean?,
 }
 
 -- The fewest positions a run has room for before a device's own matrices multiply them.
@@ -667,16 +669,26 @@ local function graph(tools: Tools, options: Options): Graph
         blocked.block = AttendBlock
       end
 
+      plan(name, positions * heads * dimensions, heads * dimensions)
+      -- A run of several goes over every span in one pass, and a run of one splits the spans between
+      -- workgroups, then gathers what they found.
+      local flashing = blocked and kernels.flashes(blocked)
+      if blocked and flashing then
+        add(`{name} flash`, kernels.flash(blocked), true, { query = asked, keys = keys, values = answers, output = name }, step)
+        passes[#passes].joined = true
+      end
+
       add(
         `{name} attend`,
-        kernels.attend(blocked or spec),
+        kernels.attend(if flashing then spec else blocked or spec),
         true,
         { query = asked, keys = keys, values = answers, spans = spans },
         step,
-        if blocked then kernels.attend(spec) else nil
+        if blocked and not flashing then kernels.attend(spec) else nil
       )
-      plan(name, positions * heads * dimensions, heads * dimensions)
+      passes[#passes].alone = flashing
       add(`{name} gather`, kernels.gather(spec), true, { spans = spans, output = name }, step)
+      passes[#passes].alone = flashing
       return made(name, heads * dimensions, true)
     end,
     last = function(_: Graph, name: string, input: Value): Value
@@ -736,7 +748,7 @@ local function graph(tools: Tools, options: Options): Graph
       local several = false
       for _, pass in passes do
         total += math.max(pass.cost, smallest)
-        several = several or pass.single ~= nil
+        several = several or pass.single ~= nil or pass.alone == true
       end
 
       -- What goes from one slice to another, in either cut, is in a buffer the plans share.
@@ -798,7 +810,7 @@ local function graph(tools: Tools, options: Options): Graph
         for _, part in if alone then steps else sliced do
           local first, last = {}, {}
           for index, pass in part do
-            if alone and pass.joined then
+            if if alone then pass.joined else pass.alone then
               continue
             end
 
@@ -900,7 +912,7 @@ local function graph(tools: Tools, options: Options): Graph
           local described: { GpuPlanPass } = {}
           local used: { [string]: boolean } = {}
           for _, pass in part do
-            if alone and pass.joined then
+            if if alone then pass.joined else pass.alone then
               continue
             end
 

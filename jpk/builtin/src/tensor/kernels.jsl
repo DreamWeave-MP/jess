@@ -1840,6 +1840,182 @@ function kernels.gather(spec: Attention): Kernel
   )
 end
 
+--- The invocations of a workgroup of `flash`.
+local Flashing = 128
+
+--- Whether `flash` takes this attention: a head's fours divide its invocations.
+function kernels.flashes(spec: Attention): boolean
+  return spec.dimensions % 4 == 0 and Flashing % (spec.dimensions // 4) == 0
+end
+
+--- Attention of a run's positions in one pass, for a run of `block` positions at least: a workgroup
+--- takes the heads that share a head of keys and values, at `block` positions, and goes over every
+--- span of the rows they see, keeping each head's largest score so far, the sum of its chances
+--- scaled to it, and the values they weigh, rescaling all three when a span scores higher. What
+--- `attend` and `gather` give, without writing each span's answer between them.
+function kernels.flash(spec: Attention): Kernel
+  local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
+  local block = spec.block or 1
+  positive('flash', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity, block = block })
+  positive('flash', { ['dimensions over 4'] = dimensions / 4 })
+  local width, keyHeads = dimensions // 4, heads // sharing
+  local askers = sharing * block
+  local entries = Span * askers
+  if not kernels.flashes(spec) then
+    error(`@jess/tensor: flash takes heads whose fours divide {Flashing}, not {dimensions}`)
+  end
+
+  -- Each invocation keeps the values of one part of every `lanes`th asker: neighbours take
+  -- neighbouring parts, so the span's values are read once by each part's invocations.
+  local kept, lanes = math.ceil(askers * width / Flashing), Flashing // width
+  return compute(
+    `flash {heads}/{sharing}x{dimensions} of {capacity} by {block}`,
+    { Flashing },
+    true,
+    { query = shader.vec4, keys = shader.vec4, values = shader.vec4 },
+    { output = shader.vec4 },
+    function(frame)
+      local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
+      local keyHead, opening = frame.group.x, frame.group.y * uint(block)
+      local function seenBy(position: ShaderExpr): ShaderExpr
+        return shader.min(frame.at.x + position + uint(1), uint(capacity))
+      end
+
+      -- An asker's position, how many rows it sees, and its query's row.
+      local function asking(asker: ShaderExpr): (ShaderExpr, ShaderExpr)
+        local position = opening + asker / uint(sharing)
+        return seenBy(position), position * uint(heads) + keyHead * uint(sharing) + asker % uint(sharing)
+      end
+
+      -- What the block's last position sees, the most any of it does, and the spans that holds.
+      local count = seenBy(opening + uint(block - 1))
+      local used = (count + uint(Span - 1)) / uint(Span)
+      local stride = width + 1
+      local tile = shader.shared(shader.vec4, Span * stride)
+      -- Each asker's chances in the span, then its largest score, the sum of its chances, and what
+      -- the span scales what came before by.
+      local chances = shader.shared(shader.float, entries)
+      local largest, total = shader.shared(shader.float, askers), shader.shared(shader.float, askers)
+      local scales = shader.shared(shader.float, askers)
+      local part, first = index % uint(width), index / uint(width)
+      local mixed: { ShaderVar } = {}
+      for number = 1, kept do
+        mixed[number] = shader.var(shader.vec4(0, 0, 0, 0))
+      end
+
+      --- `body` for each asker the invocation keeps, but one past the block's last.
+      local function keeping(body: (held: ShaderVar, asker: ShaderExpr) -> ())
+        for number, held in mixed do
+          local asker = first + uint((number - 1) * lanes)
+          if number * lanes <= askers then
+            body(held, asker)
+            continue
+          end
+
+          shader.when(shader.less(asker, uint(askers)), function() body(held, asker) end)
+        end
+      end
+
+      shader.when(shader.less(index, uint(askers)), function()
+        shader.write(largest, index, Unseen)
+        shader.write(total, index, 0)
+      end)
+
+      shader.loop(used, function(span)
+        local start = span * uint(Span)
+        -- Neighbouring invocations read neighbouring parts of a row. A row past what the block sees
+        -- reads the last it sees, and counts for nothing.
+        each(math.ceil(Span * width / Flashing), function(round)
+          local item = round * uint(Flashing) + index
+          local function load()
+            local row, at = item / uint(width), item % uint(width)
+            local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
+            shader.write(tile, row * uint(stride) + at, keys[key + at])
+          end
+
+          if Span * width % Flashing == 0 then
+            load()
+            return
+          end
+
+          shader.when(shader.less(item, uint(Span * width)), load)
+        end)
+
+        shader.barrier()
+        each(math.ceil(entries / Flashing), function(round)
+          local entry = round * uint(Flashing) + index
+          local function score()
+            local asker, row = entry / uint(Span), entry % uint(Span)
+            local seen, asked = asking(asker)
+            local key = row * uint(stride)
+            local sum = shader.var(0)
+            each(width, function(at)
+              sum:set(sum.value + shader.dot(query[asked * uint(width) + at], tile[key + at]))
+            end)
+
+            local scaled = sum.value * (1 / math.sqrt(dimensions))
+            shader.write(chances, entry, shader.select(shader.less(start + row, seen), scaled, Unseen))
+          end
+
+          if entries % Flashing == 0 then
+            score()
+            return
+          end
+
+          shader.when(shader.less(entry, uint(entries)), score)
+        end)
+
+        -- One invocation an asker turns its scores into chances against its largest score so far.
+        shader.barrier()
+        shader.when(shader.less(index, uint(askers)), function()
+          local base = index * uint(Span)
+          local before = largest[index]
+          local most = shader.var(before)
+          each(Span, function(row) most:set(shader.max(most.value, chances[base + row])) end)
+          local added = shader.var(0)
+          each(Span, function(row)
+            local seen = asking(index)
+            local chance = shader.select(shader.less(start + row, seen), shader.exp(chances[base + row] - most.value), 0)
+            shader.write(chances, base + row, chance)
+            added:set(added.value + chance)
+          end)
+
+          local scale = shader.exp(before - most.value)
+          shader.write(scales, index, scale)
+          shader.write(total, index, total[index] * scale + added.value)
+          shader.write(largest, index, most.value)
+        end)
+
+        -- Each kept part takes the span's values at it, read once for every asker it keeps.
+        shader.barrier()
+        local rows: { ShaderExpr } = {}
+        for offset = 0, Span - 1 do
+          local row = shader.min(start + uint(offset), count - uint(1))
+          rows[offset + 1] = values[(row * uint(keyHeads) + keyHead) * uint(width) + part]
+        end
+
+        keeping(function(held, asker)
+          local weighed = held.value * scales[asker]
+          for offset, value in rows do
+            weighed += value * chances[asker * uint(Span) + uint(offset - 1)]
+          end
+
+          held:set(weighed)
+        end)
+
+        -- Every chance is read before the next span's scores take its place.
+        shader.barrier()
+      end)
+
+      keeping(function(held, asker)
+        local _, asked = asking(asker)
+        shader.write(frame.pass.output, asked * uint(width) + part, held.value / total[asker])
+      end)
+    end,
+    function(positions) return { keyHeads, math.ceil(positions / block) } end
+  )
+end
+
 --- Whether (`value`, `index`) comes before (`other`, `beside`): larger, or first of equals.
 local function before(
   value: ShaderExpr,
