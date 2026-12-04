@@ -189,6 +189,8 @@ suite.describe('@jess/tensor on a GPU', function()
           columns = shape.columns,
           phase = window.phase,
           added = adding,
+          -- Every other start adds by shuffling, where the device can.
+          subgroup = if start % 4 == 2 then engine.subgroup else nil,
         })
 
         local bindings: { [string]: tensor.Bindable } = { input = held(input), weights = window.range, output = output }

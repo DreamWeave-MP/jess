@@ -59,6 +59,8 @@ export type Tools = {
   numbers: (kernel: kernels.Kernel) -> { [string]: number },
   windows: (matrix: Weights) -> { Window },
   turns: (positions: number, dimensions: number, base: number) -> buffer,
+  --- What `tensor.Engine` says of its subgroups.
+  subgroup: number?,
 }
 
 --- A compiled graph. `run` runs it over `indices`, the first of them at `position`. `start` runs only
@@ -420,6 +422,7 @@ local function graph(tools: Tools, options: Options): Graph
             together = size,
             packed = device.packedHalves,
             added = added ~= nil,
+            subgroup = tools.subgroup,
           }
         end
 

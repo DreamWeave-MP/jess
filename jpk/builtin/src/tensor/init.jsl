@@ -58,6 +58,9 @@ export type Engine = {
   arena: (self: Engine, block: number?) -> Arena,
   --- A graph to add nodes to and compile.
   graph: (self: Engine, options: GraphOptions) -> Graph,
+  --- The most lanes a reduction shuffles together: the least a subgroup holds, where the device has
+  --- subgroups and one of them holds neighbouring invocations, as a probe of them found. Else nil.
+  subgroup: number?,
 }
 
 local tensor = {}
@@ -271,8 +274,28 @@ function tensor.engine(device: GpuDevice): Engine
     return bound
   end
 
+  -- A subgroup that holds invocations whose indices are neighbours lets a run of lanes add up what
+  -- they found among themselves. Nothing promises it, so the probe checks.
+  local subgroup: number? = nil
+  local least = device.limits.leastSubgroup
+  if device.subgroups and least >= 2 then
+    local count = kernels.subgroupsProbed
+    local places = device:buffer(count * 8, 'storage')
+    bind(kernels.subgroups(), { places = places }):run(1)
+    local found = places:read(0, count * 8)
+    local size = buffer.readu32(found, 4)
+    local neighbouring = size >= least and size % least == 0
+    for index = 0, count - 1 do
+      local place, held = buffer.readu32(found, index * 8), buffer.readu32(found, index * 8 + 4)
+      neighbouring = neighbouring and place == index % size and held == size
+    end
+
+    subgroup = if neighbouring then least else nil
+  end
+
   return {
     device = device,
+    subgroup = subgroup,
     pipeline = function(_: Engine, kernel: Kernel): GpuPipeline return make(kernel).pipeline end,
     bind = function(_: Engine, kernel: Kernel, buffers: { [string]: Bindable }): Bound
       return bind(kernel, buffers)
@@ -284,6 +307,7 @@ function tensor.engine(device: GpuDevice): Engine
         numbers = function(kernel) return make(kernel).numbers end,
         windows = function(matrix) return tensor.windows(device, matrix) end,
         turns = tensor.turns,
+        subgroup = subgroup,
       }
 
       return makeGraph(tools, options)
@@ -378,6 +402,10 @@ reads and what it writes come from different arenas.
 `bind` makes the kernel's pipeline the first time any kernel of its `key` is bound. `kernel.build()`
 is the program itself, for a pipeline of your own.
 
+An engine on a device whose `subgroups` is true runs `tensor.kernels.subgroups` once as it is made,
+to see whether a subgroup holds invocations with neighbouring indices. Where one does, `subgroup` is
+the least a subgroup holds, which `multiply` and graphs use to add a row's sums without a barrier.
+
 {{ api_symbol(value="@jess/tensor.Bound") }}
 
 `run` dispatches the kernel over `positions` rows, and does nothing for none. Running again makes
@@ -390,7 +418,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 
 | Kernel | Spec | Reads | Writes | `at` |
 |---|---|---|---|---|
-| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
+| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
 | `halves` | `columns` | `input` | `output` | |
 | `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
@@ -399,6 +427,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `softmax` | `columns`, `heads`, `causal` | | `values` | first position |
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
+| `subgroups` | | | `places` | |
 | `remember` | `heads`, `dimensions`, `halves`, `turned` | `key`, `value`, `turns` | `keys`, `values` | first position |
 | `attend` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys`, `values` | `spans` | first position |
 | `gather` | `heads`, `sharing`, `dimensions`, `capacity` | `spans` | `output` | first position |
