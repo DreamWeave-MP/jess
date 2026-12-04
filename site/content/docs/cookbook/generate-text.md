@@ -150,7 +150,7 @@ jess package run generate
 
 It prints an index for each position, 64 in all. The weights are random, so the indices mean nothing; what matters is that the window is never held up.
 
-- **Pick the slices by the frame.** A slice takes about a run's time divided by `slices`, and a picture waits for at most one. Ask `model.plans[i]:timings()` how long each takes on the adapter you care about. More slices also mean more frames for each index.
+- **Pick the slices by the frame.** A slice takes about a run's time divided by `slices`, and a picture waits for at most one. Make the graph `timed` while you choose, and ask `model.plans[i]:timings()` how long each takes on the adapter you care about. More slices also mean more frames for each index.
 - **Read later.** `model:read` waits for the GPU and belongs in a script without frames. `readLater` is polled.
 - **Give the GPU one slice at a time.** Nothing starts here until the answer before it has arrived, and only one slice is submitted a frame. Ten runs queued at once would hold every picture behind them.
 
