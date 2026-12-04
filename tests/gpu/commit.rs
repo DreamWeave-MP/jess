@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::gpu;
 
-use jess::gpu::{BYTES, BufferUsage, CHANGES, GpuError};
+use jess::gpu::{BYTES, BufferUsage, CHANGES, GpuError, TextureDesc, TextureShape, TextureUsage};
+use jess::render::TextureFormat;
 
 #[test]
 fn deferred_changes_apply_together_at_the_commit() {
@@ -56,4 +57,42 @@ fn deferred_changes_apply_together_at_the_commit() {
     assert!(gpu.defer(0, |_| Ok(())).is_err());
     gpu.commit().unwrap();
     assert_eq!(gpu.room().changes, CHANGES);
+}
+
+#[test]
+fn a_frame_of_many_writes_lands_whole_and_in_order() {
+    let Some(gpu) = gpu("a_frame_of_many_writes_lands_whole_and_in_order") else {
+        return;
+    };
+    // More than one staging buffer's worth of small writes, each word written twice: the later
+    // write is the one that lands.
+    let words: u32 = 3 << 18;
+    let buffer = Arc::new(gpu.buffer(u64::from(words) * 4, BufferUsage::STORAGE).unwrap());
+    for word in 0..words {
+        gpu.write_buffer_later(&buffer, u64::from(word) * 4, u32::MAX.to_le_bytes().to_vec())
+            .unwrap();
+        gpu.write_buffer_later(&buffer, u64::from(word) * 4, word.to_le_bytes().to_vec())
+            .unwrap();
+        if gpu.room().changes < 4 {
+            gpu.commit().unwrap();
+        }
+    }
+    // Rows narrower than a staging row, of two layers, with a buffer write between them.
+    let layered = TextureDesc {
+        shape: TextureShape::D2Array { layers: 2 },
+        ..TextureDesc::d2(3, 5, TextureFormat::Rgba8Unorm, TextureUsage::SAMPLED)
+    };
+    let texture = Arc::new(gpu.texture(&layered).unwrap());
+    let texels = |layer: u8| -> Vec<u8> { (0..60).map(|byte| byte + layer * 64).collect() };
+    gpu.write_texture_later(&texture, 0, 1, texels(1)).unwrap();
+    gpu.write_buffer_later(&buffer, 0, vec![9, 9, 9, 9]).unwrap();
+    gpu.write_texture_later(&texture, 0, 0, texels(0)).unwrap();
+    gpu.commit().unwrap();
+
+    let read = gpu.read_buffer(&buffer, 0, u64::from(words) * 4).unwrap();
+    let expected: Vec<u8> = (0..words).flat_map(u32::to_le_bytes).collect();
+    assert_eq!(read[..4], [9, 9, 9, 9]);
+    assert!(read[4..] == expected[4..], "every word is its own number");
+    assert_eq!(gpu.read_texture(&texture, 0, 0).unwrap(), texels(0));
+    assert_eq!(gpu.read_texture(&texture, 0, 1).unwrap(), texels(1));
 }

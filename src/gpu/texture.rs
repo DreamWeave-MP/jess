@@ -3,6 +3,7 @@
 use std::ops::BitOr;
 use std::sync::{Arc, OnceLock};
 
+use super::commit::Deferred;
 use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::{Gpu, GpuError, PendingRead};
@@ -150,7 +151,7 @@ pub struct Texture {
     /// A 2D view of each level of each layer, level by level, made the first time one is asked
     /// for and kept.
     levels: Box<[OnceLock<Contained<wgpu::TextureView>>]>,
-    desc: TextureDesc,
+    pub(super) desc: TextureDesc,
     token: Token,
 }
 
@@ -425,13 +426,19 @@ impl Gpu {
     ) -> Result<(), GpuError> {
         writable(&texture.desc)?;
         check_write(&texture.desc, level, layer, bytes.len())?;
-        let texture = Arc::clone(texture);
-        self.defer(bytes.len(), move |gpu| gpu.write_texture(&texture, level, layer, &bytes))
+        let length = bytes.len();
+        let deferred = Deferred::Texture {
+            texture: Arc::clone(texture),
+            level,
+            layer,
+            bytes,
+        };
+        self.deferred(length, deferred)
     }
 }
 
 /// The size of `level` of `desc`, if `length` bytes fill it and the CPU may write it.
-fn check_write(desc: &TextureDesc, level: u32, layer: u32, length: usize) -> Result<(u32, u32, u32), GpuError> {
+pub(super) fn check_write(desc: &TextureDesc, level: u32, layer: u32, length: usize) -> Result<(u32, u32, u32), GpuError> {
     single_sample(desc)?;
     let texel = writable(desc)?;
     let (width, height, depth) = check_level(desc, level, layer)?;
@@ -470,7 +477,7 @@ fn check_level(desc: &TextureDesc, level: u32, layer: u32) -> Result<(u32, u32, 
 }
 
 /// The bytes a texel of a texture the CPU may write takes.
-fn writable(desc: &TextureDesc) -> Result<u32, GpuError> {
+pub(super) fn writable(desc: &TextureDesc) -> Result<u32, GpuError> {
     match desc.format.texel_bytes() {
         Some(texel) if !desc.format.is_depth() => Ok(texel),
         _ => Err(GpuError::Invalid(format!(

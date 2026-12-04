@@ -31,6 +31,7 @@ mod sampler;
 #[cfg(feature = "window")]
 mod surface;
 mod texture;
+mod upload;
 
 use std::any::Any;
 use std::collections::HashMap;

@@ -4,6 +4,7 @@ use std::fmt;
 use std::ops::BitOr;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::commit::Deferred;
 use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::{Gpu, GpuError};
@@ -134,7 +135,7 @@ impl Buffer {
     }
 
     /// Remembers that the CPU wrote `bytes` at `offset`, a range inside it.
-    fn cpu_wrote(&self, offset: u64, bytes: &[u8]) {
+    pub(super) fn cpu_wrote(&self, offset: u64, bytes: &[u8]) {
         let Some(written) = &self.written else {
             return;
         };
@@ -211,9 +212,14 @@ impl Gpu {
     ///
     /// As [`Gpu::write_buffer`], or no room before the next commit.
     pub fn write_buffer_later(&self, buffer: &Arc<Buffer>, offset: u64, bytes: Vec<u8>) -> Result<(), GpuError> {
-        check_range(buffer, offset, bytes.len() as u64)?;
-        let buffer = Arc::clone(buffer);
-        self.defer(bytes.len(), move |gpu| gpu.write_buffer(&buffer, offset, &bytes))
+        let length = bytes.len();
+        check_range(buffer, offset, length as u64)?;
+        let deferred = Deferred::Buffer {
+            buffer: Arc::clone(buffer),
+            offset,
+            bytes,
+        };
+        self.deferred(length, deferred)
     }
 
     /// Reads `length` bytes of `buffer` from `offset`, once everything submitted so far is done.
