@@ -399,8 +399,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `softmax` | `columns`, `heads`, `causal` | | `values` | first position |
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
-| `scores` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys` | `scores` | first position |
-| `mix` | `heads`, `sharing`, `dimensions`, `capacity` | `scores`, `values` | `output` | first position |
+| `attend` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys`, `values` | `spans` | first position |
+| `gather` | `heads`, `sharing`, `dimensions`, `capacity` | `spans` | `output` | first position |
 | `topChunks` | `total`, `count` | `input` | `found` | |
 | `topMerge` | `total`, `count` | `found` | `best` | |
 
@@ -421,8 +421,10 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it
   takes the row's mean away first, and adds `bias`.
 - `rotate` reads the cosines and sines of `tensor.turns`.
-- Attention is `rotate`, `store` for keys and for values, `scores`, `softmax` with `causal` over the
-  cache's `capacity`, and `mix`. A position sees itself and those before it.
+- Attention is `rotate`, `store` for keys and for values, `attend`, and `gather`. A position sees
+  itself and those before it. `attend` takes the cache 16 rows a workgroup, and writes what each
+  span gives each head to `spans`, which holds `tensor.kernels.spans(capacity)` × (`dimensions` + 4)
+  numbers a head a position; `gather` puts each head's spans together.
 - `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, the
   largest first, the first of equals first, and at most 512 of them. `tensor.kernels.topCandidates` is how many `found` holds.
 

@@ -535,14 +535,11 @@ suite.describe('@jess/tensor on a GPU', function()
         bound:run(positions)
       end
 
-      local scores, output = held(nil, positions * heads * capacity), held(nil, #query)
+      local spans = held(nil, positions * heads * tensor.kernels.spans(capacity) * (dimensions + 4))
+      local output = held(nil, #query)
       local steps = {
-        engine:bind(tensor.kernels.scores(shape), { query = held(query), keys = keys, scores = scores }),
-        engine:bind(
-          tensor.kernels.softmax({ columns = capacity, heads = heads, causal = true }),
-          { values = scores }
-        ),
-        engine:bind(tensor.kernels.mix(shape), { scores = scores, values = values, output = output }),
+        engine:bind(tensor.kernels.attend(shape), { query = held(query), keys = keys, values = values, spans = spans }),
+        engine:bind(tensor.kernels.gather(shape), { spans = spans, output = output }),
       }
 
       for _, bound in steps do

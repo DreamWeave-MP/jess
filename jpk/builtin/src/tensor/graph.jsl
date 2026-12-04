@@ -557,24 +557,18 @@ local function graph(tools: Tools, options: Options): Graph
       local store = kernels.store { columns = held }
       add(`{name} store keys`, store, true, { input = known, cache = keys }, step)
       add(`{name} store values`, store, true, { input = value.name, cache = answers }, step)
-      local scores = plan(`{name} scores`, positions * heads * capacity, heads * capacity)
       local spec = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
+      local each = heads * kernels.spans(capacity) * (dimensions + 4)
+      local spans = plan(`{name} spans`, positions * each, each)
       add(
-        `{name} score`,
-        kernels.scores(spec),
+        `{name} attend`,
+        kernels.attend(spec),
         true,
-        { query = asked, keys = keys, scores = scores },
-        step
-      )
-      add(
-        `{name} softmax`,
-        kernels.softmax { columns = capacity, heads = heads, causal = true },
-        true,
-        { values = scores },
+        { query = asked, keys = keys, values = answers, spans = spans },
         step
       )
       plan(name, positions * heads * dimensions, heads * dimensions)
-      add(`{name} mix`, kernels.mix(spec), true, { scores = scores, values = answers, output = name }, step)
+      add(`{name} gather`, kernels.gather(spec), true, { spans = spans, output = name }, step)
       return made(name, heads * dimensions, true)
     end,
     last = function(_: Graph, name: string, input: Value): Value

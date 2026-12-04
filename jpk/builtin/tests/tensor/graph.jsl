@@ -430,7 +430,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local model = graphOf(network 'f32', { positions = 2, capacity = 4, timed = true }):compile()
     model:run({ 1, 2 }, 0)
     expect(table.find(model.plans[1].order, 'layer1 query') ~= nil).toBe(true)
-    expect(table.find(model.plans[1].order, 'layer2 attention softmax') ~= nil).toBe(true)
+    expect(table.find(model.plans[1].order, 'layer2 attention attend') ~= nil).toBe(true)
     model:read 'best'
     local timings = model.plans[1]:timings()
     if timings then
