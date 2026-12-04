@@ -13,7 +13,7 @@ use crate::shader::interface::{
     StorageBuffer, StorageId, StructDecl, StructId, Uniform, UniformId,
 };
 use crate::shader::program::{Declaration, Program};
-use crate::shader::types::Type;
+use crate::shader::types::{Scalar, Type};
 use crate::shader::validate::{
     self, DeclarationKind, MAX_BLOCKS, MatrixProblem, PlaceProblem, ValidationError, ValidationErrorKind,
 };
@@ -310,6 +310,10 @@ impl Site<'_> {
                 }),
                 _ => None,
             },
+            PlaceRoot::Shared(_) if stage != Stage::Compute => Some(ValidationErrorKind::Matrix {
+                problem: MatrixProblem::Stage,
+            }),
+            PlaceRoot::Shared(_) => None,
         };
         if target.is_some() {
             return target;
@@ -1172,14 +1176,34 @@ impl Site<'_> {
     ///
     /// A stage other than the compute one, or no halves, or more than any device shares.
     pub fn halves(&mut self, length: u32) -> Result<SharedId, ValidationError> {
-        self.computing()?;
-        if length == 0 || length > validate::MOST_SHARED {
-            return Err(self.matrix_problem(MatrixProblem::Length(length)));
+        self.share(None, length)
+    }
+
+    /// An array of `length` values of `element` the workgroup shares, zero at first: a place
+    /// rooted at [`PlaceRoot::Shared`] reads and writes it.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one, an element that isn't a number or a vector of them, or
+    /// no elements, or more bytes than any device shares.
+    pub fn shared(&mut self, element: Type, length: u32) -> Result<SharedId, ValidationError> {
+        if !element.is_scalar() && !element.is_vector() || element.scalar() == Scalar::Bool {
+            return Err(self.matrix_problem(MatrixProblem::Element(element)));
         }
-        Ok(self.builder.program.shared(Shared {
+        self.share(Some(element), length)
+    }
+
+    fn share(&mut self, element: Option<Type>, length: u32) -> Result<SharedId, ValidationError> {
+        self.computing()?;
+        let shared = Shared {
+            element,
             length,
             origin: self.origin.clone(),
-        }))
+        };
+        if length == 0 || shared.bytes() > validate::MOST_SHARED {
+            return Err(self.matrix_problem(MatrixProblem::Length(shared.bytes())));
+        }
+        Ok(self.builder.program.shared(shared))
     }
 
     /// Waits for the whole workgroup.

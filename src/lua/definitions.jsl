@@ -1633,11 +1633,15 @@ export type ShaderModule = {
   loop: (count: ShaderExpr | number, body: (index: ShaderExpr) -> ()) -> (),
   --- Throws the fragment away where it runs: it writes nothing. Fragment function only.
   discard: () -> (),
-  --- Compute only, on a device whose `matrices` is true: halves the workgroup shares, zero at
-  --- first; a wait for the whole workgroup; and a 16×16 matrix of zeros. Every invocation of the
-  --- workgroup makes the same calls on a matrix, with the same numbers.
-  halves: (length: number) -> ShaderHalves,
+  --- Compute only: `length` numbers or vectors of `element` that the workgroup shares, zero at
+  --- first, read by index and written with `shader.write`; and a wait for the whole workgroup, after
+  --- which each invocation sees what the others wrote before it.
+  shared: (element: ShaderType, length: number) -> ShaderExpr,
   barrier: () -> (),
+  --- Compute only, on a device whose `matrices` is true: halves the workgroup shares, zero at
+  --- first, and a 16×16 matrix of zeros. Every invocation of the workgroup makes the same calls on
+  --- a matrix, with the same numbers.
+  halves: (length: number) -> ShaderHalves,
   matrix: () -> ShaderMatrix,
   --- Comparisons of two scalars of one type, to a `Bool`: `equal` and `notEqual` any scalars, the
   --- rest `Int`, `UInt`, or `Float`.
@@ -4268,18 +4272,67 @@ shader.program {
 -- ShaderTexture(DepthTexture2D)  ShaderExpr(Float)
 ```
 
+<a id="shared-memory"></a>
+
+## Shared memory
+
+{{ api_symbol(value="jess.shader.shared") }}
+{{ api_symbol(value="jess.shader.barrier") }}
+
+The invocations of one workgroup run together, and can pass each other numbers through memory they share. That is how a workgroup adds up what each of its invocations found:
+
+- **`shader.shared(element, length)`** is `length` numbers or vectors of `element` that the workgroup shares, zero at first: an array, read by index (`held[i]`), measured with `#`, and written with `shader.write(held, i, value)`. Compute only.
+- **`shader.barrier()`** waits for the whole workgroup, after which each invocation sees what the others wrote, to shared memory and to storage buffers, before it.
+
+A workgroup shares 16 KiB in all, what every device has, counting a `Vec3` as the 16 bytes it takes in an array and a half as two bytes. Another invocation may have written shared memory since it was last read, so a value read from it varies across the workgroup: a barrier is refused inside a `shader.when` or `shader.loop` it decides, since some of the workgroup may never reach it. An index past the end is refused where it is a constant; where it isn't, it reads and writes the last element.
+
+```luau
+--!strict
+local shader = require '@jess/shader'
+
+-- The total of each workgroup's 64 numbers: each invocation adds the one half its count apart,
+-- with a barrier between halvings, until the first holds them all.
+local total = shader.compute {
+  workgroupSize = 64,
+  pass = {
+    numbers = shader.storage(shader.float),
+    totals = shader.storage(shader.float, 'readWrite'),
+  },
+  compute = function(input)
+    local index = input.builtin.localInvocationIndex
+    local held = shader.shared(shader.float, 64)
+    shader.write(held, index, input.pass.numbers[input.builtin.globalInvocationId.x])
+    local apart = 32
+    while apart >= 1 do
+      shader.barrier()
+      shader.when(shader.less(index, shader.uint(apart)), function()
+        shader.write(held, index, held[index] + held[index + shader.uint(apart)])
+      end)
+
+      apart //= 2
+    end
+
+    shader.when(shader.equal(index, shader.uint(0)), function()
+      shader.write(input.pass.totals, input.builtin.workgroupId.x, held[0])
+    end)
+  end,
+}
+
+print(#total.layout.pass.bindings)
+-- 2
+```
+
 <a id="matrices"></a>
 
 ## Matrices
 
 {{ api_symbol(value="jess.shader.halves") }}
-{{ api_symbol(value="jess.shader.barrier") }}
 {{ api_symbol(value="jess.shader.matrix") }}
 
-Some GPUs multiply small matrices with hardware made for it. A compute program reaches it with these three, on a device whose `matrices` is true:
+Some GPUs multiply small matrices with hardware made for it. A compute program reaches it with these, and [`shader.barrier`](#shared-memory), on a device whose `matrices` is true:
 
-- **`shader.halves(length)`** is memory one workgroup shares: `length` half-precision floats, zero at first. `:write(index, value)` stores a `Float`, or a `Vec4f` at four indices in a row, rounding to halves. A program shares at most 8192 of them.
-- **`shader.barrier()`** waits for the whole workgroup, so that everyone sees what the workgroup wrote to shared halves and storage buffers before it. It and everything about a matrix run where every invocation of the workgroup agrees to: one inside a `shader.when` or `shader.loop` decided by an invocation's own place is refused.
+- **`shader.halves(length)`** is [shared memory](#shared-memory) of `length` half-precision floats, zero at first, that only a matrix reads. `:write(index, value)` stores a `Float`, or a `Vec4f` at four indices in a row, rounding to halves. They count two bytes each toward the 16 KiB.
+- A barrier, and everything about a matrix, run where every invocation of the workgroup agrees to: one inside a `shader.when` or `shader.loop` decided by an invocation's own place is refused.
 - **`shader.matrix()`** is a 16×16 matrix of floats, zero where it is made. `:add(left, leftFirst, leftStride, right, rightFirst, rightStride)` adds a product to it: `left` is shared halves, whose rows start `leftStride` apart, and `right` a `read` storage buffer of `UInt`s, two halves each, whose columns start `rightStride` apart, all counted in halves. `:write(buffer, first, stride)` writes it to a `readWrite` storage buffer of `Float`s, each column `stride` after the one before.
 
 Every invocation of the workgroup gives a matrix the same numbers, which is checked, and the workgroup has 32 invocations or a multiple. Where a matrix begins and its stride are multiples of 8 halves where it is read and of 4 floats where it is written, by a stride of at least 16: a constant that isn't is refused, and any other is rounded down to one. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.

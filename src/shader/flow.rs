@@ -17,18 +17,32 @@ arena_id!(
 );
 
 arena_id!(
-    /// Halves a workgroup shares, by their position among a program's.
+    /// What a workgroup shares, by its position among a program's.
     SharedId,
-    "shared halves' position in declaration order"
+    "shared memory's position in declaration order"
 );
 
-/// Halves every invocation of a workgroup reads and writes: `shader.halves`. They start at zero.
+/// What every invocation of a workgroup reads and writes, zero at first: an array of values
+/// (`shader.shared`), or halves that only matrices read (`shader.halves`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shared {
+    /// What each element is: `None` for halves.
+    pub element: Option<Type>,
     /// How many.
     pub length: u32,
     /// Where the author declared them, if known.
     pub origin: Option<SourceOrigin>,
+}
+
+impl Shared {
+    /// How many bytes it takes: two a half, and a value's stride in an array.
+    #[must_use]
+    pub fn bytes(&self) -> u32 {
+        let each = self.element.map_or(2, |ty| {
+            crate::shader::layout::value_extent(ty).map_or(4, |extent| extent.size.next_multiple_of(extent.align))
+        });
+        self.length.saturating_mul(each)
+    }
 }
 
 /// A shader stage: the function a program runs per vertex or per fragment.
@@ -398,7 +412,13 @@ pub fn uniformity(program: &Program, reachable: &[bool], locals: &[bool]) -> Vec
             continue;
         }
         uniform[index] = match expression {
-            Expression::Varying(_) | Expression::Attribute(_) => false,
+            // Another invocation may write what a workgroup shares between any two reads.
+            Expression::Varying(_)
+            | Expression::Attribute(_)
+            | Expression::Load(Place {
+                root: PlaceRoot::Shared(_),
+                ..
+            }) => false,
             Expression::Builtin(builtin) => matches!(builtin, Builtin::WorkgroupId | Builtin::NumWorkgroups),
             Expression::Local(local) => locals.get(local.index()).copied().unwrap_or(false),
             // Another invocation may write a readWrite or atomic buffer between any two reads.

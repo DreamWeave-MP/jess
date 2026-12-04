@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::shader::flow::{LocalId, Stage};
+use crate::shader::flow::{LocalId, SharedId, Stage};
 use crate::shader::interface::{AttributeId, Frequency, ResourceId, StorageId};
 use crate::shader::types::Type;
 
@@ -241,6 +241,8 @@ pub enum PlaceRoot {
     Uniform(Frequency),
     /// A storage buffer; the first step is an index, of an element.
     Storage(StorageId),
+    /// An array a workgroup shares, in the compute stage; the first step is an index.
+    Shared(SharedId),
 }
 
 /// One step into a struct or an array.

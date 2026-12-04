@@ -2303,6 +2303,71 @@ fn a_script_compacts_through_atomics() {
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
+/// A workgroup sums what each of its invocations holds through memory they share: a tree of halvings,
+/// a barrier before each, and every invocation reaching every barrier.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_script_sums_a_workgroup_through_shared_memory() {
+    let Some(runtime) = gpu_runtime("a_script_sums_a_workgroup_through_shared_memory") else {
+        return;
+    };
+    runtime
+        .exec(
+            r"
+            local shader = require('@jess/shader')
+            local sum = shader.compute({
+              workgroupSize = 64,
+              pass = { totals = shader.storage(shader.float, 'readWrite') },
+              compute = function(input)
+                local index = input.builtin.localInvocationIndex
+                local held = shader.shared(shader.float, 64)
+                assert(#held == 64)
+                shader.write(held, index, shader.float(index + input.builtin.workgroupId.x * shader.uint(64)))
+                local apart = 32
+                while apart >= 1 do
+                  shader.barrier()
+                  shader.when(shader.less(index, shader.uint(apart)), function()
+                    shader.write(held, index, held[index] + held[index + shader.uint(apart)])
+                  end)
+                  apart //= 2
+                end
+                shader.when(shader.equal(index, shader.uint(0)), function()
+                  shader.write(input.pass.totals, input.builtin.workgroupId.x, held[0])
+                end)
+              end,
+            })
+            local device = jess.gpu.device()
+            local pipeline = device:pipeline(sum)
+            local totals = device:buffer(8, 'storage')
+            device:dispatch({ pipeline = pipeline, pass = pipeline:bind('pass', { [0] = totals }), workgroups = 2 })
+            local first, second = string.unpack('<ff', buffer.tostring(totals:read(0, 8)))
+            assert(first == 63 * 64 / 2 and second == 64 * 64 + 63 * 64 / 2, `{first} {second}`)
+        ",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    for (call, expected) in [
+        (
+            "shader.shared(shader.mat4, 4)",
+            "a workgroup shares Mat4fs: expected numbers or vectors of them",
+        ),
+        (
+            "shader.shared(shader.float, 0)",
+            "shader.shared takes a whole number of elements from 1 to 16384, not 0",
+        ),
+        (
+            "shader.shared(shader.vec4, 1025)",
+            "a workgroup shares 16400 bytes: expected 1 to 16384 in all",
+        ),
+    ] {
+        let script = format!(
+            "local shader = require('@jess/shader')
+             shader.compute({{ workgroupSize = 64, compute = function() {call} end }})"
+        );
+        let error = runtime.exec(&script).unwrap_err().to_string();
+        assert!(error.contains(expected), "{call}: {error}");
+    }
+}
+
 /// What `a_script_culls_on_the_gpu` runs.
 #[cfg(feature = "gpu")]
 const GPU_CULLING: &str = r"

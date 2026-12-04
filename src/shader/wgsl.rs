@@ -258,7 +258,8 @@ impl Lowering<'_> {
     fn shared(&mut self) {
         let program = self.program;
         for (index, shared) in program.shared.iter().enumerate() {
-            emit!(self, "var<workgroup> h{index}: array<f16, {}>;\n\n", shared.length);
+            let element = shared.element.map_or("f16", wgsl_type);
+            emit!(self, "var<workgroup> h{index}: array<{element}, {}>;\n\n", shared.length);
         }
     }
 
@@ -758,7 +759,7 @@ impl Lowering<'_> {
     fn atomic(&self, place: &Place) -> bool {
         match place.root {
             PlaceRoot::Storage(storage) => self.program.storage[storage.index()].access == Access::Atomic,
-            PlaceRoot::Uniform(_) => false,
+            PlaceRoot::Uniform(_) | PlaceRoot::Shared(_) => false,
         }
     }
 
@@ -779,6 +780,16 @@ impl Lowering<'_> {
                     length: 0,
                 };
                 (buffer.frequency, Some(array))
+            }
+            // Validation gave it an element: halves are never a place.
+            PlaceRoot::Shared(shared) => {
+                let declared = &program.shared[shared.index()];
+                emit!(self, "h{}", shared.index());
+                let array = DataType::Array {
+                    element: Element::Value(declared.element.unwrap_or(Type::Float)),
+                    length: declared.length,
+                };
+                (Frequency::Pass, Some(array))
             }
         };
         for step in place.steps() {

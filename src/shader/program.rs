@@ -66,7 +66,8 @@ impl Program {
 
     /// Whether it multiplies matrices or shares halves, which not every device can.
     pub(crate) fn multiplies_matrices(&self) -> bool {
-        !self.shared.is_empty() || self.locals.iter().any(|local| local.kind == LocalKind::Matrix)
+        self.shared.iter().any(|shared| shared.element.is_none())
+            || self.locals.iter().any(|local| local.kind == LocalKind::Matrix)
     }
 
     /// The buffers read as halves, what a matrix is multiplied by, and those a matrix is written to.
@@ -203,7 +204,8 @@ impl Program {
         LocalId::at(push(&mut self.locals, local))
     }
 
-    /// Declares halves a workgroup shares, for a [`Statement::SharedWrite`].
+    /// Declares what a workgroup shares: halves for a [`Statement::SharedWrite`], or an array of
+    /// values for [`PlaceRoot::Shared`](crate::shader::PlaceRoot::Shared).
     pub fn shared(&mut self, shared: Shared) -> SharedId {
         SharedId::at(push(&mut self.shared, shared))
     }

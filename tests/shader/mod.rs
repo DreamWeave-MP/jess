@@ -15,6 +15,7 @@ mod logic;
 mod matrices;
 mod operators;
 mod outputs;
+mod shared;
 mod statements;
 mod storage;
 mod textures;

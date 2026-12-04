@@ -7,7 +7,7 @@ use crate::shader::expression::{
     BinaryOperator, Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, SourceOrigin, Step,
     Swizzle, TextureQuery, UnaryOperator, VaryingId,
 };
-use crate::shader::flow::{self, LocalId, LocalKind, Placements, Stage, Statement};
+use crate::shader::flow::{self, LocalId, LocalKind, Placements, SharedId, Stage, Statement};
 use crate::shader::fold::{Arithmetic, evaluate};
 use crate::shader::interface::{
     Access, Attribute, AttributeId, DataType, Element, Frequency, Rate, ResourceId, ResourceKind, StorageBuffer, StorageId,
@@ -736,7 +736,7 @@ impl fmt::Display for ValidationErrorKind {
                  shader.storage(shader.uint, 'atomic')"
             ),
             ValidationErrorKind::AtomicOnPlain { name: None } => {
-                formatter.write_str("a uniform is updated atomically: only an atomic storage buffer is")
+                formatter.write_str("a uniform or shared memory is updated atomically: only an atomic storage buffer is")
             }
             ValidationErrorKind::AtomicResult { element } => write!(
                 formatter,
@@ -827,6 +827,13 @@ pub enum PlaceProblem {
         /// The buffer.
         storage: StorageId,
     },
+    /// Its root is shared memory that is not declared.
+    UndefinedShared {
+        /// The shared memory.
+        shared: SharedId,
+    },
+    /// Its root is shared halves, which only a matrix reads.
+    Halves,
 }
 
 impl fmt::Display for PlaceProblem {
@@ -856,6 +863,10 @@ impl fmt::Display for PlaceProblem {
             PlaceProblem::UndefinedStorage { storage } => {
                 write!(formatter, "reads storage buffer {}, which is not declared", storage.index())
             }
+            PlaceProblem::UndefinedShared { shared } => {
+                write!(formatter, "reads shared memory {}, which is not declared", shared.index())
+            }
+            PlaceProblem::Halves => formatter.write_str("reads shared halves, which only a matrix reads"),
         }
     }
 }
@@ -1547,25 +1558,37 @@ pub fn place_type(
     index_type: impl Fn(ExpressionId) -> Type,
 ) -> Result<Type, PlaceProblem> {
     let mut steps = place.steps().iter();
-    let first = steps.next().ok_or(PlaceProblem::Empty)?;
-    let mut current = match (place.root, *first) {
-        (PlaceRoot::Uniform(frequency), Step::Field(member)) => program
-            .uniforms_of(frequency)
-            .nth(member as usize)
-            .map(|(_, uniform)| uniform.ty)
-            .ok_or(PlaceProblem::UndefinedMember { frequency, member })?,
-        // A storage buffer is as long as what is bound, so no index is out of range here.
-        (PlaceRoot::Storage(storage), Step::Index(index)) => {
-            let buffer = program.storage.get(storage.index());
-            let buffer = buffer.ok_or(PlaceProblem::UndefinedStorage { storage })?;
-            let found = index_type(index);
-            if !matches!(found, Type::Int | Type::UInt) {
-                return Err(PlaceProblem::IndexType { found });
+    let mut current = match place.root {
+        // An array of a length known here, its steps checked as any other's.
+        PlaceRoot::Shared(shared) => {
+            let declared = program.shared.get(shared.index());
+            let declared = declared.ok_or(PlaceProblem::UndefinedShared { shared })?;
+            DataType::Array {
+                element: Element::Value(declared.element.ok_or(PlaceProblem::Halves)?),
+                length: declared.length,
             }
-            buffer.element.into()
         }
-        (PlaceRoot::Uniform(_), Step::Index(_)) => return Err(PlaceProblem::NotAnArray),
-        (PlaceRoot::Storage(_), Step::Field(_)) => return Err(PlaceProblem::NotAStruct),
+        PlaceRoot::Uniform(frequency) => match *steps.next().ok_or(PlaceProblem::Empty)? {
+            Step::Field(member) => program
+                .uniforms_of(frequency)
+                .nth(member as usize)
+                .map(|(_, uniform)| uniform.ty)
+                .ok_or(PlaceProblem::UndefinedMember { frequency, member })?,
+            Step::Index(_) => return Err(PlaceProblem::NotAnArray),
+        },
+        // A storage buffer is as long as what is bound, so no index is out of range here.
+        PlaceRoot::Storage(storage) => match *steps.next().ok_or(PlaceProblem::Empty)? {
+            Step::Index(index) => {
+                let buffer = program.storage.get(storage.index());
+                let buffer = buffer.ok_or(PlaceProblem::UndefinedStorage { storage })?;
+                let found = index_type(index);
+                if !matches!(found, Type::Int | Type::UInt) {
+                    return Err(PlaceProblem::IndexType { found });
+                }
+                buffer.element.into()
+            }
+            Step::Field(_) => return Err(PlaceProblem::NotAStruct),
+        },
     };
     for step in steps {
         current = match (*step, current) {
@@ -1774,10 +1797,17 @@ pub fn atomic_element_error(buffer: &StorageBuffer) -> Option<ValidationErrorKin
     })
 }
 
-/// The error for a vertex stage (in `stage`'s bits) using a written storage buffer at `root`.
+/// The error for a vertex stage (in `stage`'s bits) using a written storage buffer at `root`, or a
+/// stage other than the compute one using what a workgroup shares.
 fn read_write_in_vertex(program: &Program, root: PlaceRoot, stage: u8) -> Result<(), ValidationErrorKind> {
-    let PlaceRoot::Storage(storage) = root else {
-        return Ok(());
+    let storage = match root {
+        PlaceRoot::Storage(storage) => storage,
+        PlaceRoot::Shared(_) if stage & (VERTEX | FRAGMENT) != 0 => {
+            return Err(ValidationErrorKind::Matrix {
+                problem: MatrixProblem::Stage,
+            });
+        }
+        PlaceRoot::Uniform(_) | PlaceRoot::Shared(_) => return Ok(()),
     };
     match program.storage.get(storage.index()) {
         Some(buffer) if buffer.access.writes() && stage & VERTEX != 0 => Err(ValidationErrorKind::StorageInVertex {
@@ -2352,12 +2382,8 @@ fn check_flow(
         read(expression, stage, block, program.origin(expression).cloned(), errors);
     }
 
-    let shared = program.shared.iter().fold(0u32, |sum, each| sum.saturating_add(each.length));
-    if let Some(wrong) = program
-        .shared
-        .iter()
-        .find(|each| each.length == 0 || each.length > MOST_SHARED || shared > MOST_SHARED)
-    {
+    let shared = program.shared.iter().fold(0u32, |sum, each| sum.saturating_add(each.bytes()));
+    if let Some(wrong) = program.shared.iter().find(|each| each.length == 0 || shared > MOST_SHARED) {
         let length = if wrong.length == 0 { 0 } else { shared };
         errors.push(ValidationError {
             kind: ValidationErrorKind::Matrix {
@@ -2399,8 +2425,10 @@ pub enum MatrixProblem {
     Output(String),
     /// Shared halves a matrix doesn't fit in.
     Short(u32),
-    /// Halves of no length, or more than any device shares.
+    /// Shared memory of no length, or more bytes than any device shares in all: the bytes.
     Length(u32),
+    /// Shared memory of something no workgroup shares.
+    Element(Type),
     /// A constant place or stride a matrix can't have.
     Unaligned {
         /// What it is.
@@ -2440,14 +2468,14 @@ pub const MAX_SIZE: u32 = i32::MAX as u32;
 /// The most `if`s and loops inside one another: what compiles a program goes as deep as they do.
 pub const MAX_BLOCKS: usize = 64;
 
-/// The most halves a workgroup shares: 16 KiB, what every device has.
-pub const MOST_SHARED: u32 = 8192;
+/// The most bytes a workgroup shares: 16 KiB, what every device has.
+pub const MOST_SHARED: u32 = 16384;
 
 impl fmt::Display for MatrixProblem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MatrixProblem::Stage => {
-                formatter.write_str("shared halves, barriers, and matrices are only in a compute program")
+                formatter.write_str("shared memory, barriers, and matrices are only in a compute program")
             }
             MatrixProblem::Undefined => formatter.write_str("shared halves this program doesn't have"),
             MatrixProblem::Place(found) => write!(formatter, "a place or a stride is a {found}: expected a UInt"),
@@ -2475,8 +2503,11 @@ impl fmt::Display for MatrixProblem {
             ),
             MatrixProblem::Length(length) => write!(
                 formatter,
-                "a workgroup shares {length} halves: expected 1 to {MOST_SHARED} of them in all"
+                "a workgroup shares {length} bytes: expected 1 to {MOST_SHARED} in all"
             ),
+            MatrixProblem::Element(found) => {
+                write!(formatter, "a workgroup shares {found}s: expected numbers or vectors of them")
+            }
             MatrixProblem::Unaligned { found, multiple } => write!(
                 formatter,
                 "a matrix's place or stride is {found}: expected a multiple of {multiple}"
@@ -2731,7 +2762,7 @@ fn check_statements(
 /// The error for an atomic update of a place outside an atomic storage buffer.
 pub fn atomic_error(program: &Program, place: &Place) -> Option<ValidationErrorKind> {
     match place.root {
-        PlaceRoot::Uniform(_) => Some(ValidationErrorKind::AtomicOnPlain { name: None }),
+        PlaceRoot::Uniform(_) | PlaceRoot::Shared(_) => Some(ValidationErrorKind::AtomicOnPlain { name: None }),
         PlaceRoot::Storage(storage) => program
             .storage
             .get(storage.index())
@@ -2767,6 +2798,12 @@ fn write_error(
             }
             _ => {}
         },
+        PlaceRoot::Shared(_) if stage != Stage::Compute => {
+            return Some(ValidationErrorKind::Matrix {
+                problem: MatrixProblem::Stage,
+            });
+        }
+        PlaceRoot::Shared(_) => {}
     }
     // Every index was typed: the statement's uses are roots.
     let index_type = |index: ExpressionId| type_of(index).unwrap_or(Type::Bool);

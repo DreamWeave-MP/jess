@@ -1228,8 +1228,8 @@ fn storage(shader: &Rc<Shader>, element: ValueView<'_>, access: Option<ValueView
 fn write(call: &Call<'_>, place: ValueView<'_>, key: ValueView<'_>, value: ValueView<'_>) -> l3i::Result<()> {
     let Some(this) = l3i::userdata::receiver::<LuaShaderPlace>(place) else {
         return Err(error(format!(
-            "shader.write takes a storage buffer or a struct in one, such as input.material.particles[i], \
-             not {}",
+            "shader.write takes a storage buffer, a struct in one, or what shader.shared shares, such as \
+             input.material.particles[i], not {}",
             shader_kind(place)
         )));
     };
@@ -1249,7 +1249,7 @@ fn write(call: &Call<'_>, place: ValueView<'_>, key: ValueView<'_>, value: Value
         }
         _ => {
             return Err(error(format!(
-                "shader.write writes into a storage buffer, not {}",
+                "shader.write writes into a storage buffer or what shader.shared shares, not {}",
                 place_name(this)
             )));
         }
@@ -1601,15 +1601,44 @@ fn not_storage(operation: &str, found: ValueView<'_>) -> l3i::Error {
     ))
 }
 
-/// `shader.halves`, `shader.barrier`, and `shader.matrix`: what a workgroup does together.
+/// `shader.shared`, `shader.halves`, `shader.barrier`, and `shader.matrix`: what a workgroup does
+/// together.
 fn together(module: &Functions<'_>, shader: &Rc<Shader>) -> l3i::Result<()> {
+    let state = shader.clone();
+    module.function(
+        "shared",
+        move |call: &Call<'_>, element: ValueView<'_>, length: f64| -> l3i::Result<Owned<LuaShaderPlace>> {
+            let Descriptor::Value(ty) = data_descriptor(element, "shader.shared's element", false)? else {
+                return Err(error("shader.shared shares numbers or vectors of them, not a struct"));
+            };
+            if length.fract() != 0.0 || !(1.0..=f64::from(MOST_SHARED)).contains(&length) {
+                return Err(error(format!(
+                    "shader.shared takes a whole number of elements from 1 to {MOST_SHARED}, not {length}"
+                )));
+            }
+            // It was just held to what a u32 holds.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let length = length as u32;
+            let build = state.build_for("shared", &[])?;
+            let shared = at_site(call, &build, |site, _| site.shared(ty, length).map_err(invalid))?;
+            Ok(Owned(LuaShaderPlace {
+                build,
+                // A shared place is an array from the start, so it is never a frequency's.
+                frequency: Frequency::Pass,
+                place: Place::new(PlaceRoot::Shared(shared), &[]).expect("a root has no steps"),
+                indices: Vec::new(),
+                at: Some(Descriptor::Array(ArrayElement::Value(ty), length)),
+            }))
+        },
+    )?;
     let state = shader.clone();
     module.function(
         "halves",
         move |call: &Call<'_>, length: f64| -> l3i::Result<Owned<LuaShaderHalves>> {
-            if length.fract() != 0.0 || !(1.0..=f64::from(MOST_SHARED)).contains(&length) {
+            let most = MOST_SHARED / 2;
+            if length.fract() != 0.0 || !(1.0..=f64::from(most)).contains(&length) {
                 return Err(error(format!(
-                    "shader.halves takes a whole number from 1 to {MOST_SHARED}, not {length}"
+                    "shader.halves takes a whole number from 1 to {most}, not {length}"
                 )));
             }
             // It was just held to what a u32 holds.

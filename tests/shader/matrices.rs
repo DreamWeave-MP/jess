@@ -68,7 +68,7 @@ fn a_badly_made_matrix_is_refused() {
     let [input, output] = buffers(&mut site);
     site.enter(Stage::Compute).unwrap();
     assert_eq!(problem(site.halves(0)), MatrixProblem::Length(0));
-    assert_eq!(problem(site.halves(8193)), MatrixProblem::Length(8193));
+    assert_eq!(problem(site.halves(8193)), MatrixProblem::Length(16386), "two bytes a half");
     let halves = site.halves(256).unwrap();
     let short = site.halves(255).unwrap();
     let (zero, stride) = (site.uint(0), site.uint(16));
