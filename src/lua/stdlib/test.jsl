@@ -106,10 +106,18 @@ local function inspect(value: unknown, depth: number): string
   return `\{ {table.concat(entries, ', ')} }`
 end
 
+-- A report is text: where a message isn't, as one showing a buffer's bytes may not be, each byte past
+-- ASCII is shown as an escape.
+local function readable(message: string): string
+  if utf8.len(message) then return message end
+
+  return (string.gsub(message, '[\128-\255]', function(byte: string): string return `\\{string.byte(byte)}` end))
+end
+
 -- A failure's traceback without this module's and the logger's own frames, so the first line
 -- under the message is the case's.
 local function failure(problem: unknown): string
-  local lines = { tostring(problem) }
+  local lines = { readable(tostring(problem)) }
 
   for line in string.gmatch(debug.traceback('', 2), '[^\n]+') do
     if string.match(line, '^jess/test:') or string.match(line, '^jess/log:') then continue end
