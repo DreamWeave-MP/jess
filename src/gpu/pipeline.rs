@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError};
 use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::texture::raw_format;
-use super::{Compare, Gpu, GpuError, with_stack};
+use super::{Compare, Gpu, GpuError, checked_on};
 use crate::render::{SampleKind, TextureFormat};
 use crate::shader::layout::{GroupLayout, MAX_STREAMS, VertexBufferLayout};
 use crate::shader::wgsl::{self, FRAGMENT_ENTRY_POINT, VERTEX_ENTRY_POINT, WgslModule};
@@ -259,79 +259,71 @@ impl Gpu {
         let steps = [wgpu::VertexStepMode::Vertex, wgpu::VertexStepMode::Instance]
             .into_iter()
             .chain(std::iter::repeat(wgpu::VertexStepMode::Vertex));
-        let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = module
+        let buffers: Vec<Option<(u64, wgpu::VertexStepMode, Vec<wgpu::VertexAttribute>)>> = module
             .layout
             .buffers()
             .zip(steps)
-            .zip(&attributes)
+            .zip(attributes)
             .map(|((buffer, step_mode), attributes)| {
-                (!attributes.is_empty()).then_some(wgpu::VertexBufferLayout {
-                    array_stride: u64::from(buffer.stride),
-                    step_mode,
-                    attributes,
-                })
+                (!attributes.is_empty()).then_some((u64::from(buffer.stride), step_mode, attributes))
             })
             .collect();
-        let targets: Vec<Option<wgpu::ColorTargetState>> = state
-            .colors
-            .iter()
-            .map(|color| {
-                Some(wgpu::ColorTargetState {
-                    format: raw_format(color.format),
-                    blend: blend(color.blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })
-            })
-            .collect();
-        let compile = |source| {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
-            let layouts: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Group::raw_layout).collect();
-            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &layouts,
-                immediate_size: 0,
-            });
-            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: None,
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(VERTEX_ENTRY_POINT),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &buffers,
-                },
-                primitive: primitive(state),
-                depth_stencil: state.depth.map(|depth| wgpu::DepthStencilState {
-                    format: raw_format(depth.format),
-                    depth_write_enabled: Some(depth.write),
-                    depth_compare: Some(depth.compare.raw()),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: depth.bias.constant,
-                        slope_scale: depth.bias.slope_scale,
-                        clamp: depth.bias.clamp,
-                    },
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: state.samples(),
-                    alpha_to_coverage_enabled: state.alpha_to_coverage,
-                    ..Default::default()
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(FRAGMENT_ENTRY_POINT),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+        let targets = targets(state);
+        let primitive = primitive(state);
+        let depth_stencil = depth_stencil(state);
+        let multisample = wgpu::MultisampleState {
+            count: state.samples(),
+            alpha_to_coverage_enabled: state.alpha_to_coverage,
+            ..Default::default()
         };
-        let raw = with_stack(|| {
-            let source = compiles(&module.source, self.info.packed_halves)?;
-            self.checked(|| compile(source))
+        let device = (*self.device).clone();
+        let layouts: Vec<Option<wgpu::BindGroupLayout>> = groups.iter().map(|group| group.raw_layout().cloned()).collect();
+        let source = module.source.clone();
+        let packed = self.info.packed_halves;
+        let raw = self.compiled(move || {
+            let source = compiles(&source, packed)?;
+            checked_on(&device, || {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
+                let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(Option::as_ref).collect();
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &layouts,
+                    immediate_size: 0,
+                });
+                let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = buffers
+                    .iter()
+                    .map(|buffer| {
+                        buffer
+                            .as_ref()
+                            .map(|(array_stride, step_mode, attributes)| wgpu::VertexBufferLayout {
+                                array_stride: *array_stride,
+                                step_mode: *step_mode,
+                                attributes,
+                            })
+                    })
+                    .collect();
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(VERTEX_ENTRY_POINT),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &buffers,
+                    },
+                    primitive,
+                    depth_stencil,
+                    multisample,
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(FRAGMENT_ENTRY_POINT),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
         })?;
         Ok(RenderPipeline {
             raw: Contained::new(raw),
@@ -710,6 +702,36 @@ fn vertex_attributes(buffer: &VertexBufferLayout) -> Vec<wgpu::VertexAttribute> 
         }
     }
     attributes
+}
+
+/// The color targets `state` draws into.
+fn targets(state: &PipelineState) -> Vec<Option<wgpu::ColorTargetState>> {
+    state
+        .colors
+        .iter()
+        .map(|color| {
+            Some(wgpu::ColorTargetState {
+                format: raw_format(color.format),
+                blend: blend(color.blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        })
+        .collect()
+}
+
+/// The depth `state` tests and writes, if any.
+fn depth_stencil(state: &PipelineState) -> Option<wgpu::DepthStencilState> {
+    state.depth.map(|depth| wgpu::DepthStencilState {
+        format: raw_format(depth.format),
+        depth_write_enabled: Some(depth.write),
+        depth_compare: Some(depth.compare.raw()),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState {
+            constant: depth.bias.constant,
+            slope_scale: depth.bias.slope_scale,
+            clamp: depth.bias.clamp,
+        },
+    })
 }
 
 fn primitive(state: &PipelineState) -> wgpu::PrimitiveState {

@@ -38,7 +38,7 @@ use std::fmt;
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
 pub use bind::{BindGroup, Binding, BufferRange};
 pub use buffer::{Buffer, BufferUsage};
@@ -253,6 +253,8 @@ pub struct Gpu {
     commits: AtomicU64,
     /// The thread that loads files, once one is loaded.
     loader: Mutex<Option<load::Loader>>,
+    /// The thread that compiles programs, once one is compiled.
+    compiler: Mutex<Option<mpsc::Sender<Job>>>,
 }
 
 impl fmt::Debug for Gpu {
@@ -443,6 +445,7 @@ impl Gpu {
             frame: Mutex::default(),
             commits: AtomicU64::new(0),
             loader: Mutex::default(),
+            compiler: Mutex::default(),
         })
     }
 
@@ -518,18 +521,56 @@ fn guarded<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, GpuE
 /// block, and a thread a script runs on may have far less than the main one.
 const STACK: usize = 16 * 1024 * 1024;
 
-/// Runs `work` on a thread with a stack of [`STACK`] bytes: a stack that overflows ends the process,
-/// and nothing catches it.
-fn with_stack<T: Send>(work: impl FnOnce() -> Result<T, GpuError> + Send) -> Result<T, GpuError> {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("jess-gpu-compile".to_owned())
-            .stack_size(STACK)
-            .spawn_scoped(scope, work)
-            .map_err(|error| GpuError::Backend(format!("no thread to compile on: {error}")))?
-            .join()
-            .unwrap_or_else(|payload| Err(GpuError::Backend(format!("compiling failed: {}", said(&*payload)))))
-    })
+/// Work for a device's compile thread.
+type Job = Box<dyn FnOnce() + Send>;
+
+impl Gpu {
+    /// Runs `work` on the device's compile thread, which has a stack of [`STACK`] bytes, and waits
+    /// for it: a stack that overflows ends the process, and nothing catches it. The thread is made
+    /// once and kept, since wgpu and drivers keep things for every thread that compiles, and ends
+    /// once the device is dropped.
+    fn compiled<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, GpuError> + Send + 'static,
+    ) -> Result<T, GpuError> {
+        let (answer, answered) = mpsc::sync_channel(1);
+        let job: Job = Box::new(move || {
+            let result = panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+                let failed = GpuError::Backend(format!("compiling failed: {}", said(&*payload)));
+                // Freeing what the panic carried could panic again.
+                std::mem::forget(payload);
+                Err(failed)
+            });
+            drop(answer.send(result));
+        });
+        let mut compiler = self.compiler.lock().unwrap_or_else(PoisonError::into_inner);
+        let thread = match &*compiler {
+            Some(thread) => thread.clone(),
+            None => compiler.insert(compile_thread()?).clone(),
+        };
+        drop(compiler);
+        thread
+            .send(job)
+            .map_err(|_| GpuError::Backend("compiling failed: the thread that compiles has ended".to_owned()))?;
+        answered
+            .recv()
+            .unwrap_or_else(|_| Err(GpuError::Backend("compiling failed: it gave no answer".to_owned())))
+    }
+}
+
+/// A thread of [`STACK`] bytes that runs each job sent to it, until nothing can send another.
+fn compile_thread() -> Result<mpsc::Sender<Job>, GpuError> {
+    let (sender, jobs) = mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name("jess-gpu-compile".to_owned())
+        .stack_size(STACK)
+        .spawn(move || {
+            for job in jobs {
+                job();
+            }
+        })
+        .map_err(|error| GpuError::Backend(format!("no thread to compile on: {error}")))?;
+    Ok(sender)
 }
 
 /// What a panic said.

@@ -4,7 +4,7 @@ use super::bind::{BindGroup, Binding, alias_problem};
 use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::pipeline::{Group, compiles, invalid_program};
-use super::{Gpu, GpuError, with_stack};
+use super::{Gpu, GpuError, checked_on};
 use crate::shader::wgsl::{self, COMPUTE_ENTRY_POINT, WgslModule};
 use crate::shader::{Frequency, Program};
 
@@ -49,28 +49,29 @@ impl Gpu {
         workgroup_size: [u32; 3],
     ) -> Result<ComputePipeline, GpuError> {
         let groups = self.groups(program, &module.layout.groups, wgpu::ShaderStages::COMPUTE)?;
-        let compile = |source| {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
-            let layouts: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Group::raw_layout).collect();
-            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &layouts,
-                immediate_size: 0,
-            });
-            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: Some(COMPUTE_ENTRY_POINT),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+        let device = (*self.device).clone();
+        let layouts: Vec<Option<wgpu::BindGroupLayout>> = groups.iter().map(|group| group.raw_layout().cloned()).collect();
+        let source = module.source.clone();
+        let packed = self.info.packed_halves;
+        let raw = self.compiled(move || {
+            let source = compiles(&source, packed)?;
+            checked_on(&device, || {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
+                let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(Option::as_ref).collect();
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &layouts,
+                    immediate_size: 0,
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: Some(&layout),
+                    module: &shader,
+                    entry_point: Some(COMPUTE_ENTRY_POINT),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                })
             })
-        };
-        let raw = with_stack(|| {
-            let source = compiles(&module.source, self.info.packed_halves)?;
-            self.checked(|| compile(source))
         })?;
         Ok(ComputePipeline {
             raw: Contained::new(raw),
