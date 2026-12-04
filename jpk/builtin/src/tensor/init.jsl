@@ -464,6 +464,9 @@ A GPU finishes what it was given before it draws the next picture. An applicatio
 model runs cuts the graph into `slices` and runs one a frame, with `start` and then `step`, so no
 picture waits for more than a slice: [Generate and keep drawing](@/docs/cookbook/generate-text.md)
 is the whole of it.
+`stepSlices` cuts a run of one position on its own. Its plans hold one position, so more slices
+cost it little memory, and a run that waits for its answer has the GPU start on the first slice while
+the CPU makes the next.
 
 A model of one layer, with random weights, decoding a few positions:
 

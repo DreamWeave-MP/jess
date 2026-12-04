@@ -22,6 +22,10 @@ export type Options = {
   --- How many parts a run is cut into, each a plan and a submission of its own: 1 by default. What
   --- goes from one part to another shares no memory, so more parts hold more.
   slices: number?,
+  --- How many parts a run of one position is cut into: `slices` by default. Its plans are its own,
+  --- and hold one position, so more of them cost little memory, and the GPU starts on the first
+  --- while the CPU makes the next.
+  stepSlices: number?,
   --- Whether its plans time each pass, for `GpuPlan:timings`, which costs every run time on the CPU.
   timed: boolean?,
   --- The most the graph may ask for: 4096 nodes, 16384 passes, and 4 GiB by default.
@@ -144,6 +148,11 @@ local function graph(tools: Tools, options: Options): Graph
   local slices = options.slices or 1
   if not whole(slices) or slices > MaximumPasses then
     error(`@jess/tensor: {title} is cut into 1 to {MaximumPasses} slices, not {slices}`)
+  end
+
+  local stepSlices = options.stepSlices or slices
+  if not whole(stepSlices) or stepSlices > MaximumPasses then
+    error(`@jess/tensor: {title} cuts a run of one position into 1 to {MaximumPasses} slices, not {stepSlices}`)
   end
 
   if not whole(positions) or not whole(capacity) or positions > capacity then
@@ -651,31 +660,41 @@ local function graph(tools: Tools, options: Options): Graph
         several = several or pass.single ~= nil
       end
 
-      local sliced: { { Pass } } = {}
-      for index = 1, slices do
-        sliced[index] = {}
-      end
-
-      local user: { [string]: number } = {}
+      -- What goes from one slice to another, in either cut, is in a buffer the plans share.
       local crossing: { [string]: GpuBuffer } = {}
-      local passed = 0
-      for _, pass in passes do
-        local cost = math.max(pass.cost, smallest)
-        local slice = math.min(slices, (passed + cost / 2) * slices // total + 1)
-        passed += cost
-        table.insert(sliced[slice], pass)
-        for _, given in pass.bindings do
-          if type(given) ~= 'string' then
-            continue
-          end
-
-          if user[given] and user[given] ~= slice then
-            crossing[given] = crossing[given] or device:buffer(assert(buffers[given].size), 'storage')
-          end
-
-          user[given] = slice
+      local user: { [string]: number } = {}
+      local function cut(count: number): { { Pass } }
+        local parts: { { Pass } } = {}
+        for index = 1, count do
+          parts[index] = {}
         end
+
+        local using: { [string]: number } = {}
+        local passed = 0
+        for _, pass in passes do
+          local cost = math.max(pass.cost, smallest)
+          local slice = math.min(count, (passed + cost / 2) * count // total + 1)
+          passed += cost
+          table.insert(parts[slice], pass)
+          for _, given in pass.bindings do
+            if type(given) ~= 'string' then
+              continue
+            end
+
+            if using[given] and using[given] ~= slice then
+              crossing[given] = crossing[given] or device:buffer(assert(buffers[given].size), 'storage')
+            end
+
+            using[given] = slice
+            user[given] = slice
+          end
+        end
+
+        return parts
       end
+
+      local sliced = cut(slices)
+      local steps = if several then cut(stepSlices) else sliced
 
       -- What outlives a run is the same whichever plans ran.
       if several then
@@ -697,7 +716,7 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       for _, alone in if several then { false, true } else { false } do
-        for _, part in sliced do
+        for _, part in if alone then steps else sliced do
           local first, last = {}, {}
           for index, pass in part do
             for _, given in pass.bindings do
@@ -794,7 +813,7 @@ local function graph(tools: Tools, options: Options): Graph
         local most = if alone then 1 else positions
         local written: { [string]: boolean } = {}
         local made: Assembly = { plans = {}, imports = {}, owner = {}, moving = {} }
-        for _, part in sliced do
+        for _, part in if alone then steps else sliced do
           local described: { GpuPlanPass } = {}
           local used: { [string]: boolean } = {}
           for _, pass in part do
@@ -829,7 +848,7 @@ local function graph(tools: Tools, options: Options): Graph
           end
 
           local number = #made.plans + 1
-          local named = if slices == 1 then title else `{title} {number}`
+          local named = if (if alone then stepSlices else slices) == 1 then title else `{title} {number}`
           local plan = device:plan {
             name = if alone then `{named} alone` else named,
             buffers = declared,
