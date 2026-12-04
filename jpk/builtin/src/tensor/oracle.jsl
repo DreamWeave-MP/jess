@@ -150,7 +150,7 @@ function oracle.chain(steps: { { number | string } }, values: { number }): numbe
     elseif name == 'scale' then
       result *= operand :: number
     elseif name == 'relu' then
-      result = math.max(result, 0)
+      result = if result < 0 then 0 else result
     elseif name == 'silu' then
       result /= 1 + math.exp(-result)
     elseif name == 'sigmoid' then

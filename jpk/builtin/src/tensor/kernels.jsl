@@ -619,8 +619,25 @@ local Arithmetic: { [string | number]: boolean } = {
   scale = true,
 }
 
-local Activations: { [string | number]: (value: ShaderExpr) -> ShaderExpr } = {
-  relu = function(value) return shader.max(value, value * 0) end,
+--- What is negative made 0, and a NaN kept: what gave it is wrong, and 0 would say otherwise. It
+--- is judged by its bits, since a driver may take a float for never a NaN, and `x < 0` for `max`.
+local function relu(value: ShaderExpr, vectors: boolean): ShaderExpr
+  local function each(part: ShaderExpr): ShaderExpr
+    -- Below 0x80000000 a float is positive, and past 0xff800000 a NaN; this wraps both past it.
+    local bits = shader.bitcastUint(part)
+    local negative = shader.less(bits - uint(0x80000000), uint(0x7f800001))
+    return shader.bitcastFloat(shader.select(negative, uint(0), bits))
+  end
+
+  if not vectors then
+    return each(value)
+  end
+
+  return shader.vec4(each(value.x), each(value.y), each(value.z), each(value.w))
+end
+
+local Activations: { [string | number]: (value: ShaderExpr, vectors: boolean) -> ShaderExpr } = {
+  relu = relu,
   silu = function(value) return value / (shader.exp(-value) + 1) end,
   sigmoid = function(value) return (value * 0 + 1) / (shader.exp(-value) + 1) end,
   tanh = function(value) return shader.tanh(value) end,
@@ -677,7 +694,7 @@ function kernels.chain(spec: { columns: number, inputs: number, steps: { Step } 
           elseif name == 'scale' then
             result *= operand :: number
           else
-            result = Activations[name](result)
+            result = Activations[name](result, vectors)
           end
         end
 

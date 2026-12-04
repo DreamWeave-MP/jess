@@ -412,7 +412,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
   reads. Both sides are rounded to halves, which hold 11 bits and nothing past 65504, so it is faster
   and less exact. It takes what `tensor.kernels.multipliesHalves` says it does: `q4_K` rows and
   positions in whole sixteens. What an activation past 65504 is multiplied into becomes
-  a NaN, as does all a row gives that has a weight past it, until a `relu` makes 0 of one. A graph with room for at least 64 positions uses it on such a device for any run of
+  a NaN, as does all a row gives that has a weight past it, and stays one through every step after it. A graph with room for at least 64 positions uses it on such a device for any run of
   more than one, so a device opened without `matrices` gives the exact answers. It writes up to the next sixteen
   positions past a run's last.
 - `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and

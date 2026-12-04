@@ -386,6 +386,15 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('keeps a NaN through relu', function()
+    local kernel = tensor.kernels.chain({ columns = 4, inputs = 1, steps = { { 'relu' } } })
+    local output = held(nil, 4)
+    engine:bind(kernel, { input1 = held({ 0 / 0, -2, 3, -0.5 }), output = output }):run(1)
+    local found = read(output, 4)
+    expect(found[1] ~= found[1]).toBe(true)
+    expect({ found[2], found[3], found[4] }).toEqual({ 0, 3, 0 })
+  end)
+
   for _, columns in { 1, 3, 4, 63, 64, 100 } do
     suite.it(`chains steps over {columns}`, function()
       local chains: { { { number | string } } } = {
