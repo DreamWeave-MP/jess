@@ -267,11 +267,15 @@ fn the_deepest_program_compiles_on_a_thread_with_a_small_stack() {
     let Some(gpu) = gpu("the_deepest_program") else {
         return;
     };
-    // What a main thread has on Windows; a stack that overflows would end the tests.
+    // What a main thread has on Windows; a stack that overflows would end the tests. A driver
+    // may refuse a program this deep (Direct3D's FXC flattens its ifs past a limit), and says so:
+    // what it may not do is take Jess down.
     std::thread::Builder::new()
         .stack_size(1024 * 1024)
-        .spawn(move || {
-            gpu.compute_pipeline(&nested(MAX_BLOCKS)).unwrap();
+        .spawn(move || match gpu.compute_pipeline(&nested(MAX_BLOCKS)) {
+            Ok(_) => {}
+            Err(GpuError::Backend(refused)) if refused.contains("Internal error") => {}
+            Err(error) => panic!("{error:?}"),
         })
         .unwrap()
         .join()
