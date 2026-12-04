@@ -1271,54 +1271,72 @@ local function counted(value: ShaderExpr): ShaderExpr
 end
 
 --- The best `count` of each 512 of `total` values, to be merged: `found` holds `count` a chunk, in
---- order. Each value finds its own place, which is how many of its chunk come before it; those that
---- don't count come last, as they are.
+--- order. A workgroup takes a chunk, which it holds in the memory it shares, and each value finds
+--- its own place, which is how many of its chunk come before it; those that don't count come last,
+--- as they are.
 function kernels.topChunks(spec: { total: number, count: number }): Kernel
   local total, count = spec.total, spec.count
   positive('topChunks', { total = total, count = count })
   most('topChunks', count)
   local chunks = math.ceil(total / ChunkSize)
+  local each = ChunkSize // Wide
   return compute(
     `topChunks {count} of {total}`,
-    { WorkgroupSize },
+    { Wide },
     false,
     { input = shader.float },
     { found = shader.vec2u },
     function(frame)
-      local input, mine, chunk = frame.pass.input, frame.id.x, frame.id.y
+      local input, index, chunk = frame.pass.input, frame.index, frame.group.y
       local first = chunk * uint(ChunkSize)
       local length = shader.min(uint(total) - first, uint(ChunkSize))
-      local inside = shader.less(mine, length)
-      local value = shader.var(input[first + shader.min(mine, length - uint(1))]).value
-      local counts = shader.var(shader.logicalAnd(inside, counted(value))).value
-      local place = shader.var(uint(0))
-      shader.loop(length, function(index)
-        local other = shader.var(input[first + index]).value
-        local otherCounts = counted(other)
-        local earlier = shader.logicalOr(
-          shader.greater(other, value),
-          shader.logicalAnd(shader.equal(other, value), shader.less(index, mine))
-        )
-        local ahead = shader.select(
-          counts,
-          shader.logicalAnd(otherCounts, earlier),
-          shader.logicalOr(otherCounts, shader.less(index, mine))
-        )
-        place:set(place.value + shader.select(ahead, uint(1), uint(0)))
+      local held = shader.shared(shader.float, ChunkSize)
+      local mine: { ShaderExpr }, values: { ShaderExpr }, counts: { ShaderExpr } = {}, {}, {}
+      local places: { ShaderVar } = {}
+      for part = 1, each do
+        local at = index + uint((part - 1) * Wide)
+        local value = shader.var(input[first + shader.min(at, length - uint(1))]).value
+        shader.write(held, at, value)
+        mine[part], values[part] = at, value
+        counts[part] = shader.var(shader.logicalAnd(shader.less(at, length), counted(value))).value
+        places[part] = shader.var(uint(0))
+      end
+
+      shader.barrier()
+      shader.loop(length, function(other)
+        local otherValue = held[other]
+        local otherCounts = counted(otherValue)
+        for part = 1, each do
+          local value = values[part]
+          local earlier = shader.logicalOr(
+            shader.greater(otherValue, value),
+            shader.logicalAnd(shader.equal(otherValue, value), shader.less(other, mine[part]))
+          )
+          local ahead = shader.select(
+            counts[part],
+            shader.logicalAnd(otherCounts, earlier),
+            shader.logicalOr(otherCounts, shader.less(other, mine[part]))
+          )
+          places[part]:set(places[part].value + shader.select(ahead, uint(1), uint(0)))
+        end
       end)
-      -- Past a short chunk's end, each comes after every value there is.
-      local slot = shader.select(inside, place.value, mine)
-      shader.when(shader.less(slot, uint(count)), function()
-        local nothing = shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
-        local entry = shader.vec2u(first + mine, shader.bitcastUint(value))
-        shader.write(
-          frame.pass.found,
-          chunk * uint(count) + slot,
-          shader.vec2u(shader.select(counts, entry.x, nothing.x), shader.select(counts, entry.y, nothing.y))
-        )
-      end)
+
+      for part = 1, each do
+        -- Past a short chunk's end, each comes after every value there is.
+        local slot = shader.select(shader.less(mine[part], length), places[part].value, mine[part])
+        shader.when(shader.less(slot, uint(count)), function()
+          local nothing = shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
+          local entry = shader.vec2u(first + mine[part], shader.bitcastUint(values[part]))
+          local kept = counts[part]
+          shader.write(
+            frame.pass.found,
+            chunk * uint(count) + slot,
+            shader.vec2u(shader.select(kept, entry.x, nothing.x), shader.select(kept, entry.y, nothing.y))
+          )
+        end)
+      end
     end,
-    function() return { ChunkSize // WorkgroupSize, chunks } end
+    function() return { 1, chunks } end
   )
 end
 
