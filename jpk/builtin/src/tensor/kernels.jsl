@@ -951,6 +951,9 @@ end
 --- The invocations of a workgroup that works through one row together.
 local Wide = 256
 
+--- How many fours of a head's values each invocation of `mix` adds up.
+local MixParts = 2
+
 --- What `combine` makes of `value` over a workgroup of `size`, a power of two: halved in memory the
 --- workgroup shares until the first invocation holds it. Every invocation reaches it, and gets it.
 local function workgroup(
@@ -1189,16 +1192,17 @@ function kernels.scores(spec: Attention): Kernel
 end
 
 --- Each head's answer at each position: the values a cache holds, each times its probability. A
---- workgroup takes the heads that share a head of values: its invocations take neighbouring fours of
---- the values, in strands that each take every so many rows, and add what the strands found in
---- memory they share.
+--- workgroup takes the heads that share a head of values. Its invocations each take `MixParts`
+--- fours of the values, neighbours neighbouring ones, in strands that each take every so many rows,
+--- and add what the strands found in memory they share.
 function kernels.mix(spec: Attention): Kernel
   local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
   positive('mix', { heads = heads, ['value heads'] = heads / sharing, capacity = capacity })
   positive('mix', { ['dimensions over 4'] = dimensions / 4 })
   local width, valueHeads = dimensions // 4, heads // sharing
+  local each = math.min(MixParts, width)
   local lanes = 1
-  while lanes < width and lanes < Wide do
+  while lanes * each < width and lanes < Wide do
     lanes *= 2
   end
 
@@ -1211,55 +1215,81 @@ function kernels.mix(spec: Attention): Kernel
     { output = shader.vec4 },
     function(frame)
       local scores, values, index = frame.pass.scores, frame.pass.values, frame.index
-      local part, strand = frame.group.x * uint(lanes) + index % uint(lanes), index / uint(lanes)
+      local lane, strand = index % uint(lanes), index / uint(lanes)
       local valueHead, position = frame.group.y, frame.group.z
       local first = position * uint(heads) + valueHead * uint(sharing)
-      -- A part past the head's last reads its last, and writes nothing: every invocation reaches
-      -- the barriers.
-      local read = shader.min(part, uint(width - 1))
+      local parts: { ShaderExpr } = {}
+      for number = 0, each - 1 do
+        parts[number + 1] = frame.group.x * uint(lanes * each) + uint(number * lanes) + lane
+      end
+
       local count = shader.min(frame.at.x + position + uint(1), uint(capacity))
-      local sums: { ShaderVar } = {}
+      local sums: { { ShaderVar } } = {}
       for head = 1, sharing do
-        sums[head] = shader.var(shader.vec4(0, 0, 0, 0))
+        sums[head] = {}
+        for number = 1, each do
+          sums[head][number] = shader.var(shader.vec4(0, 0, 0, 0))
+        end
       end
 
       local rounds = (count + uint(strands - 1)) / uint(strands)
       shader.loop(rounds, function(round)
         local row = round * uint(strands) + strand
         shader.when(shader.less(row, count), function()
-          local value = values[(row * uint(valueHeads) + valueHead) * uint(width) + read]
-          for head, sum in sums do
-            sum:set(sum.value + value * scores[(first + uint(head - 1)) * uint(capacity) + row])
+          local held = (row * uint(valueHeads) + valueHead) * uint(width)
+          local weights: { ShaderExpr } = {}
+          for head = 1, sharing do
+            weights[head] = scores[(first + uint(head - 1)) * uint(capacity) + row]
+          end
+
+          for number, part in parts do
+            -- A part past the head's last reads its last, and writes nothing.
+            local value = values[held + shader.min(part, uint(width - 1))]
+            for head = 1, sharing do
+              local sum = sums[head][number]
+              sum:set(sum.value + value * weights[head])
+            end
           end
         end)
       end)
 
-      local shared = shader.shared(shader.vec4, Wide)
-      local writes = shader.logicalAnd(shader.equal(strand, uint(0)), shader.less(part, uint(width)))
-      for head, sum in sums do
+      -- Each head's sums of each part in a run of the workgroup's size, halved by strands.
+      local shared = shader.shared(shader.vec4, Wide * each)
+      for head = 1, sharing do
         -- What the last head's sums left is read before this head's are written.
         if head > 1 then
           shader.barrier()
         end
 
-        shader.write(shared, index, sum.value)
+        for number = 1, each do
+          shader.write(shared, index + uint((number - 1) * Wide), sums[head][number].value)
+        end
+
         local apart = strands // 2
         while apart >= 1 do
           shader.barrier()
           shader.when(shader.less(strand, uint(apart)), function()
-            shader.write(shared, index, shared[index] + shared[index + uint(apart * lanes)])
+            for number = 0, each - 1 do
+              local place = index + uint(number * Wide)
+              shader.write(shared, place, shared[place] + shared[place + uint(apart * lanes)])
+            end
           end)
 
           apart //= 2
         end
 
         shader.barrier()
-        shader.when(writes, function()
-          shader.write(frame.pass.output, (first + uint(head - 1)) * uint(width) + part, shared[index])
+        shader.when(shader.equal(strand, uint(0)), function()
+          for number, part in parts do
+            shader.when(shader.less(part, uint(width)), function()
+              local place = (first + uint(head - 1)) * uint(width) + part
+              shader.write(frame.pass.output, place, shared[index + uint((number - 1) * Wide)])
+            end)
+          end
         end)
       end
     end,
-    function(positions) return { math.ceil(width / lanes), valueHeads, positions } end
+    function(positions) return { math.ceil(width / (lanes * each)), valueHeads, positions } end
   )
 end
 
