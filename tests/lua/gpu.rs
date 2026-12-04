@@ -1155,7 +1155,7 @@ const STREAMS: &str = r"
             local corners = { { -1, -1 }, { 0, -1 }, { -1, 3 }, { 0, -1 }, { 1, -1 }, { 0, 3 } }
             local positions = filled(nil, 'position', function(index) return corners[index] end)
             local colors = filled(1, 'color', function(index) return if index <= 3 then { 1, 0, 0 } else { 0, 1, 0 } end)
-            local fades = filled(2, 'fade', function(index) return if index <= 3 then 1 else 0.5 end)
+            local fades = filled(2, 'fade', function(index) return if index <= 3 then 1 else 0.6 end)
 
             local pipeline = device:pipeline(program, { colors = { 'rgba8Unorm' } })
             local target = device:texture({ width = 16, height = 16, format = 'rgba8Unorm', usage = 'target' })
@@ -1172,9 +1172,9 @@ const STREAMS: &str = r"
             end
 
             local all = { positions, colors, fades }
-            assert(drawn({ vertices = all, count = 6 }) == '255,0,0 0,128,0', drawn({ vertices = all, count = 6 }))
+            assert(drawn({ vertices = all, count = 6 }) == '255,0,0 0,153,0', drawn({ vertices = all, count = 6 }))
             -- A range of the vertices is a range of every stream.
-            assert(drawn({ vertices = all, count = 3, first = 3 }) == '0,0,0 0,128,0')
+            assert(drawn({ vertices = all, count = 3, first = 3 }) == '0,0,0 0,153,0')
 
             local set = device:drawSet({ pipeline = pipeline, vertices = all, count = 6, tags = { 'scene' } })
             assert(set.count == 6)
@@ -1332,7 +1332,7 @@ const BESIDE_STREAMS: &str = r"
               return gpuBuffer
             end
             local positions = filled(split.layout, nil, 'position', function(index) return corners[index] end)
-            local shades = filled(split.layout, 1, 'shade', function(index) return if index <= 4 then 1 else 0.5 end)
+            local shades = filled(split.layout, 1, 'shade', function(index) return if index <= 4 then 1 else 0.6 end)
 
             local listed = buffer.create(24)
             for index, corner in { 0, 1, 2, 0, 2, 3 } do
@@ -1370,7 +1370,7 @@ const BESIDE_STREAMS: &str = r"
             plan:run()
             local pixels = plan:read('color')
             local function red(column, row) return buffer.readu8(pixels, (row * 16 + column) * 4) end
-            assert(red(12, 8) == 128, `the short quad's shade, on the right: {red(12, 8)}`)
+            assert(red(12, 8) == 153, `the short quad's shade, on the right: {red(12, 8)}`)
             assert(red(12, 1) == 0 and red(4, 8) == 0, 'nothing above it, and nothing on the left')
 
             -- The joined program's pipeline still takes one buffer, after the split one was made.
