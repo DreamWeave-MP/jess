@@ -233,29 +233,44 @@ end
 local function q4KSlice(at: At, block: ShaderExpr, slice: ShaderExpr, packed: boolean): { Slice }
   local header = at(block)
   local scale, least = halfOf(header, false, packed), halfOf(header, true, packed)
-  local words = { at(block + uint(2)), at(block + uint(4)), at(block + uint(6)) }
-  local six, two = uint(0x3f3f3f3f), uint(0x30303030)
-  local function upper(word: ShaderExpr): ShaderExpr
-    return shader.bitAnd(shader.shiftRight(word, uint(2)), two)
-  end
-
-  -- The groups are 2 * pair and the one after; their scales are the x and y of a vector of four
-  -- groups' scales, or its z and w, as are their minimums.
   local count = 32 // assert(Formats.q4_K.slices)
   local start = slice * uint(count)
   local pair = start / uint(8)
-  local later, second = shader.greaterEqual(pair, uint(2)), shader.equal(pair % uint(2), uint(1))
-  local function pick(first: ShaderExpr, last: ShaderExpr): (ShaderExpr, ShaderExpr)
-    local four = shader.select(later, unsignedBytes(last), unsignedBytes(first))
-    return shader.select(second, four.z, four.x), shader.select(second, four.w, four.y)
+  -- The groups are 2 * pair and the one after, and their six-bit scales and minimums are two
+  -- neighbouring bytes of each of the three words that hold them, which a shift by the pair puts
+  -- low. Groups 0 to 3 have theirs in the low six bits of the first two words; groups 4 to 7 the
+  -- low or high four bits of the third, beside the top two of the first two words' bytes.
+  local shift = pair % uint(2) * uint(16)
+  local first, second, third =
+    shader.shiftRight(at(block + uint(2)), shift),
+    shader.shiftRight(at(block + uint(4)), shift),
+    shader.shiftRight(at(block + uint(6)), shift)
+  local function top(word: ShaderExpr): ShaderExpr
+    return shader.bitAnd(shader.shiftRight(word, uint(2)), uint(0x3030))
   end
 
-  local scaleEven, scaleOdd = pick(shader.bitAnd(words[1], six), shader.bitOr(low(words[3]), upper(words[1])))
-  local leastEven, leastOdd = pick(shader.bitAnd(words[2], six), shader.bitOr(high(words[3]), upper(words[2])))
-  local first = block + uint(8) + start * uint(2)
+  local later = shader.greaterEqual(pair, uint(2))
+  local scales = shader.select(
+    later,
+    shader.bitOr(shader.bitAnd(third, uint(0x0f0f)), top(first)),
+    shader.bitAnd(first, uint(0x3f3f))
+  )
+  local leasts = shader.select(
+    later,
+    shader.bitOr(shader.bitAnd(shader.shiftRight(third, uint(4)), uint(0x0f0f)), top(second)),
+    shader.bitAnd(second, uint(0x3f3f))
+  )
+  local function even(both: ShaderExpr): ShaderExpr return shader.float(shader.bitAnd(both, uint(0xff))) end
+
+  local function odd(both: ShaderExpr): ShaderExpr
+    return shader.float(shader.bitAnd(shader.shiftRight(both, uint(8)), uint(0xff)))
+  end
+
+  local scaleEven, scaleOdd, leastEven, leastOdd = even(scales), odd(scales), even(leasts), odd(leasts)
+  local numbers = block + uint(8) + start * uint(2)
   local lows: { ShaderExpr }, highs: { ShaderExpr } = {}, {}
   for index = 0, count - 1 do
-    local word = at(first + uint(index * 2))
+    local word = at(numbers + uint(index * 2))
     lows[index + 1] = unsignedBytes(low(word))
     highs[index + 1] = unsignedBytes(high(word))
   end
