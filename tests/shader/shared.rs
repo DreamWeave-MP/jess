@@ -83,12 +83,22 @@ fn a_badly_made_shared_array_is_refused() {
             ..
         }
     ));
+    // Halves are read as floats, inside them, and written only as halves.
     let zero = site.uint(0);
+    assert_eq!(site.load(at(halves, zero), &[zero]).unwrap().ty(), Type::Float);
+    let sixteen = site.uint(16);
     assert!(matches!(
-        problem(site.load(at(halves, zero), &[zero])),
+        problem(site.load(at(halves, sixteen), &[sixteen])),
         ValidationErrorKind::InvalidPlace {
-            problem: PlaceProblem::Halves,
+            problem: PlaceProblem::IndexOutOfRange { index: 16, length: 16 },
             ..
+        }
+    ));
+    let one = site.float(1.0).unwrap();
+    assert!(matches!(
+        problem(site.write(at(halves, zero), one, &[zero])),
+        ValidationErrorKind::InvalidWrite {
+            problem: PlaceProblem::Halves
         }
     ));
     let whole = site.uint(7);

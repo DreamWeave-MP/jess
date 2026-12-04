@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use crate::shader::expression::{
     Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, Step, TextureQuery,
 };
-use crate::shader::flow::{FactorSource, LocalKind, Side, Stage, Statement};
+use crate::shader::flow::{LocalKind, MatrixMemory, Side, Stage, Statement, Sums};
 use crate::shader::interface::{
     Access, AttributeId, DataType, Element, Frequency, Rate, ResourceId, ResourceKind, StorageId,
 };
@@ -26,7 +26,7 @@ use crate::shader::layout::{MemberLayout, ProgramLayout, StructLayout, value_ext
 use crate::shader::program::Program;
 use crate::shader::types::Type;
 use crate::shader::validate::{
-    Analysis, COLUMN, COMPUTE, FRAGMENT, READ_MULTIPLE, VERTEX, ValidationError, WRITE_MULTIPLE, analyze,
+    Analysis, COLUMN, COMPUTE, FRAGMENT, READ_MULTIPLE, VERTEX, ValidationError, WRITE_MULTIPLE, analyze, halves,
 };
 
 /// The vertex entry point's name.
@@ -420,7 +420,7 @@ impl Lowering<'_> {
         for (index, local) in program.locals.iter().enumerate() {
             if local.stage == stage {
                 let ty = match local.kind {
-                    LocalKind::Matrix => "coop_mat16x16<f32, C>",
+                    LocalKind::Matrix(sums) => sums_type(sums),
                     LocalKind::Factor(Side::Left) => "coop_mat16x16<f16, A>",
                     LocalKind::Factor(Side::Right) => "coop_mat16x16<f16, B>",
                     LocalKind::Var | LocalKind::LoopIndex => wgsl_type(local.ty),
@@ -519,7 +519,11 @@ impl Lowering<'_> {
                 }
                 Statement::Barrier { .. } => emit!(self, "{indent}workgroupBarrier();\n{indent}storageBarrier();\n"),
                 Statement::MatrixClear { matrix, .. } => {
-                    emit!(self, "{indent}l{} = coop_mat16x16<f32, C>();\n", matrix.index());
+                    let sums = match self.program.locals[matrix.index()].kind {
+                        LocalKind::Matrix(sums) => sums,
+                        _ => Sums::Float,
+                    };
+                    emit!(self, "{indent}l{} = {}();\n", matrix.index(), sums_type(sums));
                 }
                 Statement::SharedWrite {
                     shared, index, value, ..
@@ -536,10 +540,10 @@ impl Lowering<'_> {
                     let halves = format!("h{}", left.index());
                     let length = format!("{}u", self.program.shared[left.index()].length);
                     emit!(self, "{indent}{{\n");
-                    let left = self.matrix_at("left", &halves, &length, *left_at, READ_MULTIPLE, &indent);
+                    let left = self.matrix_at("left", &halves, &length, *left_at, [READ_MULTIPLE, 0], &indent);
                     let buffer = self.buffer(*right);
                     let length = format!("arrayLength(&{buffer})");
-                    let right = self.matrix_at("right", &buffer, &length, *right_at, READ_MULTIPLE, &indent);
+                    let right = self.matrix_at("right", &buffer, &length, *right_at, [READ_MULTIPLE, 0], &indent);
                     emit!(
                         self,
                         "{indent}    l{matrix} = coopMultiplyAdd(coopLoadT<coop_mat16x16<f16, A>>({left}), \
@@ -548,11 +552,11 @@ impl Lowering<'_> {
                 }
                 Statement::FactorLoad { factor, from, at, .. } => {
                     let (array, length) = match from {
-                        FactorSource::Halves(shared) => (
+                        MatrixMemory::Halves(shared) => (
                             format!("h{}", shared.index()),
                             format!("{}u", self.program.shared[shared.index()].length),
                         ),
-                        FactorSource::Storage(storage) => {
+                        MatrixMemory::Storage(storage) => {
                             let buffer = self.buffer(*storage);
                             let length = format!("arrayLength(&{buffer})");
                             (buffer, length)
@@ -564,18 +568,28 @@ impl Lowering<'_> {
                         _ => "coopLoadT<coop_mat16x16<f16, A>>",
                     };
                     emit!(self, "{indent}{{\n");
-                    let place = self.matrix_at("source", &array, &length, *at, READ_MULTIPLE, &indent);
+                    let place = self.matrix_at("source", &array, &length, *at, [READ_MULTIPLE, 0], &indent);
                     emit!(self, "{indent}    l{index} = {load}({place});\n{indent}}}\n");
                 }
                 Statement::MatrixProduct { matrix, left, right, .. } => {
                     let (matrix, left, right) = (matrix.index(), left.index(), right.index());
                     emit!(self, "{indent}l{matrix} = coopMultiplyAdd(l{left}, l{right}, l{matrix});\n");
                 }
-                Statement::MatrixWrite { matrix, output, at, .. } => {
-                    let buffer = self.buffer(*output);
+                Statement::MatrixWrite { matrix, to, at, .. } => {
+                    let (array, length, multiple) = match to {
+                        MatrixMemory::Halves(shared) => (
+                            format!("h{}", shared.index()),
+                            format!("{}u", self.program.shared[shared.index()].length),
+                            READ_MULTIPLE,
+                        ),
+                        MatrixMemory::Storage(storage) => {
+                            let buffer = self.buffer(*storage);
+                            let length = format!("arrayLength(&{buffer})");
+                            (buffer, length, WRITE_MULTIPLE)
+                        }
+                    };
                     emit!(self, "{indent}{{\n");
-                    let length = format!("arrayLength(&{buffer})");
-                    let to = self.matrix_at("to", &buffer, &length, *at, WRITE_MULTIPLE, &indent);
+                    let to = self.matrix_at("to", &array, &length, *at, [multiple, COLUMN], &indent);
                     emit!(
                         self,
                         "{indent}    let sum = l{};\n{indent}    coopStore(sum, {to});\n{indent}}}\n",
@@ -594,10 +608,11 @@ impl Lowering<'_> {
     }
 
     /// Where a matrix is in `array`, `length` long, moved back inside where it isn't, and to a
-    /// `multiple`: WGSL checks no matrix against what holds it, nor for what Vulkan asks of a place.
+    /// `multiple`, its stride no less than `least`: WGSL checks no matrix against what holds it, nor
+    /// for what Vulkan asks of a place.
     /// An array is never shorter than a matrix at the least stride: validation and the pipeline's
-    /// smallest binding see to that. The least stride to read by is 0, and to write by a column,
-    /// since Vulkan has no matrix written over itself. Both numbers are named first: naga 30 writes
+    /// smallest binding see to that. The least stride to read by is 0, and to write by a column, since
+    /// Vulkan has no matrix written over itself. Both numbers are named first: naga 30 writes
     /// a store before what its own statement computes, and panics.
     fn matrix_at(
         &mut self,
@@ -605,11 +620,10 @@ impl Lowering<'_> {
         array: &str,
         length: &str,
         [first, stride]: [ExpressionId; 2],
-        multiple: u32,
+        [multiple, least]: [u32; 2],
         indent: &str,
     ) -> String {
         let (first, stride) = (self.operand_text(first), self.operand_text(stride));
-        let least = if multiple == WRITE_MULTIPLE { COLUMN } else { 0 };
         emit!(
             self,
             "{indent}    let {name} = max(min({stride}, ({length} - 16u) / 15u), {least}u) / {multiple}u * {multiple}u;\n"
@@ -690,6 +704,11 @@ impl Lowering<'_> {
             }
             Expression::Load(place) if self.atomic(&place) => {
                 emit!(self, "atomicLoad(&");
+                self.place(&place);
+                emit!(self, ")");
+            }
+            Expression::Load(place) if matches!(place.root, PlaceRoot::Shared(shared) if halves(self.program, shared)) => {
+                emit!(self, "f32(");
                 self.place(&place);
                 emit!(self, ")");
             }
@@ -946,6 +965,14 @@ fn attribute_name(rate: Rate, name: &str) -> String {
     match rate {
         Rate::Vertex => format!("a_{name}"),
         Rate::Instance => format!("i_{name}"),
+    }
+}
+
+/// The type of a matrix that keeps its sums as `sums`.
+fn sums_type(sums: Sums) -> &'static str {
+    match sums {
+        Sums::Float => "coop_mat16x16<f32, C>",
+        Sums::Half => "coop_mat16x16<f16, C>",
     }
 }
 

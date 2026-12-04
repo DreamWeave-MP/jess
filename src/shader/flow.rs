@@ -84,8 +84,8 @@ pub enum LocalKind {
     Var,
     /// The index of one [`Statement::Loop`], counting from 0; it is never stored into.
     LoopIndex,
-    /// A 16×16 matrix of floats a subgroup keeps: `shader.matrix`. It is never read as a value.
-    Matrix,
+    /// A 16×16 matrix of sums a subgroup keeps: `shader.matrix`. It is never read as a value.
+    Matrix(Sums),
     /// A 16×16 matrix of halves loaded to be one side of products: `shader.factor`. It is never read
     /// as a value.
     Factor(Side),
@@ -100,12 +100,23 @@ pub enum Side {
     Right,
 }
 
-/// What a [`Statement::FactorLoad`] reads.
+/// What a [`LocalKind::Matrix`] keeps its sums as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FactorSource {
+pub enum Sums {
+    /// Floats, written to a `ReadWrite` buffer of them.
+    Float,
+    /// Halves, written to halves a workgroup shares: on many devices twice as fast to add to, and as
+    /// rounded and as short of range as halves are.
+    Half,
+}
+
+/// What a [`Statement::FactorLoad`] reads, or a [`Statement::MatrixWrite`] writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MatrixMemory {
     /// Halves a workgroup shares.
     Halves(SharedId),
-    /// A `Read` buffer of `UInt`s, read as halves and nothing else.
+    /// A buffer: `Read` and of `UInt`s, read as halves and nothing else, for a factor; `ReadWrite` and
+    /// of `Float`s for a matrix.
     Storage(StorageId),
 }
 
@@ -233,7 +244,7 @@ pub enum Statement {
         /// A [`LocalKind::Factor`].
         factor: LocalId,
         /// What holds it.
-        from: FactorSource,
+        from: MatrixMemory,
         /// Its first half and the halves between its rows or columns, `UInt`s.
         at: [ExpressionId; 2],
         /// Where the author wrote it, if known.
@@ -250,14 +261,15 @@ pub enum Statement {
         /// Where the author wrote it, if known.
         origin: Option<SourceOrigin>,
     },
-    /// Writes a matrix's columns, `stride` apart, to a `ReadWrite` buffer of `Float`s.
-    /// A matrix placed past the end of what holds it is moved back inside.
+    /// Writes a matrix's columns, `stride` apart: one of [`Sums::Float`] to a `ReadWrite` buffer of
+    /// `Float`s, and one of [`Sums::Half`] to shared halves. A matrix placed past the end of what
+    /// holds it is moved back inside.
     MatrixWrite {
         /// A [`LocalKind::Matrix`].
         matrix: LocalId,
-        /// The buffer.
-        output: StorageId,
-        /// The first float and the floats between columns, `UInt`s.
+        /// What it is written to.
+        to: MatrixMemory,
+        /// The first float or half and those between columns, `UInt`s.
         at: [ExpressionId; 2],
         /// Where the author wrote it, if known.
         origin: Option<SourceOrigin>,

@@ -7,7 +7,7 @@ use crate::shader::expression::{
     BinaryOperator, Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, SourceOrigin, Step,
     Swizzle, TextureQuery, UnaryOperator,
 };
-use crate::shader::flow::{FactorSource, Local, LocalId, LocalKind, Shared, SharedId, Side, Stage, Statement};
+use crate::shader::flow::{Local, LocalId, LocalKind, MatrixMemory, Shared, SharedId, Side, Stage, Statement, Sums};
 use crate::shader::interface::{
     Access, AtomicOp, Attribute, AttributeId, DataType, Element, Field, Frequency, Rate, Resource, ResourceId, ResourceKind,
     StorageBuffer, StorageId, StructDecl, StructId, Uniform, UniformId,
@@ -312,6 +312,9 @@ impl Site<'_> {
             },
             PlaceRoot::Shared(_) if stage != Stage::Compute => Some(ValidationErrorKind::Matrix {
                 problem: MatrixProblem::Stage,
+            }),
+            PlaceRoot::Shared(shared) if validate::halves(program, shared) => Some(ValidationErrorKind::InvalidWrite {
+                problem: PlaceProblem::Halves,
             }),
             PlaceRoot::Shared(_) => None,
         };
@@ -1219,17 +1222,17 @@ impl Site<'_> {
         Ok(())
     }
 
-    /// A 16×16 matrix of zeros.
+    /// A 16×16 matrix of zeros, its sums kept as `sums`.
     ///
     /// # Errors
     ///
     /// A stage other than the compute one.
-    pub fn matrix(&mut self) -> Result<LocalId, ValidationError> {
+    pub fn matrix(&mut self, sums: Sums) -> Result<LocalId, ValidationError> {
         self.computing()?;
         let matrix = self.builder.program.local(Local {
             ty: Type::Float,
             stage: Stage::Compute,
-            kind: LocalKind::Matrix,
+            kind: LocalKind::Matrix(sums),
             origin: self.origin.clone(),
         });
         // Where a loop makes it, it is zeros again each time.
@@ -1268,7 +1271,7 @@ impl Site<'_> {
         left: (SharedId, [Value; 2]),
         right: (StorageId, [Value; 2]),
     ) -> Result<(), ValidationError> {
-        self.local_of(matrix, Some(LocalKind::Matrix))?;
+        self.matrix_of(matrix)?;
         let statement = Statement::MatrixAdd {
             matrix,
             left: left.0,
@@ -1302,7 +1305,7 @@ impl Site<'_> {
     ///
     /// Values from another program or of another type, a local that isn't a factor, a buffer that
     /// isn't `Read` and of `UInt`s, or a constant place past the end.
-    pub fn load_factor(&mut self, factor: LocalId, from: FactorSource, at: [Value; 2]) -> Result<(), ValidationError> {
+    pub fn load_factor(&mut self, factor: LocalId, from: MatrixMemory, at: [Value; 2]) -> Result<(), ValidationError> {
         let side = match self.builder.program.locals.get(factor.index()).map(|local| local.kind) {
             Some(LocalKind::Factor(side)) => side,
             _ => Side::Left,
@@ -1323,7 +1326,7 @@ impl Site<'_> {
     ///
     /// A local that isn't a matrix, or a factor of the wrong side.
     pub fn add_product(&mut self, matrix: LocalId, left: LocalId, right: LocalId) -> Result<(), ValidationError> {
-        self.local_of(matrix, Some(LocalKind::Matrix))?;
+        self.matrix_of(matrix)?;
         self.local_of(left, Some(LocalKind::Factor(Side::Left)))?;
         self.local_of(right, Some(LocalKind::Factor(Side::Right)))?;
         let statement = Statement::MatrixProduct {
@@ -1335,17 +1338,18 @@ impl Site<'_> {
         self.matrix_statement(statement, &[])
     }
 
-    /// Writes a matrix's columns, a stride apart, to a buffer: the first float and the stride.
+    /// Writes a matrix's columns, a stride apart: one of float sums to a buffer, and one of half sums
+    /// to shared halves. `at` is the first float or half and the stride.
     ///
     /// # Errors
     ///
-    /// Values from another program or of another type, a local that isn't a matrix, or a buffer that
-    /// isn't `ReadWrite` and of `Float`s.
-    pub fn write_matrix(&mut self, matrix: LocalId, output: StorageId, at: [Value; 2]) -> Result<(), ValidationError> {
-        self.local_of(matrix, Some(LocalKind::Matrix))?;
+    /// Values from another program or of another type, a local that isn't a matrix, a buffer that
+    /// isn't `ReadWrite` and of `Float`s, or memory its sums aren't written to.
+    pub fn write_matrix(&mut self, matrix: LocalId, to: MatrixMemory, at: [Value; 2]) -> Result<(), ValidationError> {
+        self.matrix_of(matrix)?;
         let statement = Statement::MatrixWrite {
             matrix,
-            output,
+            to,
             at: at.map(|value| value.expression),
             origin: self.origin.clone(),
         };
@@ -1402,6 +1406,16 @@ impl Site<'_> {
             .ok_or_else(|| self.unbalanced("a statement outside the vertex and fragment functions"))
     }
 
+    /// What a matrix of the current stage keeps its sums as.
+    fn matrix_of(&self, matrix: LocalId) -> Result<Sums, ValidationError> {
+        let sums = match self.builder.program.locals.get(matrix.index()).map(|local| local.kind) {
+            Some(LocalKind::Matrix(sums)) => sums,
+            _ => Sums::Float,
+        };
+        self.local_of(matrix, Some(LocalKind::Matrix(sums)))?;
+        Ok(sums)
+    }
+
     /// A local's type, if it is one of the current stage, and of `kind` if one is asked for.
     fn local_of(&self, local: LocalId, kind: Option<LocalKind>) -> Result<Type, ValidationError> {
         let stage = self.stage()?;
@@ -1417,7 +1431,7 @@ impl Site<'_> {
         }
         // A matrix or a factor is never a value.
         let kind =
-            kind.or_else(|| matches!(declared.kind, LocalKind::Matrix | LocalKind::Factor(_)).then_some(LocalKind::Var));
+            kind.or_else(|| matches!(declared.kind, LocalKind::Matrix(_) | LocalKind::Factor(_)).then_some(LocalKind::Var));
         if let Some(expected) = kind
             && declared.kind != expected
         {

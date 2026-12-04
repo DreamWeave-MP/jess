@@ -1,7 +1,7 @@
 //! A shader program: its declarations, its expression arena, and what each stage outputs.
 
 use crate::shader::expression::{Builtin, Expression, ExpressionId, Function, SourceOrigin, VaryingId};
-use crate::shader::flow::{FactorSource, Local, LocalId, LocalKind, Shared, SharedId, Stage, Statement};
+use crate::shader::flow::{Local, LocalId, LocalKind, MatrixMemory, Shared, SharedId, Stage, Statement};
 use crate::shader::interface::{
     Attribute, AttributeId, Frequency, Resource, ResourceId, StorageBuffer, StorageId, StructDecl, StructId, Uniform,
     UniformId,
@@ -82,7 +82,7 @@ impl Program {
             || self
                 .locals
                 .iter()
-                .any(|local| matches!(local.kind, LocalKind::Matrix | LocalKind::Factor(_)))
+                .any(|local| matches!(local.kind, LocalKind::Matrix(_) | LocalKind::Factor(_)))
     }
 
     /// The buffers read as halves, what a matrix is multiplied by, and those a matrix is written to.
@@ -91,10 +91,13 @@ impl Program {
         crate::shader::flow::walk(self.body(Stage::Compute), &|_| false, &mut |statement, _| match statement {
             Statement::MatrixAdd { right, .. }
             | Statement::FactorLoad {
-                from: FactorSource::Storage(right),
+                from: MatrixMemory::Storage(right),
                 ..
             } => read.push(*right),
-            Statement::MatrixWrite { output, .. } => written.push(*output),
+            Statement::MatrixWrite {
+                to: MatrixMemory::Storage(output),
+                ..
+            } => written.push(*output),
             _ => {}
         });
         (read, written)

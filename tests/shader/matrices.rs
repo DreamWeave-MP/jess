@@ -2,8 +2,9 @@
 
 use jess::shader::wgsl;
 use jess::shader::{
-    Access, BinaryOperator, Builtin, Element, FactorSource, Frequency, LocalId, LocalKind, MatrixProblem, ProgramBuilder,
-    Rate, Side, Site, Stage, StorageId, Swizzle, Type, ValidationError, ValidationErrorKind, Value,
+    Access, BinaryOperator, Builtin, Element, Frequency, LocalId, LocalKind, MatrixMemory, MatrixProblem, Place, PlaceRoot,
+    ProgramBuilder, Rate, Side, Site, Stage, Step, StorageId, Sums, Swizzle, Type, ValidationError, ValidationErrorKind,
+    Value,
 };
 
 fn buffers(site: &mut Site<'_>) -> [StorageId; 2] {
@@ -35,10 +36,11 @@ fn a_product_lowers_to_matrices_kept_inside_what_holds_them() {
     let one = site.float(1.0).unwrap();
     site.write_halves(halves, zero, one).unwrap();
     site.barrier().unwrap();
-    let matrix = site.matrix().unwrap();
+    let matrix = site.matrix(Sums::Float).unwrap();
     site.add_matrix(matrix, (halves, [zero, stride]), (input, [zero, stride]))
         .unwrap();
-    site.write_matrix(matrix, output, [zero, stride]).unwrap();
+    site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, stride])
+        .unwrap();
     let source = wgsl::lower(&builder.finish().unwrap()).unwrap().source;
     assert!(
         source.starts_with("enable f16;\nenable wgpu_cooperative_matrix;\n"),
@@ -86,7 +88,7 @@ fn a_badly_made_matrix_is_refused() {
         problem(site.write_halves(halves, float, float)),
         MatrixProblem::Place(Type::Float)
     );
-    let matrix = site.matrix().unwrap();
+    let matrix = site.matrix(Sums::Float).unwrap();
     let at = [zero, stride];
     assert_eq!(
         problem(site.add_matrix(matrix, (short, at), (input, at))),
@@ -101,17 +103,17 @@ fn a_badly_made_matrix_is_refused() {
         assert_eq!(problem(site.add_matrix(matrix, (halves, place), (input, at))), unaligned);
         assert_eq!(problem(site.add_matrix(matrix, (halves, at), (input, place))), unaligned);
         assert_eq!(
-            problem(site.write_matrix(matrix, output, place)),
+            problem(site.write_matrix(matrix, MatrixMemory::Storage(output), place)),
             MatrixProblem::Unaligned { found: 1, multiple: 4 }
         );
     }
     let twelve = site.uint(12);
     assert_eq!(
-        problem(site.write_matrix(matrix, output, [zero, twelve])),
+        problem(site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, twelve])),
         MatrixProblem::Overlapping(12)
     );
     assert_eq!(
-        problem(site.write_matrix(matrix, output, [zero, zero])),
+        problem(site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, zero])),
         MatrixProblem::Overlapping(0)
     );
     assert_eq!(
@@ -119,11 +121,11 @@ fn a_badly_made_matrix_is_refused() {
         MatrixProblem::Input("output".to_owned())
     );
     assert_eq!(
-        problem(site.write_matrix(matrix, input, at)),
+        problem(site.write_matrix(matrix, MatrixMemory::Storage(input), at)),
         MatrixProblem::Output("input".to_owned())
     );
     assert_eq!(
-        problem(site.write_matrix(matrix, output, [zero, float])),
+        problem(site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, float])),
         MatrixProblem::Place(Type::Float)
     );
     // A matrix is never a value.
@@ -131,6 +133,70 @@ fn a_badly_made_matrix_is_refused() {
         site.read_local(matrix).unwrap_err().kind,
         ValidationErrorKind::LocalKindMismatch { .. }
     ));
+}
+
+/// A matrix of half sums is written to shared halves, as one of floats is to a buffer.
+#[test]
+fn half_sums_are_written_to_shared_halves() {
+    let mut builder = ProgramBuilder::compute([32, 1, 1]);
+    let mut site = builder.site();
+    let [input, output] = buffers(&mut site);
+    site.enter(Stage::Compute).unwrap();
+    let halves = site.halves(256).unwrap();
+    let short = site.halves(255).unwrap();
+    let (zero, one, eight, stride) = (site.uint(0), site.uint(1), site.uint(8), site.uint(16));
+    let half = site.matrix(Sums::Half).unwrap();
+    let float = site.matrix(Sums::Float).unwrap();
+    let to = MatrixMemory::Halves(halves);
+    assert_eq!(
+        problem(site.write_matrix(half, MatrixMemory::Storage(output), [zero, stride])),
+        MatrixProblem::Sums(Sums::Half)
+    );
+    assert_eq!(
+        problem(site.write_matrix(float, to, [zero, stride])),
+        MatrixProblem::Sums(Sums::Float)
+    );
+    assert_eq!(
+        problem(site.write_matrix(half, MatrixMemory::Halves(short), [zero, stride])),
+        MatrixProblem::Short(255)
+    );
+    assert_eq!(
+        problem(site.write_matrix(half, to, [eight, stride])),
+        MatrixProblem::PastEnd { last: 263, length: 256 }
+    );
+    assert_eq!(
+        problem(site.write_matrix(half, to, [one, stride])),
+        MatrixProblem::Unaligned { found: 1, multiple: 8 }
+    );
+    assert_eq!(
+        problem(site.write_matrix(half, to, [zero, eight])),
+        MatrixProblem::Overlapping(8)
+    );
+    site.add_matrix(half, (halves, [zero, stride]), (input, [zero, stride]))
+        .unwrap();
+    site.write_matrix(half, to, [zero, stride]).unwrap();
+    site.barrier().unwrap();
+    // What the matrix wrote is read back a half at a time, as floats.
+    let read = site
+        .load(
+            Place::new(PlaceRoot::Shared(halves), &[Step::Index(one.expression())]).unwrap(),
+            &[one],
+        )
+        .unwrap();
+    let place = Place::new(PlaceRoot::Storage(output), &[Step::Index(one.expression())]).unwrap();
+    site.write(place, read, &[one]).unwrap();
+    let source = wgsl::lower(&builder.finish().unwrap()).unwrap().source;
+    for line in [
+        "var l0: coop_mat16x16<f16, C>;",
+        "var l1: coop_mat16x16<f32, C>;",
+        "l0 = coop_mat16x16<f16, C>();",
+        "let to = max(min(16u, (256u - 16u) / 15u), 16u) / 8u * 8u;",
+        "let to_at = min(0u, 256u - 16u - 15u * to) / 8u * 8u;",
+        "coopStore(sum, &h0[to_at], to);",
+        "f32(h0[1u])",
+    ] {
+        assert!(source.contains(line), "{line}\n{source}");
+    }
 }
 
 #[test]
@@ -141,7 +207,7 @@ fn matrices_are_only_in_a_compute_program() {
     site.attribute(Rate::Vertex, "position", Type::Vec4f).unwrap();
     assert_eq!(problem(site.halves(256)), MatrixProblem::Stage);
     assert_eq!(problem(site.barrier()), MatrixProblem::Stage);
-    assert_eq!(problem(site.matrix()), MatrixProblem::Stage);
+    assert_eq!(problem(site.matrix(Sums::Float)), MatrixProblem::Stage);
 }
 
 /// A compute program whose body has the invocation's own index, its workgroup's, and a matrix.
@@ -153,7 +219,7 @@ fn together(body: impl FnOnce(&mut Site<'_>, Value, Value, LocalId, [StorageId; 
     let own = site.builtin(Builtin::LocalInvocationIndex);
     let group = site.builtin(Builtin::WorkgroupId);
     let group = site.swizzle(group, Swizzle::parse("x").unwrap()).unwrap();
-    let matrix = site.matrix().unwrap();
+    let matrix = site.matrix(Sums::Float).unwrap();
     body(&mut site, own, group, matrix, buffers);
     match builder.finish().and_then(|program| wgsl::lower(&program).map(drop)) {
         Ok(()) => Vec::new(),
@@ -195,7 +261,8 @@ fn what_a_workgroup_does_together_is_where_all_of_it_is() {
             when(site, own);
             let zero = site.uint(0);
             let stride = site.uint(16);
-            site.write_matrix(matrix, output, [zero, stride]).unwrap();
+            site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, stride])
+                .unwrap();
             site.end_if().unwrap();
         }),
         [MatrixProblem::Alone]
@@ -220,7 +287,8 @@ fn what_a_workgroup_does_together_is_where_all_of_it_is() {
             site.barrier().unwrap();
             let zero = site.uint(0);
             let stride = site.uint(16);
-            site.write_matrix(matrix, output, [zero, stride]).unwrap();
+            site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, stride])
+                .unwrap();
             site.end_if().unwrap();
         }),
         [MatrixProblem::Local]
@@ -228,14 +296,16 @@ fn what_a_workgroup_does_together_is_where_all_of_it_is() {
     assert_eq!(
         together(|site, own, _, matrix, [_, output]| {
             let stride = site.uint(16);
-            site.write_matrix(matrix, output, [own, stride]).unwrap();
+            site.write_matrix(matrix, MatrixMemory::Storage(output), [own, stride])
+                .unwrap();
         }),
         [MatrixProblem::Apart]
     );
     assert_eq!(
         together(|site, _, group, matrix, [_, output]| {
             let stride = site.uint(16);
-            site.write_matrix(matrix, output, [group, stride]).unwrap();
+            site.write_matrix(matrix, MatrixMemory::Storage(output), [group, stride])
+                .unwrap();
         }),
         []
     );
@@ -254,7 +324,8 @@ fn a_matrix_is_placed_by_its_subgroup() {
         together(|site, _, _, matrix, [_, output]| {
             let at = by(site, Builtin::SubgroupId);
             let stride = site.uint(16);
-            site.write_matrix(matrix, output, [at, stride]).unwrap();
+            site.write_matrix(matrix, MatrixMemory::Storage(output), [at, stride])
+                .unwrap();
         }),
         []
     );
@@ -268,7 +339,7 @@ fn a_matrix_is_placed_by_its_subgroup() {
             let at = site.read_local(local).unwrap();
             let right = site.factor(Side::Right).unwrap();
             let stride = site.uint(16);
-            site.load_factor(right, FactorSource::Storage(input), [at, stride]).unwrap();
+            site.load_factor(right, MatrixMemory::Storage(input), [at, stride]).unwrap();
             let left = site.factor(Side::Left).unwrap();
             site.add_product(matrix, left, right).unwrap();
         }),
@@ -278,7 +349,8 @@ fn a_matrix_is_placed_by_its_subgroup() {
         together(|site, _, _, matrix, [_, output]| {
             let at = by(site, Builtin::SubgroupInvocationId);
             let stride = site.uint(16);
-            site.write_matrix(matrix, output, [at, stride]).unwrap();
+            site.write_matrix(matrix, MatrixMemory::Storage(output), [at, stride])
+                .unwrap();
         }),
         [MatrixProblem::Apart]
     );
@@ -294,7 +366,8 @@ fn a_matrix_is_placed_by_its_subgroup() {
             first(site);
             let zero = site.uint(0);
             let stride = site.uint(16);
-            site.write_matrix(matrix, output, [zero, stride]).unwrap();
+            site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, stride])
+                .unwrap();
             site.end_if().unwrap();
         }),
         []
@@ -316,7 +389,8 @@ fn a_matrix_is_placed_by_its_subgroup() {
             site.begin_if(condition).unwrap();
             let zero = site.uint(0);
             let stride = site.uint(16);
-            site.write_matrix(matrix, output, [zero, stride]).unwrap();
+            site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, stride])
+                .unwrap();
             site.end_if().unwrap();
         }),
         [MatrixProblem::Alone]
@@ -336,15 +410,17 @@ fn factors_lower_to_loads_and_products() {
     let one = site.float(1.0).unwrap();
     site.write_halves(halves, zero, one).unwrap();
     site.barrier().unwrap();
-    let (first, second) = (site.matrix().unwrap(), site.matrix().unwrap());
+    let (first, second) = (site.matrix(Sums::Float).unwrap(), site.matrix(Sums::Float).unwrap());
     let left = site.factor(Side::Left).unwrap();
     let right = site.factor(Side::Right).unwrap();
-    site.load_factor(left, FactorSource::Halves(halves), [zero, stride]).unwrap();
-    site.load_factor(right, FactorSource::Storage(input), [zero, stride]).unwrap();
+    site.load_factor(left, MatrixMemory::Halves(halves), [zero, stride]).unwrap();
+    site.load_factor(right, MatrixMemory::Storage(input), [zero, stride]).unwrap();
     site.add_product(first, left, right).unwrap();
     site.add_product(second, left, right).unwrap();
-    site.write_matrix(first, output, [zero, stride]).unwrap();
-    site.write_matrix(second, output, [stride, stride]).unwrap();
+    site.write_matrix(first, MatrixMemory::Storage(output), [zero, stride])
+        .unwrap();
+    site.write_matrix(second, MatrixMemory::Storage(output), [stride, stride])
+        .unwrap();
     let source = wgsl::lower(&builder.finish().unwrap()).unwrap().source;
     for line in [
         "var<storage, read> b_pass_input: array<f16>;",
@@ -370,7 +446,7 @@ fn a_badly_used_factor_is_refused() {
     let halves = site.halves(256).unwrap();
     let short = site.halves(255).unwrap();
     let (zero, one, stride) = (site.uint(0), site.uint(1), site.uint(16));
-    let matrix = site.matrix().unwrap();
+    let matrix = site.matrix(Sums::Float).unwrap();
     let left = site.factor(Side::Left).unwrap();
     let right = site.factor(Side::Right).unwrap();
     let at = [zero, stride];
@@ -380,25 +456,25 @@ fn a_badly_used_factor_is_refused() {
     };
     assert_eq!(mismatch(site.add_product(matrix, right, left)), LocalKind::Factor(Side::Left));
     assert_eq!(mismatch(site.add_product(matrix, left, left)), LocalKind::Factor(Side::Right));
-    assert_eq!(mismatch(site.add_product(left, left, right)), LocalKind::Matrix);
+    assert_eq!(mismatch(site.add_product(left, left, right)), LocalKind::Matrix(Sums::Float));
     assert_eq!(
-        mismatch(site.load_factor(matrix, FactorSource::Halves(halves), at)),
+        mismatch(site.load_factor(matrix, MatrixMemory::Halves(halves), at)),
         LocalKind::Factor(Side::Left)
     );
     assert_eq!(
-        problem(site.load_factor(left, FactorSource::Halves(short), at)),
+        problem(site.load_factor(left, MatrixMemory::Halves(short), at)),
         MatrixProblem::Short(255)
     );
     assert_eq!(
-        problem(site.load_factor(left, FactorSource::Halves(halves), [stride, stride])),
+        problem(site.load_factor(left, MatrixMemory::Halves(halves), [stride, stride])),
         MatrixProblem::PastEnd { last: 271, length: 256 }
     );
     assert_eq!(
-        problem(site.load_factor(right, FactorSource::Storage(input), [one, stride])),
+        problem(site.load_factor(right, MatrixMemory::Storage(input), [one, stride])),
         MatrixProblem::Unaligned { found: 1, multiple: 8 }
     );
     assert_eq!(
-        problem(site.load_factor(right, FactorSource::Storage(output), at)),
+        problem(site.load_factor(right, MatrixMemory::Storage(output), at)),
         MatrixProblem::Input("output".to_owned())
     );
     // A factor is never a value.
@@ -417,7 +493,7 @@ fn a_factor_is_loaded_where_all_of_the_workgroup_is() {
             let (left, right) = (site.factor(Side::Left).unwrap(), site.factor(Side::Right).unwrap());
             let at = [site.uint(0), site.uint(16)];
             site.begin_if(condition).unwrap();
-            site.load_factor(right, FactorSource::Storage(input), at).unwrap();
+            site.load_factor(right, MatrixMemory::Storage(input), at).unwrap();
             site.add_product(matrix, left, right).unwrap();
             site.end_if().unwrap();
         }),
@@ -427,7 +503,7 @@ fn a_factor_is_loaded_where_all_of_the_workgroup_is() {
         together(|site, own, _, _, [input, _]| {
             let right = site.factor(Side::Right).unwrap();
             let stride = site.uint(16);
-            site.load_factor(right, FactorSource::Storage(input), [own, stride]).unwrap();
+            site.load_factor(right, MatrixMemory::Storage(input), [own, stride]).unwrap();
         }),
         [MatrixProblem::Apart]
     );

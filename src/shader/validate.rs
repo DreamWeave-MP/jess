@@ -7,7 +7,7 @@ use crate::shader::expression::{
     BinaryOperator, Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, SourceOrigin, Step,
     Swizzle, TextureQuery, UnaryOperator, VaryingId,
 };
-use crate::shader::flow::{self, FactorSource, LocalId, LocalKind, Placements, SharedId, Side, Stage, Statement};
+use crate::shader::flow::{self, LocalId, LocalKind, MatrixMemory, Placements, SharedId, Side, Stage, Statement, Sums};
 use crate::shader::fold::{Arithmetic, evaluate};
 use crate::shader::interface::{
     Access, Attribute, AttributeId, DataType, Element, Frequency, Rate, ResourceId, ResourceKind, StorageBuffer, StorageId,
@@ -702,7 +702,7 @@ impl fmt::Display for ValidationErrorKind {
             ValidationErrorKind::LocalKindMismatch { expected } => match expected {
                 LocalKind::Var => formatter.write_str("a loop's index is stored into: only a shader.var is"),
                 LocalKind::LoopIndex => formatter.write_str("a loop counts with a shader.var: it needs an index of its own"),
-                LocalKind::Matrix => formatter.write_str("a matrix is added to or written: only a shader.matrix is"),
+                LocalKind::Matrix(_) => formatter.write_str("a matrix is added to or written: only a shader.matrix is"),
                 LocalKind::Factor(Side::Left) => formatter.write_str("a matrix's product takes a left shader.factor first"),
                 LocalKind::Factor(Side::Right) => {
                     formatter.write_str("a matrix's product takes a right shader.factor second")
@@ -864,7 +864,8 @@ pub enum PlaceProblem {
         /// The shared memory.
         shared: SharedId,
     },
-    /// Its root is shared halves, which only a matrix reads.
+    /// Its root is shared halves, which are read as floats and written only by their own write or a
+    /// matrix's.
     Halves,
 }
 
@@ -898,7 +899,9 @@ impl fmt::Display for PlaceProblem {
             PlaceProblem::UndefinedShared { shared } => {
                 write!(formatter, "reads shared memory {}, which is not declared", shared.index())
             }
-            PlaceProblem::Halves => formatter.write_str("reads shared halves, which only a matrix reads"),
+            PlaceProblem::Halves => {
+                formatter.write_str("is to shared halves, which only ShaderHalves:write and a matrix write")
+            }
         }
     }
 }
@@ -1587,12 +1590,12 @@ pub fn place_type(
 ) -> Result<Type, PlaceProblem> {
     let mut steps = place.steps().iter();
     let mut current = match place.root {
-        // An array of a length known here, its steps checked as any other's.
+        // An array of a length known here, its steps checked as any other's. Halves read as floats.
         PlaceRoot::Shared(shared) => {
             let declared = program.shared.get(shared.index());
             let declared = declared.ok_or(PlaceProblem::UndefinedShared { shared })?;
             DataType::Array {
-                element: Element::Value(declared.element.ok_or(PlaceProblem::Halves)?),
+                element: Element::Value(declared.element.unwrap_or(Type::Float)),
                 length: declared.length,
             }
         }
@@ -1808,7 +1811,7 @@ fn local_type(program: &Program, local: LocalId, stage: u8) -> Result<Type, Vali
             used: stage_of(foreign),
         });
     }
-    if matches!(declared.kind, LocalKind::Matrix | LocalKind::Factor(_)) {
+    if matches!(declared.kind, LocalKind::Matrix(_) | LocalKind::Factor(_)) {
         return Err(ValidationErrorKind::LocalKindMismatch {
             expected: LocalKind::Var,
         });
@@ -2380,7 +2383,7 @@ fn local_noun(kind: LocalKind) -> &'static str {
     match kind {
         LocalKind::Var => "a shader.var",
         LocalKind::LoopIndex => "a loop's index",
-        LocalKind::Matrix => "a shader.matrix",
+        LocalKind::Matrix(_) => "a shader.matrix",
         LocalKind::Factor(_) => "a shader.factor",
     }
 }
@@ -2512,6 +2515,8 @@ pub enum MatrixProblem {
     Local,
     /// A stride to write by that has columns lie over each other.
     Overlapping(u32),
+    /// A matrix written to what its sums aren't: one of these to anything but what they are written to.
+    Sums(Sums),
 }
 
 /// What a place and a stride of a matrix are multiples of: sixteen bytes, as Vulkan has it, in halves
@@ -2591,8 +2596,14 @@ impl fmt::Display for MatrixProblem {
             ),
             MatrixProblem::Overlapping(stride) => write!(
                 formatter,
-                "a matrix is written by a stride of {stride}: expected at least {COLUMN}, the floats of a column"
+                "a matrix is written by a stride of {stride}: expected at least {COLUMN}, the numbers of a column"
             ),
+            MatrixProblem::Sums(Sums::Float) => formatter.write_str(
+                "a matrix of float sums is written to shader.halves: expected a read_write storage buffer of Floats",
+            ),
+            MatrixProblem::Sums(Sums::Half) => {
+                formatter.write_str("a matrix of half sums is written to a storage buffer: expected shader.halves")
+            }
             MatrixProblem::Apart => formatter.write_str(
                 "a matrix's place or stride may differ between the invocations of a subgroup, and it takes one \
                  from them all: compute it from constants, uniforms, workgroupId, subgroupId, or what is only read",
@@ -2601,8 +2612,25 @@ impl fmt::Display for MatrixProblem {
     }
 }
 
+/// Whether `shared` holds halves.
+pub fn halves(program: &Program, shared: SharedId) -> bool {
+    program
+        .shared
+        .get(shared.index())
+        .is_some_and(|declared| declared.element.is_none())
+}
+
+/// What a matrix keeps its sums as; floats for what isn't one, which its kind is checked for.
+fn sums_of(program: &Program, matrix: LocalId) -> Sums {
+    match program.locals.get(matrix.index()).map(|local| local.kind) {
+        Some(LocalKind::Matrix(sums)) => sums,
+        _ => Sums::Float,
+    }
+}
+
 /// What is wrong with a shared write, a matrix's addition, or its writing, by the types of what it
 /// is given.
+#[allow(clippy::too_many_lines)] // One arm a statement.
 pub fn matrix_error(
     program: &Program,
     stage: Stage,
@@ -2695,19 +2723,26 @@ pub fn matrix_error(
             ..
         } => halves(*left, left_at).or_else(|| storage(*right, right_at)),
         Statement::FactorLoad { from, at, .. } => match from {
-            FactorSource::Halves(shared) => halves(*shared, at),
-            FactorSource::Storage(buffer) => storage(*buffer, at),
+            MatrixMemory::Halves(shared) => halves(*shared, at),
+            MatrixMemory::Storage(buffer) => storage(*buffer, at),
         },
-        Statement::MatrixWrite { output, at, .. } => {
-            let buffer = program.storage.get(output.index())?;
-            if buffer.access != Access::ReadWrite || buffer.element != Element::Value(Type::Float) {
-                return Some(MatrixProblem::Output(buffer.name.clone()));
-            }
-            place(at).or_else(|| unaligned(at, WRITE_MULTIPLE)).or_else(|| {
+        Statement::MatrixWrite { matrix, to, at, .. } => {
+            let overlapping = || {
                 constant(&at[1])
                     .filter(|stride| *stride < COLUMN)
                     .map(MatrixProblem::Overlapping)
-            })
+            };
+            match (sums_of(program, *matrix), to) {
+                (Sums::Float, MatrixMemory::Storage(output)) => {
+                    let buffer = program.storage.get(output.index())?;
+                    if buffer.access != Access::ReadWrite || buffer.element != Element::Value(Type::Float) {
+                        return Some(MatrixProblem::Output(buffer.name.clone()));
+                    }
+                    place(at).or_else(|| unaligned(at, WRITE_MULTIPLE)).or_else(overlapping)
+                }
+                (Sums::Half, MatrixMemory::Halves(shared)) => halves(*shared, at).or_else(overlapping),
+                (sums, _) => Some(MatrixProblem::Sums(sums)),
+            }
         }
         _ => None,
     }
@@ -2821,7 +2856,9 @@ fn check_statements(
                 let named: Vec<(LocalId, LocalKind)> = match statement {
                     Statement::MatrixClear { matrix, .. }
                     | Statement::MatrixAdd { matrix, .. }
-                    | Statement::MatrixWrite { matrix, .. } => vec![(*matrix, LocalKind::Matrix)],
+                    | Statement::MatrixWrite { matrix, .. } => {
+                        vec![(*matrix, LocalKind::Matrix(sums_of(program, *matrix)))]
+                    }
                     Statement::FactorLoad { factor, .. } => {
                         let side = match program.locals.get(factor.index()).map(|local| local.kind) {
                             Some(LocalKind::Factor(side)) => side,
@@ -2830,7 +2867,7 @@ fn check_statements(
                         vec![(*factor, LocalKind::Factor(side))]
                     }
                     Statement::MatrixProduct { matrix, left, right, .. } => vec![
-                        (*matrix, LocalKind::Matrix),
+                        (*matrix, LocalKind::Matrix(sums_of(program, *matrix))),
                         (*left, LocalKind::Factor(Side::Left)),
                         (*right, LocalKind::Factor(Side::Right)),
                     ],
@@ -2893,6 +2930,11 @@ fn write_error(
         PlaceRoot::Shared(_) if stage != Stage::Compute => {
             return Some(ValidationErrorKind::Matrix {
                 problem: MatrixProblem::Stage,
+            });
+        }
+        PlaceRoot::Shared(shared) if halves(program, shared) => {
+            return Some(ValidationErrorKind::InvalidWrite {
+                problem: PlaceProblem::Halves,
             });
         }
         PlaceRoot::Shared(_) => {}

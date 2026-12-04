@@ -23,9 +23,9 @@ use std::sync::Arc;
 
 use crate::shader::layout::{GroupLayout, MemberLayout, StructLayout, VertexBufferLayout};
 use crate::shader::{
-    Access, AtomicOp, AttributeId, BinaryOperator, Builtin, DataType, Element, FactorSource, Field, Frequency,
-    Function as ShaderFunction, LocalId, MAX_STRUCTS, MOST_SHARED, Place, PlaceRoot, Program, ProgramBuilder, Rate,
-    ResourceId, ResourceKind, Scalar, SharedId, Side, Site, SourceOrigin, Stage, Step, StorageId, StructId, Swizzle, Type,
+    Access, AtomicOp, AttributeId, BinaryOperator, Builtin, DataType, Element, Field, Frequency, Function as ShaderFunction,
+    LocalId, MAX_STRUCTS, MOST_SHARED, MatrixMemory, Place, PlaceRoot, Program, ProgramBuilder, Rate, ResourceId,
+    ResourceKind, Scalar, SharedId, Side, Site, SourceOrigin, Stage, Step, StorageId, StructId, Sums, Swizzle, Type,
     UnaryOperator, ValidationError, Value,
 };
 use l3i::Runtime;
@@ -1677,11 +1677,19 @@ fn together(module: &Functions<'_>, shader: &Rc<Shader>) -> l3i::Result<()> {
         at_site(call, &build, |site, _| site.barrier().map_err(invalid))
     })?;
     let state = shader.clone();
-    module.function("matrix", move |call: &Call<'_>| -> l3i::Result<Owned<LuaShaderMatrix>> {
-        let build = state.build_for("matrix", &[])?;
-        let local = at_site(call, &build, |site, _| site.matrix().map_err(invalid))?;
-        Ok(Owned(LuaShaderMatrix { build, local }))
-    })?;
+    module.function(
+        "matrix",
+        move |call: &Call<'_>, sums: Option<String>| -> l3i::Result<Owned<LuaShaderMatrix>> {
+            let sums = match sums.as_deref() {
+                None | Some("float") => Sums::Float,
+                Some("half") => Sums::Half,
+                Some(other) => return Err(error(format!("shader.matrix takes 'float' or 'half', not '{other}'"))),
+            };
+            let build = state.build_for("matrix", &[])?;
+            let local = at_site(call, &build, |site, _| site.matrix(sums).map_err(invalid))?;
+            Ok(Owned(LuaShaderMatrix { build, local }))
+        },
+    )?;
     let state = shader.clone();
     module.function(
         "factor",
@@ -1710,9 +1718,24 @@ fn one_program(build: &Rc<RefCell<Build>>, other: &Rc<RefCell<Build>>) -> l3i::R
 /// Declares what a workgroup shares.
 fn describe_together(d: &mut ExtensionDescriptor) {
     let mut halves = d.userdata::<LuaShaderHalves>(LuaShaderHalves::NAME);
+    halves.tag(TagPolicy::Never).doc(
+        "Halves a workgroup shares: `:write` stores into them, `:read` reads one as a Float, and a \
+             matrix reads and writes them.",
+    );
     halves
-        .tag(TagPolicy::Never)
-        .doc("Halves a workgroup shares: `:write` stores into them, and a matrix's `:add` reads them.");
+        .method(
+            "read",
+            |this: &LuaShaderHalves, call: &Call<'_>, index: ValueView<'_>| -> l3i::Result<Owned<LuaShaderExpr>> {
+                let value = at_site(call, &this.build, |site, _| {
+                    let index = operand_of(site, "ShaderHalves:read", index, Scalar::UInt)?;
+                    let place = Place::new(PlaceRoot::Shared(this.shared), &[Step::Index(index.expression())])
+                        .expect("a root takes an index");
+                    site.load(place, &[index]).map_err(invalid)
+                })?;
+                Ok(expression(&this.build, value))
+            },
+        )
+        .untyped();
     halves
         .method(
             "write",
@@ -1726,11 +1749,15 @@ fn describe_together(d: &mut ExtensionDescriptor) {
         )
         .untyped();
     crate::lua::plan::metamethod(&mut halves, "__tostring", |_: &LuaShaderHalves| "ShaderHalves".to_owned());
+}
 
+/// Declares a matrix of sums.
+fn describe_matrix(d: &mut ExtensionDescriptor) {
     let mut matrix = d.userdata::<LuaShaderMatrix>(LuaShaderMatrix::NAME);
-    matrix
-        .tag(TagPolicy::Never)
-        .doc("A 16×16 matrix: `:add` adds a product to it, and `:write` writes it to a storage buffer.");
+    matrix.tag(TagPolicy::Never).doc(
+        "A 16×16 matrix: `:add` adds a product to it, and `:write` writes it to a storage buffer, or one of \
+             half sums to shader.halves.",
+    );
     matrix
         .method(
             "add",
@@ -1767,19 +1794,27 @@ fn describe_together(d: &mut ExtensionDescriptor) {
             "write",
             |this: &LuaShaderMatrix,
              call: &Call<'_>,
-             buffer: ValueView<'_>,
+             to: ValueView<'_>,
              first: ValueView<'_>,
              stride: ValueView<'_>|
              -> l3i::Result<()> {
                 const NAME: &str = "ShaderMatrix:write";
-                let Some((place, storage)) = storage_of(buffer) else {
-                    return Err(not_storage(NAME, buffer));
+                let memory = if let Some(halves) = l3i::userdata::receiver::<LuaShaderHalves>(to) {
+                    one_program(&this.build, &halves.build)?;
+                    MatrixMemory::Halves(halves.shared)
+                } else if let Some((place, storage)) = storage_of(to) {
+                    one_program(&this.build, &place.build)?;
+                    MatrixMemory::Storage(storage)
+                } else {
+                    return Err(error(format!(
+                        "{NAME} takes a storage buffer or shader.halves, not {}",
+                        shader_kind(to)
+                    )));
                 };
-                one_program(&this.build, &place.build)?;
                 at_site(call, &this.build, |site, _| {
                     let first = operand_of(site, NAME, first, Scalar::UInt)?;
                     let stride = operand_of(site, NAME, stride, Scalar::UInt)?;
-                    site.write_matrix(this.local, storage, [first, stride]).map_err(invalid)
+                    site.write_matrix(this.local, memory, [first, stride]).map_err(invalid)
                 })
             },
         )
@@ -1826,10 +1861,10 @@ fn describe_factors(d: &mut ExtensionDescriptor) {
                 const NAME: &str = "ShaderFactor:load";
                 let source = if let Some(halves) = l3i::userdata::receiver::<LuaShaderHalves>(from) {
                     one_program(&this.build, &halves.build)?;
-                    FactorSource::Halves(halves.shared)
+                    MatrixMemory::Halves(halves.shared)
                 } else if let Some((place, storage)) = storage_of(from) {
                     one_program(&this.build, &place.build)?;
-                    FactorSource::Storage(storage)
+                    MatrixMemory::Storage(storage)
                 } else {
                     return Err(error(format!(
                         "{NAME} takes shader.halves or a storage buffer, not {}",
@@ -2839,6 +2874,7 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     });
 
     describe_together(d);
+    describe_matrix(d);
     describe_factors(d);
     describe_bindings(d);
     describe_program(d);

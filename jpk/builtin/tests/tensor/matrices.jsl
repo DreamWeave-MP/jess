@@ -293,6 +293,85 @@ suite.describe('matrices', function()
     end
   end)
 
+  -- A block added three times over into sums kept as halves, which round past 2048 and overflow past
+  -- 65504, written to shared halves and read back from them.
+  suite.it('keep their sums as halves', function()
+    local made = shader.compute {
+      workgroupSize = { 32 },
+      pass = {
+        input = shader.storage(shader.uint),
+        output = shader.storage(shader.float, 'readWrite'),
+      },
+      compute = function(input)
+        local pass, index = input.pass, input.builtin.localInvocationIndex
+        local identity, held = shader.halves(256), shader.halves(256)
+        shader.when(shader.less(index, shader.uint(16)), function()
+          identity:write(index * shader.uint(17), 1)
+        end)
+        shader.barrier()
+        local sums, left, right = shader.matrix 'half', shader.factor 'left', shader.factor 'right'
+        left:load(identity, 0, 16)
+        right:load(pass.input, 0, 16)
+        for _ = 1, 3 do
+          sums:addProduct(left, right)
+        end
+
+        sums:write(held, 0, 16)
+        shader.barrier()
+        for round = 0, 7 do
+          local place = index + shader.uint(round * 32)
+          shader.write(pass.output, place, held:read(place))
+        end
+      end,
+    }
+
+    -- Whole numbers a half holds exactly, even past 2048, and one that overflows when doubled.
+    local values = table.create(256, 0)
+    for place = 1, 256 do
+      values[place] = if place == 256 then 40000 elseif place * 9 > 2048 then place * 8 else place * 9
+    end
+
+    local bytes = buffer.create(256 * 2)
+    for place, value in values do
+      local exponent = math.floor(math.log(value, 2))
+      buffer.writeu16(bytes, (place - 1) * 2, (exponent + 15) * 1024 + math.floor((value / 2 ^ exponent - 1) * 1024))
+    end
+
+    local held = device:buffer(buffer.len(bytes), 'storage')
+    held:write(0, bytes)
+    local output = floats(table.create(256, 7))
+    local kernel: tensor.Kernel = {
+      key = 'half sums',
+      build = function() return made end,
+      at = false,
+      reads = { 'input' },
+      writes = { 'output' },
+      workgroups = function() return { 1 } end,
+    }
+    engine:bind(kernel, { input = held, output = output }):run(1)
+    local found = output:read(0, 256 * 4)
+    -- The nearest half to each sum, the even one of two as near.
+    local function rounded(value: number): number
+      local spacing = 2 ^ (math.floor(math.log(value, 2)) - 10)
+      local scaled = value / spacing
+      local nearest = math.floor(scaled + 0.5)
+      if nearest - scaled == 0.5 and nearest % 2 == 1 then
+        nearest -= 1
+      end
+
+      return if nearest * spacing > 65504 then math.huge else nearest * spacing
+    end
+
+    for place, value in values do
+      local twice = rounded(value * 2)
+      local want = if twice == math.huge then twice else rounded(twice + value)
+      expect(buffer.readf32(found, (place - 1) * 4)).toBe(want)
+    end
+
+    -- Three times 693 is 2079, which a half rounds to 2080 and a float holds.
+    expect(buffer.readf32(found, 76 * 4)).toBe(2080)
+  end)
+
   -- A graph of two multiplies of one input, so both read the same halves.
   local function graphOf(positions: number, slices: number, rows: buffer, given: buffer?): (tensor.Model, buffer, buffer)
     local columns = 256
