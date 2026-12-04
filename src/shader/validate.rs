@@ -2503,7 +2503,8 @@ pub enum MatrixProblem {
         /// What it must be a multiple of.
         multiple: u32,
     },
-    /// Where an invocation may be without the rest of its workgroup.
+    /// A barrier where an invocation may be without the rest of its workgroup, or a matrix without the
+    /// rest of its subgroup.
     Alone,
     /// A place or a stride the invocations of a subgroup may not agree on.
     Apart,
@@ -2580,8 +2581,9 @@ impl fmt::Display for MatrixProblem {
                 "a matrix's place or stride is {found}: expected a multiple of {multiple}"
             ),
             MatrixProblem::Alone => formatter.write_str(
-                "a barrier or a matrix is where some of a workgroup may not be, in a shader.when or shader.loop \
-                 decided by a value that varies per invocation, and it takes them all: move it out",
+                "a barrier is where some of a workgroup may not be, or a matrix where some of a subgroup may not \
+                 be, in a shader.when or shader.loop decided by a value that varies between them, and it takes \
+                 them all: move it out",
             ),
             MatrixProblem::Local => formatter.write_str(
                 "a matrix is in a shader.when or shader.loop decided by a shader.var or a loop's index: decide it by \
@@ -2933,9 +2935,9 @@ fn check_uniformity(program: &Program, stages: &[u8], errors: &mut Vec<Validatio
     });
 }
 
-/// Reports every barrier, subgroup function, and everything about a matrix, that an invocation of a
-/// workgroup may reach alone, and every matrix they may place apart: they are only defined for all of
-/// them together.
+/// Reports every barrier and subgroup function that an invocation of a workgroup may reach alone,
+/// everything about a matrix that an invocation of a subgroup may, and every matrix a subgroup's
+/// invocations may place apart: they are only defined for all of them together.
 fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationError>) {
     let reachable: Vec<bool> = stages.iter().map(|stage| stage & COMPUTE != 0).collect();
     let (uniform, _) = flow::uniform_locals(program, Stage::Compute, &reachable, flow::Among::All);
@@ -2943,16 +2945,21 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
     // A matrix is its subgroup's: its places need agree only among the subgroup's invocations.
     let (agreed, _) = flow::uniform_locals(program, Stage::Compute, &reachable, flow::Among::Subgroup);
     let within = |expression: ExpressionId| agreed.get(expression.index()).copied().unwrap_or(false);
-    let plain = flow::uniformity(program, &reachable, &vec![false; program.locals.len()], flow::Among::All);
+    let plain = flow::uniformity(program, &reachable, &vec![false; program.locals.len()], flow::Among::Subgroup);
     let plainly = |expression: ExpressionId| plain.get(expression.index()).copied().unwrap_or(false);
-    // Whether the path to each statement, in the order they are walked, is decided without a local.
-    let mut direct = Vec::new();
+    // Whether the path to each statement, in the order they are walked, is decided without a local,
+    // and whether every invocation of a subgroup takes it.
+    let (mut direct, mut together) = (Vec::new(), Vec::new());
     flow::walk(&program.bodies[Stage::Compute as usize], &plainly, &mut |_, agreed| {
         direct.push(agreed);
     });
-    let mut direct = direct.into_iter();
+    flow::walk(&program.bodies[Stage::Compute as usize], &within, &mut |_, agreed| {
+        together.push(agreed);
+    });
+    let (mut direct, mut together) = (direct.into_iter(), together.into_iter());
     flow::walk(&program.bodies[Stage::Compute as usize], &known, &mut |statement, agreed| {
         let direct = direct.next().unwrap_or(false);
+        let together = together.next().unwrap_or(false);
         if let Statement::Emit(id) = statement {
             if let Expression::Call { function, .. } = program.expressions[id.index()]
                 && function.is_subgroup()
@@ -2982,7 +2989,13 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
             Statement::MatrixWrite { at, origin, .. } | Statement::FactorLoad { at, origin, .. } => (&[at], origin),
             _ => return,
         };
-        let problem = if !agreed {
+        // A barrier takes the whole workgroup, a matrix only its subgroup.
+        let reached = if matches!(statement, Statement::Barrier { .. }) {
+            agreed
+        } else {
+            together
+        };
+        let problem = if !reached {
             MatrixProblem::Alone
         } else if !places.iter().copied().flatten().copied().all(within) {
             MatrixProblem::Apart

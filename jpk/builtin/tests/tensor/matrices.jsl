@@ -208,7 +208,8 @@ suite.describe('matrices', function()
     end)
   end
 
-  -- Each subgroup multiplies its own block by the identity and writes it where its own goes.
+  -- Each subgroup multiplies its own block by the identity and writes it where its own goes, but the
+  -- second, which a condition on its index keeps from writing.
   suite.it('belong each to its subgroup', function()
     local blocks = 4
     local made = shader.compute {
@@ -230,7 +231,12 @@ suite.describe('matrices', function()
         left:load(identity, 0, 16)
         right:load(pass.input, first, 16)
         sum:addProduct(left, right)
-        sum:write(pass.output, first, 16)
+
+        -- The second subgroup alone writes nothing.
+        shader.when(shader.notEqual(builtin.subgroupId, shader.uint(1)), function()
+          sum:write(pass.output, first, 16)
+        end)
+
         shader.when(shader.equal(index, shader.uint(0)), function()
           shader.write(pass.output, shader.uint(blocks * 256), shader.float(builtin.numSubgroups))
         end)
@@ -264,7 +270,8 @@ suite.describe('matrices', function()
     local subgroups = buffer.readf32(found, blocks * 256 * 4)
     expect(subgroups >= 1 and subgroups <= blocks).toBe(true)
     for place = 0, blocks * 256 - 1 do
-      local want = if place < subgroups * 256 then place % 1000 + 1 else 7
+      local written = place < subgroups * 256 and place // 256 ~= 1
+      local want = if written then place % 1000 + 1 else 7
       expect(buffer.readf32(found, place * 4)).toBe(want)
     end
   end)

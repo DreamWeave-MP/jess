@@ -282,10 +282,35 @@ fn a_matrix_is_placed_by_its_subgroup() {
         }),
         [MatrixProblem::Apart]
     );
-    // Whether a matrix is reached still takes the whole workgroup.
+    // A subgroup may reach a matrix without the rest of its workgroup, but not a barrier.
+    let first = |site: &mut Site<'_>| {
+        let index = site.builtin(Builtin::SubgroupId);
+        let one = site.uint(1);
+        let condition = site.binary(BinaryOperator::Less, index, one).unwrap();
+        site.begin_if(condition).unwrap();
+    };
     assert_eq!(
         together(|site, _, _, matrix, [_, output]| {
-            let index = site.builtin(Builtin::SubgroupId);
+            first(site);
+            let zero = site.uint(0);
+            let stride = site.uint(16);
+            site.write_matrix(matrix, output, [zero, stride]).unwrap();
+            site.end_if().unwrap();
+        }),
+        []
+    );
+    assert_eq!(
+        together(|site, _, _, _, _| {
+            first(site);
+            site.barrier().unwrap();
+            site.end_if().unwrap();
+        }),
+        [MatrixProblem::Alone]
+    );
+    // An invocation's own place still decides for itself alone.
+    assert_eq!(
+        together(|site, _, _, matrix, [_, output]| {
+            let index = site.builtin(Builtin::SubgroupInvocationId);
             let one = site.uint(1);
             let condition = site.binary(BinaryOperator::Less, index, one).unwrap();
             site.begin_if(condition).unwrap();
