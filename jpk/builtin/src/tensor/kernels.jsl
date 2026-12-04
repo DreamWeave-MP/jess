@@ -26,8 +26,16 @@ export type Step = { string | number }
 
 --- `heads` queries of `dimensions` numbers a position, each `sharing` of them one head of a cache of
 --- `capacity` rows.
---- `subgroup` is what `tensor.Engine` says of its subgroups.
-export type Attention = { heads: number, sharing: number, dimensions: number, capacity: number, subgroup: number? }
+--- `subgroup` is what `tensor.Engine` says of its subgroups, and `block` how many positions a
+--- workgroup of `attend` takes, 1 unless it says.
+export type Attention = {
+  heads: number,
+  sharing: number,
+  dimensions: number,
+  capacity: number,
+  subgroup: number?,
+  block: number?,
+}
 
 type Frame = {
   pass: ShaderPlace,
@@ -1538,39 +1546,53 @@ local Unseen = -1e38
 function kernels.spans(capacity: number): number return math.ceil(capacity / Span) end
 
 --- Attention over a cache of `capacity` rows, of which each position sees `at.x` + position + 1: a
---- workgroup takes the heads that share a head of keys and values over a span of the rows. It
---- scores each row against each head's query, the dot product over the root of `dimensions`, makes
---- the span's scores probabilities that sum to 1, and writes the values weighed by them to `spans`
---- beside the largest score and the sum it divided by, for `gather` to put together.
+--- workgroup takes the heads that share a head of keys and values, at `block` positions, over a span
+--- of the rows, whose keys it reads once for them all. It scores each row against each head's query,
+--- the dot product over the root of `dimensions`, makes the span's scores probabilities that sum to
+--- 1, and writes the values weighed by them to `spans` beside the largest score and the sum it
+--- divided by, for `gather` to put together. A run's positions are a whole number of blocks.
 function kernels.attend(spec: Attention): Kernel
   local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
-  positive('attend', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity })
+  local block = spec.block or 1
+  positive('attend', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity, block = block })
   positive('attend', { ['dimensions over 4'] = dimensions / 4 })
   local width, keyHeads, spans = dimensions // 4, heads // sharing, kernels.spans(capacity)
-  -- An invocation a head and row of the span, as far as a workgroup goes.
-  local entries = Span * sharing
+  -- What asks: each head at each position of the block. An invocation an asker and row of the span,
+  -- as far as a workgroup goes.
+  local askers = sharing * block
+  local entries = Span * askers
   local size = math.clamp(entries, WorkgroupSize, Wide)
   return compute(
-    `attend {heads}/{sharing}x{dimensions} of {capacity}`,
+    `attend {heads}/{sharing}x{dimensions} of {capacity} by {block}`,
     { size },
     true,
     { query = shader.vec4, keys = shader.vec4, values = shader.vec4 },
     { spans = shader.vec4 },
     function(frame)
       local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
-      local span, keyHead, position = frame.group.x, frame.group.y, frame.group.z
-      local count = shader.min(frame.at.x + position + uint(1), uint(capacity))
+      local span, keyHead, opening = frame.group.x, frame.group.y, frame.group.z * uint(block)
       local start = span * uint(Span)
-      local first = position * uint(heads) + keyHead * uint(sharing)
-      -- A span past every row the position sees counts for nothing, and `gather` never reads it.
+      local function seenBy(position: ShaderExpr): ShaderExpr
+        return shader.min(frame.at.x + position + uint(1), uint(capacity))
+      end
+
+      -- An asker's position, how many rows it sees, and its query's row.
+      local function asking(asker: ShaderExpr): (ShaderExpr, ShaderExpr)
+        local position = opening + asker / uint(sharing)
+        return seenBy(position), position * uint(heads) + keyHead * uint(sharing) + asker % uint(sharing)
+      end
+
+      -- What the block's last position sees, the most any of it does.
+      local count = seenBy(opening + uint(block - 1))
+      -- A span past every row the block sees counts for nothing, and `gather` never reads it.
       shader.when(shader.less(start, count), function()
-        -- Each head's scores, then probabilities, a run of the span's rows each; and their largest
+        -- Each asker's scores, then probabilities, a run of the span's rows each; and their largest
         -- and sums, halved in place.
         local chances, folded = shader.shared(shader.float, entries), shader.shared(shader.float, entries)
         -- The span's keys, a row a fourth longer than its parts so that rows fall in other banks.
         local stride = width + 1
         local tile = shader.shared(shader.vec4, Span * stride)
-        local function everyEntry(body: (entry: ShaderExpr, head: ShaderExpr, row: ShaderExpr) -> ())
+        local function everyEntry(body: (entry: ShaderExpr, asker: ShaderExpr, row: ShaderExpr) -> ())
           each(math.ceil(entries / size), function(round)
             local entry = round * uint(size) + index
             local function run() body(entry, entry / uint(Span), entry % uint(Span)) end
@@ -1584,7 +1606,7 @@ function kernels.attend(spec: Attention): Kernel
           end)
         end
 
-        --- `combine` over each head's run in `folded`, which its first then holds.
+        --- `combine` over each asker's run in `folded`, which its first then holds.
         local function fold(combine: (left: ShaderExpr, right: ShaderExpr) -> ShaderExpr)
           local apart = Span // 2
           while apart >= 1 do
@@ -1601,7 +1623,7 @@ function kernels.attend(spec: Attention): Kernel
           shader.barrier()
         end
 
-        -- Neighbouring invocations read neighbouring parts of a row. A row past what the position sees
+        -- Neighbouring invocations read neighbouring parts of a row. A row past what the block sees
         -- reads the last it sees, and counts for nothing.
         each(math.ceil(Span * width / size), function(round)
           local item = round * uint(size) + index
@@ -1620,23 +1642,27 @@ function kernels.attend(spec: Attention): Kernel
         end)
 
         shader.barrier()
-        everyEntry(function(entry, head, row)
-          local seen = shader.less(start + row, count)
+        everyEntry(function(entry, asker, row)
+          local seen, asked = asking(asker)
           local key = row * uint(stride)
-          local asked = (first + head) * uint(width)
           local sum = shader.var(0)
-          each(width, function(part) sum:set(sum.value + shader.dot(query[asked + part], tile[key + part])) end)
-          local score = shader.select(seen, sum.value * (1 / math.sqrt(dimensions)), Unseen)
+          each(width, function(part)
+            sum:set(sum.value + shader.dot(query[asked * uint(width) + part], tile[key + part]))
+          end)
+
+          local score = shader.select(shader.less(start + row, seen), sum.value * (1 / math.sqrt(dimensions)), Unseen)
           shader.write(chances, entry, score)
           shader.write(folded, entry, score)
         end)
 
         fold(shader.max)
-        local tops = shader.shared(shader.float, sharing)
-        everyEntry(function(entry, head, row)
-          local largest = folded[head * uint(Span)]
-          shader.write(chances, entry, shader.select(shader.less(start + row, count), shader.exp(chances[entry] - largest), 0))
-          shader.when(shader.equal(row, uint(0)), function() shader.write(tops, head, largest) end)
+        local tops = shader.shared(shader.float, askers)
+        everyEntry(function(entry, asker, row)
+          local seen = asking(asker)
+          local largest = folded[asker * uint(Span)]
+          local chance = shader.select(shader.less(start + row, seen), shader.exp(chances[entry] - largest), 0)
+          shader.write(chances, entry, chance)
+          shader.when(shader.equal(row, uint(0)), function() shader.write(tops, asker, largest) end)
         end)
 
         -- Every largest is read before the sums take its place.
@@ -1644,36 +1670,40 @@ function kernels.attend(spec: Attention): Kernel
         everyEntry(function(entry) shader.write(folded, entry, chances[entry]) end)
         fold(add)
 
-        -- What the span's rows give each head, its parts taken by neighbouring invocations. A row past
-        -- what the position sees reads the last it sees, and weighs nothing: every read is made at once.
-        local base = (first * uint(spans) + span) * uint(width + 1)
-        each(math.ceil(width * sharing / size), function(round)
+        -- Where an asker's span starts among the spans.
+        local function based(asked: ShaderExpr): ShaderExpr return (asked * uint(spans) + span) * uint(width + 1) end
+
+        -- What the span's rows give each asker, its parts taken by neighbouring invocations. A row
+        -- past what the block sees reads the last it sees, and weighs nothing: every read is made at
+        -- once.
+        each(math.ceil(width * askers / size), function(round)
           local output = round * uint(size) + index
-          shader.when(shader.less(output, uint(width * sharing)), function()
-            local head, part = output / uint(width), output % uint(width)
+          shader.when(shader.less(output, uint(width * askers)), function()
+            local asker, part = output / uint(width), output % uint(width)
+            local _, asked = asking(asker)
             local mixed: ShaderExpr? = nil
             for offset = 0, Span - 1 do
               local row = shader.min(start + uint(offset), count - uint(1))
               local value = values[(row * uint(keyHeads) + keyHead) * uint(width) + part]
-              local weighed = value * chances[head * uint(Span) + uint(offset)]
+              local weighed = value * chances[asker * uint(Span) + uint(offset)]
               mixed = if mixed then mixed + weighed else weighed
             end
 
-            shader.write(frame.pass.spans, base + head * uint(spans * (width + 1)) + part, assert(mixed))
+            shader.write(frame.pass.spans, based(asked) + part, assert(mixed))
           end)
         end)
 
-        -- The first entry of each head's run writes what the span's largest score and sum were.
-        everyEntry(function(entry, head, row)
+        -- The first entry of each asker's run writes what the span's largest score and sum were.
+        everyEntry(function(entry, asker, row)
           shader.when(shader.equal(row, uint(0)), function()
-            local place = base + head * uint(spans * (width + 1)) + uint(width)
-            shader.write(frame.pass.spans, place, shader.vec4(tops[head], folded[entry], 0, 0))
+            local _, asked = asking(asker)
+            shader.write(frame.pass.spans, based(asked) + uint(width), shader.vec4(tops[asker], folded[entry], 0, 0))
           end)
         end)
       end)
     end,
     function(positions, length)
-      return { kernels.spans(math.min(length, capacity)), keyHeads, positions }
+      return { kernels.spans(math.min(length, capacity)), keyHeads, math.ceil(positions / block) }
     end
   )
 end

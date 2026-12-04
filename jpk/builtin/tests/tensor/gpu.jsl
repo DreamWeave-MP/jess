@@ -660,8 +660,11 @@ suite.describe('@jess/tensor on a GPU', function()
 
       local spans = held(nil, positions * heads * tensor.kernels.spans(capacity) * (dimensions + 4))
       local output = held(nil, #query)
+      -- A run of whole blocks of four attends a block at a time.
+      local attending = table.clone(shape)
+      attending.block = if positions % 4 == 0 then 4 else nil
       local steps = {
-        engine:bind(tensor.kernels.attend(shape), { query = held(query), keys = keys, values = values, spans = spans }),
+        engine:bind(tensor.kernels.attend(attending), { query = held(query), keys = keys, values = values, spans = spans }),
         -- An odd run gathers by shuffling, where the device can.
         engine:bind(tensor.kernels.gather(if positions % 2 == 1 then subgrouped else shape), { spans = spans, output = output }),
       }

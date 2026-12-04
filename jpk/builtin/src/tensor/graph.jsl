@@ -140,6 +140,8 @@ type Pass = {
 
 -- The fewest positions a run has room for before a device's own matrices multiply them.
 local LeastHalves = 64
+-- How many positions a workgroup of `attend` takes in a run of several.
+local AttendBlock = 4
 -- The smallest number a float holds in full.
 local Smallest = 2 ^ -126
 local MaximumNodes, MaximumPasses, MaximumBytes = 4096, 16384, 4 * 2 ^ 30
@@ -644,7 +646,7 @@ local function graph(tools: Tools, options: Options): Graph
       }
 
       add(`{name} store`, remember, true, remembering, step)
-      local spec = {
+      local spec: kernels.Attention = {
         heads = heads,
         sharing = sharing,
         dimensions = dimensions,
@@ -653,12 +655,19 @@ local function graph(tools: Tools, options: Options): Graph
       }
       local each = heads * kernels.spans(capacity) * (dimensions + 4)
       local spans = plan(`{name} spans`, positions * each, each)
+      -- A run of several positions attends a block of them at a time, where its room holds whole blocks.
+      local blocked = if positions > 1 and positions % AttendBlock == 0 then table.clone(spec) else nil
+      if blocked then
+        blocked.block = AttendBlock
+      end
+
       add(
         `{name} attend`,
-        kernels.attend(spec),
+        kernels.attend(blocked or spec),
         true,
         { query = asked, keys = keys, values = answers, spans = spans },
-        step
+        step,
+        if blocked then kernels.attend(spec) else nil
       )
       plan(name, positions * heads * dimensions, heads * dimensions)
       add(`{name} gather`, kernels.gather(spec), true, { spans = spans, output = name }, step)

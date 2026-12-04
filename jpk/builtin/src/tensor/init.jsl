@@ -433,7 +433,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `store` | `columns` | `input` | `cache` | first position |
 | `subgroups` | | | `places` | |
 | `remember` | `heads`, `dimensions`, `halves`, `turned` | `key`, `value`, `turns` | `keys`, `values` | first position |
-| `attend` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys`, `values` | `spans` | first position |
+| `attend` | `heads`, `sharing`, `dimensions`, `capacity`, `block` | `query`, `keys`, `values` | `spans` | first position |
 | `gather` | `heads`, `sharing`, `dimensions`, `capacity`, `subgroup` | `spans` | `output` | first position |
 | `topChunks` | `total`, `count` | `input` | `found` | |
 | `topMerge` | `lists`, `count` | `found` | `best` | |
@@ -461,7 +461,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - Attention is `rotate` for the queries, `remember`, `attend`, and `gather`. A position sees
   itself and those before it. `attend` takes the cache 16 rows a workgroup, and writes what each
   span gives each head to `spans`, which holds `tensor.kernels.spans(capacity)` × (`dimensions` + 4)
-  numbers a head a position; `gather` puts each head's spans together.
+  numbers a head a position; `gather` puts each head's spans together. A workgroup takes `block`
+  positions at once, 1 unless the spec says, and reads each span's keys once for them; a run is then
+  a whole number of blocks, and a graph uses four where its runs are.
 - `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, the
   largest first, the first of equals first, and at most 512 of them. `tensor.kernels.topCandidates` is how many `found` holds.
   `tensor.kernels.topRounds(total, count)` gives the `lists` of each `topMerge` in turn, each reading
