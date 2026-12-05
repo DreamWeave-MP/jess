@@ -319,6 +319,7 @@ function tensor.engine(device: GpuDevice): Engine
   }
 end
 
+-- Unstable: see the Kernels section below.
 tensor.kernels = kernels
 tensor.formats = formats
 
@@ -416,6 +417,15 @@ what a row's invocations found with fewer barriers.
 nothing.
 
 ## Kernels
+
+> **Unstable, on purpose.** `tensor.kernels`, every spec it takes, and the types `Kernel`, `Step`,
+> `Attention`, `Joined`, and `HalvesSpec` are the machinery graphs are built from, exposed so that
+> you can build your own. They are not a promise. A spec's fields, a kernel's bindings and keys,
+> and what the tuning functions (`widestHalves`, `flashesHalves`, `multipliesHalves`, `joins`, and
+> the rest) answer change between releases without notice, as the numbers they were measured by
+> do. A kernel refuses a spec it can't run; one it runs may still be slow, round badly, or make
+> NaNs where a graph wouldn't have asked for it. Graphs are the stable surface. If you use these
+> directly, pin the Jess you built against, and debug it yourself.
 
 `tensor.kernels` holds them. Each takes a spec and binds buffers by name. One that takes `at`
 has four whole numbers a run can change without a pipeline or a bind group being made.
