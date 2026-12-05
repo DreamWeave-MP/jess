@@ -643,6 +643,106 @@ suite.describe('matrices', function()
     end
   end)
 
+  -- A layer as a model makes it, a run of several by the device's matrices with half sums and
+  -- sixteen positions of attention at a time, against the same ids one at a time, which floats
+  -- multiply and `gpu.jsl` checks exactly. This drives every pass a run of several makes by
+  -- matrices through a graph at once. Turing drivers have miscompiled cooperative matrix attention
+  -- before: run this on one after a driver update.
+  suite.it('run a layer as a run of one does, within what halves round', function()
+    local columns, hidden, heads, sharing, dimensions = 256, 512, 8, 2, 32
+    --- Small q4_K weights, so that no sum of halves comes near 65504.
+    local function matrix(rows: number, width: number): buffer
+      local bytes = weights('q4_K', rows, width)
+      for base = 0, buffer.len(bytes) - 144, 144 do
+        buffer.writeu16(bytes, base, math.random(0, 0x1800))
+        buffer.writeu16(bytes, base + 2, math.random(0, 0x1800))
+      end
+
+      return bytes
+    end
+
+    local function ones(count: number): buffer
+      local bytes = buffer.create(count * 4)
+      for index = 0, count - 1 do
+        buffer.writef32(bytes, index * 4, 0.5 + math.random() / 2)
+      end
+
+      return bytes
+    end
+
+    local given: { [string]: { bytes: buffer, format: string, shape: { number } } } = {
+      embedding = { bytes = embeddings(1), format = 'f32', shape = { Indices, columns } },
+      attentionNorm = { bytes = ones(columns), format = 'f32', shape = { columns } },
+      hiddenNorm = { bytes = ones(columns), format = 'f32', shape = { columns } },
+      query = { bytes = matrix(columns, columns), format = 'q4_K', shape = { columns, columns } },
+      key = { bytes = matrix(columns // sharing, columns), format = 'q4_K', shape = { columns // sharing, columns } },
+      value = { bytes = matrix(columns // sharing, columns), format = 'q4_K', shape = { columns // sharing, columns } },
+      output = { bytes = matrix(columns, columns), format = 'q4_K', shape = { columns, columns } },
+      gate = { bytes = matrix(hidden, columns), format = 'q4_K', shape = { hidden, columns } },
+      up = { bytes = matrix(hidden, columns), format = 'q4_K', shape = { hidden, columns } },
+      down = { bytes = matrix(columns, hidden), format = 'q4_K', shape = { columns, hidden } },
+    }
+
+    local function layer(): tensor.Model
+      local held: { [string]: tensor.Tensor } = {}
+      for name, part in given do
+        local made = device:buffer(buffer.len(part.bytes), 'storage')
+        made:write(0, part.bytes)
+        held[name] = tensor.view(made, 0, part.format, part.shape)
+      end
+
+      local graph = engine:graph { positions = 64, capacity = 128, halfSums = true }
+      local state = graph:lookup('embedding', held.embedding)
+      local normal = graph:norm('attention norm', state, held.attentionNorm, 1e-5)
+      local seen = graph:attention(
+        'attention',
+        graph:multiply('query', normal, held.query),
+        graph:multiply('key', normal, held.key),
+        graph:multiply('value', normal, held.value),
+        { heads = heads, sharing = sharing, dimensions = dimensions, base = 10000 }
+      )
+      state = graph:multiply('attended', seen, held.output, state)
+      local inner = graph:norm('hidden norm', state, held.hiddenNorm, 1e-5)
+      local gate, up = graph:multiply('gate', inner, held.gate), graph:multiply('up', inner, held.up)
+      local product = graph:chain('hidden', { gate, up }, { { 'silu' }, { 'multiply', 2 } })
+      graph:keep(graph:multiply('down', product, held.down, state))
+      return graph:compile()
+    end
+
+    local fast, exact = layer(), layer()
+    -- Two runs, so that the second attends over what the first left in the cache.
+    local position = 0
+    for _, count in { 64, 32 } do
+      local indices: { number } = {}
+      for index = 1, count do
+        indices[index] = math.random(0, Indices - 1)
+      end
+
+      fast:run(indices, position)
+      local found = fast:read 'down'
+      local largest, apart = 0, 0
+      for index, id in indices do
+        exact:run({ id }, position + index - 1)
+        local wanted = exact:read 'down'
+        for column = 0, columns - 1 do
+          local value = buffer.readf32(found, ((index - 1) * columns + column) * 4)
+          local expected = buffer.readf32(wanted, column * 4)
+          largest = math.max(largest, math.abs(expected))
+          apart = math.max(apart, if value == value then math.abs(value - expected) else math.huge)
+        end
+      end
+
+      -- What it is checked against is a number, so that it is a check at all; half sums round at
+      -- every addition, about 2^-11 of what they hold each time.
+      expect(largest < math.huge).toBe(true)
+      if not (apart <= largest / 64) then
+        error(`{count} positions from {position}: {apart} apart, of values up to {largest}`)
+      end
+
+      position += count
+    end
+  end)
+
   suite.it('give no number for what halves don\'t hold', function()
     for _, case in { { 65504, true }, { 65519, true }, { 65536, false }, { -70000, false }, { math.huge, false } } do
       local largest, fits = case[1] :: number, case[2] :: boolean
