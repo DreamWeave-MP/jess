@@ -349,6 +349,25 @@ local Splits = { 4, 2 }
 --- the room floats do.
 local WideHalves = 256
 
+--- Where each matrix of a pass that multiplies several binds its weights and results, and where in
+--- `at` its first word is: the same for a run of one, `multiplies`, and of several, `multiplyHalves`
+--- with `joined`, so that a graph joins both alike.
+local Joining: { { weights: string, output: string, word: (at: ShaderExpr) -> ShaderExpr } } = {
+  { weights = 'weights', output = 'output', word = function(at) return at.x end },
+  { weights = 'weights2', output = 'output2', word = function(at) return at.z end },
+  { weights = 'weights3', output = 'output3', word = function(at) return at.w end },
+}
+
+--- What the `number`th matrix of a pass that multiplies several binds its weights and results to.
+function kernels.joining(number: number): { weights: string, output: string }
+  local names = Joining[number]
+  if not names then
+    error(`@jess/tensor: a pass multiplies at most {#Joining} matrices, not {number}`)
+  end
+
+  return { weights = names.weights, output = names.output }
+end
+
 --- What `multiplyHalves` multiplies: see it.
 export type HalvesSpec = {
   format: string,
@@ -391,7 +410,7 @@ function kernels.multipliesHalves(spec: {
 }): boolean
   local split = spec.split or 1
   local joined = spec.joined or {}
-  if #joined > 2 or (#joined > 0 and spec.added) then
+  if #joined >= #Joining or (#joined > 0 and spec.added) then
     return false
   end
 
@@ -474,32 +493,30 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
   end
 
   -- What each matrix is, where its weights and results are bound, and where its first word is.
-  local words: { (at: ShaderExpr) -> ShaderExpr } = {
-    function(at) return at.x end,
-    function(at) return at.z end,
-    function(at) return at.w end,
-  }
-
   local matrices: { HalvesMatrix } = {
     {
       format = formats.of(spec.format),
       rows = spec.rows,
       total = spec.total,
-      weights = 'weights',
-      output = 'output',
-      word = words[1],
+      weights = Joining[1].weights,
+      output = Joining[1].output,
+      word = Joining[1].word,
     },
   }
 
   local rows, named = spec.rows, ''
   for number, joined in spec.joined or {} do
-    local weights, output = `weights{number + 1}`, `output{number + 1}`
-    reads[weights], writes[output] = shader.uint, shader.float
+    local names = Joining[number + 1]
+    reads[names.weights], writes[names.output] = shader.uint, shader.float
     local format = formats.of(joined.format)
-    table.insert(
-      matrices,
-      { format = format, rows = joined.rows, total = joined.rows, weights = weights, output = output, word = words[number + 1] }
-    )
+    table.insert(matrices, {
+      format = format,
+      rows = joined.rows,
+      total = joined.rows,
+      weights = names.weights,
+      output = names.output,
+      word = names.word,
+    })
     rows += joined.rows
     named ..= ` and {format.name} {joined.rows}`
   end
@@ -1038,8 +1055,6 @@ end
 
 local function atX(frame: Frame): ShaderExpr return frame.at.x end
 local function atY(frame: Frame): ShaderExpr return frame.at.y end
-local function atZ(frame: Frame): ShaderExpr return frame.at.z end
-local function atW(frame: Frame): ShaderExpr return frame.at.w end
 local function none(): ShaderExpr return uint(0) end
 
 --- `multiplyRows` as a kernel of its own, for one matrix.
@@ -1085,20 +1100,10 @@ end
 --- One of the matrices `kernels.multiplies` multiplies: whole, `rows` of the pass's `columns`.
 export type Joined = { format: string, rows: number, phase: number }
 
---- The most matrices `kernels.multiplies` multiplies.
-local MostJoined = 3
-
---- What each of `kernels.multiplies`' parts binds, and where in `at` its first word is.
-local JoinedNames = {
-  { weights = 'weights', output = 'output', word = atX },
-  { weights = 'weights2', output = 'output2', word = atZ },
-  { weights = 'weights3', output = 'output3', word = atW },
-}
-
 --- The layouts of `parts`, each in a pass that multiplies them all. Nil where they differ in the
---- size of their workgroups, or there are more parts than `MostJoined`.
+--- size of their workgroups, or there are more parts than `Joining` has room for.
 local function joinedLayouts(parts: { Joined }, columns: number): { EachLayout }?
-  if #parts > MostJoined then
+  if #parts > #Joining then
     return nil
   end
 
@@ -1123,7 +1128,7 @@ function kernels.joins(spec: { parts: { Joined }, columns: number }): boolean
   return joinedLayouts(spec.parts, spec.columns) ~= nil
 end
 
---- Up to `MostJoined` matrices times one position's row in one pass, each as `multiply` would for a
+--- Up to three matrices times one position's row in one pass, each as `multiply` would for a
 --- run of one, so that the device needn't finish one before it starts the next. Part 1 binds
 --- `weights` and `output`, its first word at `at.x`; part 2 `weights2` and `output2` at `at.z`; and
 --- part 3 `weights3` and `output3` at `at.w`. `kernels.joins` says whether they can be.
@@ -1141,7 +1146,7 @@ function kernels.multiplies(spec: { parts: { Joined }, columns: number, packed: 
   local groups = 0
   for number, joined in parts do
     positive('multiplies', { rows = joined.rows, columns = columns })
-    local names = JoinedNames[number]
+    local names = Joining[number]
     reads[names.weights], writes[names.output] = shader.uint, shader.float
     made[number] = {
       format = formats.of(joined.format),
@@ -1154,7 +1159,7 @@ function kernels.multiplies(spec: { parts: { Joined }, columns: number, packed: 
       subgroup = spec.subgroup,
       weights = names.weights,
       output = names.output,
-      word = names.word,
+      word = function(frame) return names.word(frame.at) end,
       first = none,
     }
     named[number] = `{joined.format} {joined.rows} +{joined.phase} each {layouts[number].count} of {layouts[number].lanes}`

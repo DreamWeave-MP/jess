@@ -414,9 +414,10 @@ local function graph(tools: Tools, options: Options): Graph
         local number, leader = #parts, last.leader
         local words = table.clone(last.words)
         words[number] = word
-        leader.bindings[`weights{number}`] = pass.bindings.weights
-        leader.bindings[`output{number}`] = pass.bindings.output
-        leader.writes[`output{number}`] = true
+        local names = kernels.joining(number)
+        leader.bindings[names.weights] = pass.bindings.weights
+        leader.bindings[names.output] = pass.bindings.output
+        leader.writes[names.output] = true
         leader.at = place(words[1], 0, words[2], words[3])
         leader.single = kernels.multiplies(spec)
         pass.joined = true
