@@ -32,6 +32,9 @@ export type Options = {
   --- faster, by a device's own matrices: they round to 11 bits at every product, and past 65504 are an
   --- infinity.
   halfSums: boolean?,
+  --- Whether attention keeps its keys and values as halves where the device unpacks them: half the
+  --- memory and half the reading, each rounded to 11 bits, and one past 65504 a NaN.
+  halfCache: boolean?,
   --- The most the graph may ask for: 4096 nodes, 16384 passes, and 4 GiB by default.
   limits: Limits?,
 }
@@ -711,8 +714,13 @@ local function graph(tools: Tools, options: Options): Graph
         )
       end
 
-      local keys = plan(`{name} keys`, capacity * held, capacity * held, true)
-      local answers = plan(`{name} values`, capacity * held, capacity * held, true)
+      -- Halves of whole fours, which a head turned by halves keeps in one half of it.
+      local halfCache = options.halfCache == true
+        and device.packedHalves
+        and (not halves or dimensions % 8 == 0)
+      local words = if halfCache then capacity * held // 2 else capacity * held
+      local keys = plan(`{name} keys`, words, words, true)
+      local answers = plan(`{name} values`, words, words, true)
       caches[keys], caches[answers] = true, true
       -- The keys are turned as they are stored, beside the values.
       local remembering: { [string]: Binding } = { key = key.name, value = value.name, keys = keys, values = answers }
@@ -725,6 +733,7 @@ local function graph(tools: Tools, options: Options): Graph
         dimensions = dimensions,
         halves = halves,
         turned = angles ~= nil,
+        halfCache = halfCache,
       }
 
       add(`{name} store`, remember, true, remembering, step)
@@ -734,6 +743,7 @@ local function graph(tools: Tools, options: Options): Graph
         dimensions = dimensions,
         capacity = capacity,
         subgroup = tools.subgroup,
+        halfCache = halfCache,
       }
       local each = heads * kernels.spans(capacity) * (dimensions + 4)
       local spans = plan(`{name} spans`, positions * each, each)

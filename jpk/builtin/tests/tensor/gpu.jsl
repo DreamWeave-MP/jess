@@ -19,6 +19,9 @@ end)
 
 
 local Unit = 2 ^ -23
+-- A half holds 11 bits, which a device may round either way, and what is too small for one is off by
+-- up to 2^-24.
+local Half, Least = 2 ^ -10, 2 ^ -24
 
 local device = jess.gpu.device()
 local engine = tensor.engine(device)
@@ -656,39 +659,79 @@ suite.describe('@jess/tensor on a GPU', function()
 
   for _, halves in { false, true } do
     suite.it(`stores keys and values, turning the keys {if halves then 'by halves' else 'by neighbors'}`, function()
-      for _, turned in { false, true } do
-        for _, dimensions in { 2, 6, 64 } do
-          local heads, first, positions, base = 3, 5, 4, 10000
-          local key, value = random(heads * dimensions * positions, 1), random(heads * dimensions * positions, 1)
-          -- Rows before and after those it stores keep what they held.
-          local rows = (first + positions + 2) * heads * dimensions
-          local keys, values = held(table.create(rows, 7)), held(table.create(rows, 7))
-          local kernel = tensor.kernels.remember {
-            heads = heads,
-            dimensions = dimensions,
-            halves = halves,
-            turned = turned,
-          }
+      -- A cache of halves holds what `halves` would make of each number, two to a word.
+      local function cache(rows: number, halfCache: boolean): tensor.Tensor
+        if not halfCache then
+          return held(table.create(rows, 7))
+        end
 
-          local bindings: { [string]: tensor.Bindable } = { key = held(key), value = held(value), keys = keys, values = values }
-          if turned then
-            bindings.turns = loaded(tensor.turns(first + positions + 2, dimensions, base))
+        local made = arena:tensor('u32', { rows // 2 })
+        local sevens = buffer.create(rows * 2)
+        for index = 0, rows - 1 do
+          buffer.writeu16(sevens, index * 2, 0x4700)
+        end
+
+        made.buffer:write(made.offset, sevens)
+        return made
+      end
+
+      local function readCache(from: tensor.Tensor, rows: number, halfCache: boolean): { number }
+        if not halfCache then
+          return read(from, rows)
+        end
+
+        local bytes = from.buffer:read(from.offset, rows * 2)
+        local values = table.create(rows, 0)
+        for index = 1, rows do
+          values[index] = oracle.element('f16', bytes, 0, index - 1)
+        end
+
+        return values
+      end
+
+      for _, halfCache in { false, true } do
+        for _, turned in { false, true } do
+          for _, dimensions in if halfCache then { 8, 64 } else { 2, 6, 64 } do
+            local heads, first, positions, base = 3, 5, 4, 10000
+            local key, value = random(heads * dimensions * positions, 1), random(heads * dimensions * positions, 1)
+            -- Rows before and after those it stores keep what they held.
+            local rows = (first + positions + 2) * heads * dimensions
+            local keys, values = cache(rows, halfCache), cache(rows, halfCache)
+            local kernel = tensor.kernels.remember {
+              heads = heads,
+              dimensions = dimensions,
+              halves = halves,
+              turned = turned,
+              halfCache = halfCache,
+            }
+
+            local bindings: { [string]: tensor.Bindable } = { key = held(key), value = held(value), keys = keys, values = values }
+            if turned then
+              bindings.turns = loaded(tensor.turns(first + positions + 2, dimensions, base))
+            end
+
+            local bound = engine:bind(kernel, bindings)
+            bound:at { first }
+            bound:run(positions)
+            local expectedKeys, expectedValues = table.create(rows, 7), table.create(rows, 7)
+            for row = 0, heads * positions - 1 do
+              local values = table.move(key, row * dimensions + 1, (row + 1) * dimensions, 1, {})
+              local stored = if turned then oracle.rotate(values, first + row // heads, base, halves) else values
+              local start = (first * heads + row) * dimensions
+              table.move(stored, 1, dimensions, start + 1, expectedKeys)
+              table.move(value, row * dimensions + 1, (row + 1) * dimensions, start + 1, expectedValues)
+            end
+
+            local function allowed(expected: { number }, off: number): (index: number) -> number
+              return function(index)
+                local rounding = if halfCache then math.abs(expected[index]) * Half + Least else 0
+                return off + rounding
+              end
+            end
+
+            within(`{kernel.key} keys`, readCache(keys, rows, halfCache), expectedKeys, allowed(expectedKeys, 8 * Unit))
+            within(`{kernel.key} values`, readCache(values, rows, halfCache), expectedValues, allowed(expectedValues, 0))
           end
-
-          local bound = engine:bind(kernel, bindings)
-          bound:at { first }
-          bound:run(positions)
-          local expectedKeys, expectedValues = table.create(rows, 7), table.create(rows, 7)
-          for row = 0, heads * positions - 1 do
-            local values = table.move(key, row * dimensions + 1, (row + 1) * dimensions, 1, {})
-            local stored = if turned then oracle.rotate(values, first + row // heads, base, halves) else values
-            local start = (first * heads + row) * dimensions
-            table.move(stored, 1, dimensions, start + 1, expectedKeys)
-            table.move(value, row * dimensions + 1, (row + 1) * dimensions, start + 1, expectedValues)
-          end
-
-          within(`{kernel.key} keys`, read(keys, rows), expectedKeys, function() return 8 * Unit end)
-          expect(read(values, rows)).toEqual(expectedValues)
         end
       end
     end)
@@ -696,17 +739,25 @@ suite.describe('@jess/tensor on a GPU', function()
 
   -- Runs of heads 32 long go over every span in one pass, after a run of one, so it starts past the
   -- first row: 16 positions at once, which fill a workgroup twice over, then 4, which fill half.
-  for _, case in { { 8, { 1, 3, 1, 60, 5 } }, { 32, { 1, 16, 48 } } } do
-    local dimensions, runs = case[1] :: number, case[2] :: { number }
+  -- With `halfCache`, `remember` stores halves, and attention reads them: what it is checked against
+  -- is what the cache holds, read back, as a device may round a half either way.
+  for _, case in { { 8, { 1, 3, 1, 60, 5 }, false }, { 32, { 1, 16, 48 }, false }, { 8, { 1, 3, 1, 60, 5 }, true }, { 32, { 1, 16, 48 }, true } } do
+    local dimensions, runs, halfCache = case[1] :: number, case[2] :: { number }, case[3] :: boolean
     local flashing = dimensions == 32
-    suite.it(`attends over a cache it fills, one position or many at a time{if flashing then ', in one pass' else ''}`, function()
+    local named = `{if flashing then ', in one pass' else ''}{if halfCache then ', of halves' else ''}`
+    suite.it(`attends over a cache it fills, one position or many at a time{named}`, function()
       local heads, sharing, capacity = 4, 2, 70
-      local shape: tensor.Attention = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
-      local subgrouped: tensor.Attention =
-        { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity, subgroup = engine.subgroup }
+      local shape: tensor.Attention =
+        { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity, halfCache = halfCache }
+      local subgrouped = table.clone(shape)
+      subgrouped.subgroup = engine.subgroup
       local shared = heads // sharing
       local rowsHeld = capacity * shared * dimensions
-      local keys, values = held(nil, rowsHeld), held(nil, rowsHeld)
+      local function cache(): tensor.Tensor
+        return if halfCache then arena:tensor('u32', { rowsHeld // 2 }) else held(nil, rowsHeld)
+      end
+
+      local keys, values = cache(), cache()
       local rows: { { number } }, answers: { { number } } = {}, {}
       local position = 0
       for _, positions in runs do
@@ -718,11 +769,28 @@ suite.describe('@jess/tensor on a GPU', function()
           table.insert(answers, table.move(value, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
         end
 
-        local store = tensor.kernels.store({ columns = shared * dimensions })
-        for _, pair in { { held(key), keys }, { held(value), values } } do
-          local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
+        if halfCache then
+          local remember = tensor.kernels.remember { heads = shared, dimensions = dimensions, turned = false, halfCache = true }
+          local bound = engine:bind(remember, { key = held(key), value = held(value), keys = keys, values = values })
           bound:at { position }
           bound:run(positions)
+          local storedKeys = keys.buffer:read(keys.offset, rowsHeld * 2)
+          local storedValues = values.buffer:read(values.offset, rowsHeld * 2)
+          for row = position * shared, (position + positions) * shared - 1 do
+            for index = 1, dimensions do
+              local at = row * dimensions + index - 1
+              rows[row + 1][index] = oracle.element('f16', storedKeys, 0, at)
+              answers[row + 1][index] = oracle.element('f16', storedValues, 0, at)
+            end
+          end
+
+        else
+          local store = tensor.kernels.store({ columns = shared * dimensions })
+          for _, pair in { { held(key), keys }, { held(value), values } } do
+            local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
+            bound:at { position }
+            bound:run(positions)
+          end
         end
 
         local spans = held(nil, positions * heads * tensor.kernels.spans(capacity) * (dimensions + 4))

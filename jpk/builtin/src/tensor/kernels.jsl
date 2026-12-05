@@ -35,6 +35,8 @@ export type Attention = {
   capacity: number,
   subgroup: number?,
   block: number?,
+  --- Its keys and values are halves, four to two words, as `remember` writes them with `halfCache`.
+  halfCache: boolean?,
 }
 
 type Frame = {
@@ -271,6 +273,23 @@ local function writeHalves(output: ShaderExpr, place: ShaderExpr, value: ShaderE
 
   shader.write(output, place * uint(2), pack(value.xy))
   shader.write(output, place * uint(2) + uint(1), pack(value.zw))
+end
+
+--- What a cache of keys or values is bound as: floats four at a time, or with `halfCache` words, two
+--- for every four halves.
+local function cacheType(halfCache: boolean?): ShaderType
+  return if halfCache then shader.uint else shader.vec4
+end
+
+--- The four numbers from `index` times four of a cache bound as `cacheType` says.
+local function cached(cache: ShaderExpr, index: ShaderExpr, halfCache: boolean?): ShaderExpr
+  if not halfCache then
+    return cache[index]
+  end
+
+  local low = shader.unpack2x16float(cache[index * uint(2)])
+  local high = shader.unpack2x16float(cache[index * uint(2) + uint(1)])
+  return shader.vec4(low.x, low.y, high.x, high.y)
 end
 
 --- What `chain` or `norm` writes: `output`, `halves` beside it, or only `halves`, of rows of whole
@@ -1772,14 +1791,75 @@ end
 
 --- Puts rows of `key` and `value`, from row `at.y`, into the caches `keys` and `values`, from row
 --- `at.x`: `heads` heads of `dimensions` a row. With `turned` each key's pairs are turned first, as
---- `rotate` turns them, by the angles of the position it is stored at.
-function kernels.remember(spec: { heads: number, dimensions: number, halves: boolean?, turned: boolean }): Kernel
+--- `rotate` turns them, by the angles of the position it is stored at. With `halfCache` it writes
+--- them as halves, as `halves` would, four numbers to two words, an invocation each four.
+function kernels.remember(spec: {
+  heads: number,
+  dimensions: number,
+  halves: boolean?,
+  turned: boolean,
+  halfCache: boolean?,
+}): Kernel
   local heads, dimensions = spec.heads, spec.dimensions
   positive('remember', { heads = heads, ['half of its dimensions'] = dimensions / 2 })
   local pairs, halves, turned = dimensions // 2, spec.halves == true, spec.turned
   local reads: { [string]: ShaderType } = { key = shader.float, value = shader.float }
   if turned then
     reads.turns = shader.float
+  end
+
+  if spec.halfCache then
+    -- Four numbers of a head turned by halves are all in one half of it.
+    if dimensions % 4 ~= 0 or (halves and pairs % 4 ~= 0) then
+      error(`@jess/tensor: remember writes halves of whole fours, not {dimensions} dimensions turned so`)
+    end
+
+    local fours = dimensions // 4
+    return compute(
+      `remember {heads}x{dimensions} {halves} {turned} half cache`,
+      { WorkgroupSize },
+      true,
+      reads,
+      { keys = shader.uint, values = shader.uint },
+      function(frame)
+        local key, value = frame.pass.key, frame.pass.value
+        shader.when(shader.less(frame.id.x, uint(heads * fours)), function()
+          local head, four = frame.id.x / uint(fours), frame.id.x % uint(fours)
+          local from = (frame.at.y + frame.id.y) * uint(heads * dimensions) + head * uint(dimensions)
+          local to = (frame.at.x + frame.id.y) * uint(heads * fours) + frame.id.x
+          local turnedKeys: { ShaderExpr } = {}
+          for offset = 0, 3 do
+            local within = four * uint(4) + uint(offset)
+            local number = key[from + within]
+            if not turned then
+              turnedKeys[offset + 1] = number
+              continue
+            end
+
+            -- Its partner, the pair they make, and whether it is the first of the pair: the
+            -- neighbour by `offset`, or the number half a head away.
+            local leading: ShaderExpr | boolean = offset % 2 == 0
+            local partner = if leading then within + uint(1) else within - uint(1)
+            local pair = within / uint(2)
+            if halves then
+              leading = shader.less(within, uint(pairs))
+              partner = shader.select(leading, within + uint(pairs), within - uint(pairs))
+              pair = within % uint(pairs)
+            end
+
+            local turn = (frame.at.x + frame.id.y) * uint(dimensions) + pair * uint(2)
+            local cosine, sine = frame.pass.turns[turn], frame.pass.turns[turn + uint(1)]
+            local sign = shader.select(leading, -1, 1)
+            turnedKeys[offset + 1] = number * cosine + key[from + partner] * sine * sign
+          end
+
+          writeHalves(frame.pass.keys, to, shader.vec4(table.unpack(turnedKeys)))
+          local start = from + four * uint(4)
+          writeHalves(frame.pass.values, to, shader.vec4(value[start], value[start + uint(1)], value[start + uint(2)], value[start + uint(3)]))
+        end)
+      end,
+      function(positions) return { groups(heads * fours), positions } end
+    )
   end
 
   return compute(
@@ -1862,10 +1942,10 @@ function kernels.attend(spec: Attention): Kernel
   local entries = Span * askers
   local size = math.clamp(entries, WorkgroupSize, Wide)
   return compute(
-    `attend {heads}/{sharing}x{dimensions} of {capacity} by {block}`,
+    `attend {heads}/{sharing}x{dimensions} of {capacity} by {block}{if spec.halfCache then ' half cache' else ''}`,
     { size },
     true,
-    { query = shader.vec4, keys = shader.vec4, values = shader.vec4 },
+    { query = shader.vec4, keys = cacheType(spec.halfCache), values = cacheType(spec.halfCache) },
     { spans = shader.vec4 },
     function(frame)
       local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
@@ -1929,7 +2009,7 @@ function kernels.attend(spec: Attention): Kernel
           local function load()
             local row, part = item / uint(width), item % uint(width)
             local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
-            shader.write(tile, row * uint(stride) + part, keys[key + part])
+            shader.write(tile, row * uint(stride) + part, cached(keys, key + part, spec.halfCache))
           end
 
           if Span * width % size == 0 then
@@ -1983,7 +2063,7 @@ function kernels.attend(spec: Attention): Kernel
             local mixed: ShaderExpr? = nil
             for offset = 0, Span - 1 do
               local row = shader.min(start + uint(offset), count - uint(1))
-              local value = values[(row * uint(keyHeads) + keyHead) * uint(width) + part]
+              local value = cached(values, (row * uint(keyHeads) + keyHead) * uint(width) + part, spec.halfCache)
               local weighed = value * chances[asker * uint(Span) + uint(offset)]
               mixed = if mixed then mixed + weighed else weighed
             end
@@ -2108,10 +2188,10 @@ function kernels.flash(spec: Attention): Kernel
   -- neighbouring parts, so the span's values are read once by each part's invocations.
   local kept, lanes = math.ceil(askers * width / Flashing), Flashing // width
   return compute(
-    `flash {heads}/{sharing}x{dimensions} of {capacity} by {block}`,
+    `flash {heads}/{sharing}x{dimensions} of {capacity} by {block}{if spec.halfCache then ' half cache' else ''}`,
     { Flashing },
     true,
-    { query = shader.vec4, keys = shader.vec4, values = shader.vec4 },
+    { query = shader.vec4, keys = cacheType(spec.halfCache), values = cacheType(spec.halfCache) },
     { output = shader.vec4 },
     function(frame)
       local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
@@ -2169,7 +2249,7 @@ function kernels.flash(spec: Attention): Kernel
           local function load()
             local row, at = item / uint(width), item % uint(width)
             local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
-            shader.write(tile, row * uint(stride) + at, keys[key + at])
+            shader.write(tile, row * uint(stride) + at, cached(keys, key + at, spec.halfCache))
           end
 
           if Span * width % Flashing == 0 then
@@ -2230,7 +2310,7 @@ function kernels.flash(spec: Attention): Kernel
         local rows: { ShaderExpr } = {}
         for offset = 0, Span - 1 do
           local row = shader.min(start + uint(offset), count - uint(1))
-          rows[offset + 1] = values[(row * uint(keyHeads) + keyHead) * uint(width) + part]
+          rows[offset + 1] = cached(values, (row * uint(keyHeads) + keyHead) * uint(width) + part, spec.halfCache)
         end
 
         keeping(function(held, asker)
@@ -2293,10 +2373,10 @@ function kernels.flashHalves(spec: Attention): Kernel
   local stride, size = dimensions + 8, sharing * 32
   local scale = 1 / math.sqrt(dimensions)
   return compute(
-    `flash halves {heads}/{sharing}x{dimensions} of {capacity}`,
+    `flash halves {heads}/{sharing}x{dimensions} of {capacity}{if spec.halfCache then ' half cache' else ''}`,
     { size },
     true,
-    { query = shader.float, keys = shader.vec4, values = shader.vec4 },
+    { query = shader.float, keys = cacheType(spec.halfCache), values = cacheType(spec.halfCache) },
     { output = shader.float },
     function(frame)
       local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
@@ -2338,7 +2418,7 @@ function kernels.flashHalves(spec: Attention): Kernel
           local item = round * uint(size) + index
           local function one()
             local at = shader.min(start + item / uint(fours), count - uint(1))
-            put(item, from[(at * uint(keyHeads) + keyHead) * uint(fours) + item % uint(fours)])
+            put(item, cached(from, (at * uint(keyHeads) + keyHead) * uint(fours) + item % uint(fours), spec.halfCache))
           end
 
           if FlashRows * fours % size == 0 then

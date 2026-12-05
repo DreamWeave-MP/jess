@@ -332,19 +332,25 @@ suite.describe('matrices', function()
   -- Queries, keys, and values in 512ths up to 2 are exact halves, so what is rounded is each
   -- chance, to a half, and an answer is off by that much of the largest value, and a float's
   -- rounding of the sums. A run of one only fills the cache, so the next starts past its first row.
-  for _, case in { { 4, 2, 32, { 1, 16, 48 } }, { 8, 4, 128, { 32, 1, 16 } } } do
+  -- With `halfCache` the cache holds the halves this would have rounded the keys and values to anyway.
+  local cases = { { 4, 2, 32, { 1, 16, 48 }, false }, { 8, 4, 128, { 32, 1, 16 }, false }, { 4, 2, 32, { 1, 16, 48 }, true } }
+  for _, case in cases do
     local heads, sharing, dimensions = case[1] :: number, case[2] :: number, case[3] :: number
-    suite.it(`attend sixteen positions at a time, {sharing} heads of {dimensions} a key head`, function()
+    local halfCache = case[5] :: boolean
+    local named = if halfCache then ', from a cache of halves' else ''
+    suite.it(`attend sixteen positions at a time, {sharing} heads of {dimensions} a key head{named}`, function()
       if not splitting then
         return
       end
 
       local capacity = 70
-      local spec: tensor.Attention = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
+      local spec: tensor.Attention =
+        { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity, halfCache = halfCache }
       expect(tensor.kernels.flashesHalves(spec)).toBe(true)
       local shared = heads // sharing
-      local keys = floats(table.create(capacity * shared * dimensions, 0))
-      local values = floats(table.create(capacity * shared * dimensions, 0))
+      -- Zero words hold zero halves.
+      local held = capacity * shared * dimensions // (if halfCache then 2 else 1)
+      local keys, values = floats(table.create(held, 0)), floats(table.create(held, 0))
       local rows: { { number } }, answers: { { number } } = {}, {}
       local position = 0
       local function random(count: number): { number }
@@ -364,11 +370,18 @@ suite.describe('matrices', function()
           table.insert(answers, table.move(value, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
         end
 
-        local store = tensor.kernels.store { columns = shared * dimensions }
-        for _, pair in { { floats(key), keys }, { floats(value), values } } do
-          local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
+        if halfCache then
+          local remember = tensor.kernels.remember { heads = shared, dimensions = dimensions, turned = false, halfCache = true }
+          local bound = engine:bind(remember, { key = floats(key), value = floats(value), keys = keys, values = values })
           bound:at { position }
           bound:run(positions)
+        else
+          local store = tensor.kernels.store { columns = shared * dimensions }
+          for _, pair in { { floats(key), keys }, { floats(value), values } } do
+            local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
+            bound:at { position }
+            bound:run(positions)
+          end
         end
 
         if positions == 1 then
@@ -643,11 +656,11 @@ suite.describe('matrices', function()
     end
   end)
 
-  -- A layer as a model makes it, a run of several by the device's matrices with half sums and
-  -- sixteen positions of attention at a time, against the same ids one at a time, which floats
-  -- multiply and `gpu.jsl` checks exactly. This drives every pass a run of several makes by
-  -- matrices through a graph at once. Turing drivers have miscompiled cooperative matrix attention
-  -- before: run this on one after a driver update.
+  -- A layer as a model makes it, a run of several by the device's matrices with half sums, sixteen
+  -- positions of attention at a time, and a cache of halves, against the same ids one at a time over
+  -- a cache of floats, which floats multiply and `gpu.jsl` checks exactly. This drives every pass a
+  -- run of several makes by matrices through a graph at once. Turing drivers have miscompiled
+  -- cooperative matrix attention before: run this on one after a driver update.
   suite.it('run a layer as a run of one does, within what halves round', function()
     local columns, hidden, heads, sharing, dimensions = 256, 512, 8, 2, 32
     --- Small q4_K weights, so that no sum of halves comes near 65504.
@@ -683,7 +696,7 @@ suite.describe('matrices', function()
       down = { bytes = matrix(columns, hidden), format = 'q4_K', shape = { columns, hidden } },
     }
 
-    local function layer(): tensor.Model
+    local function layer(halfCache: boolean): tensor.Model
       local held: { [string]: tensor.Tensor } = {}
       for name, part in given do
         local made = device:buffer(buffer.len(part.bytes), 'storage')
@@ -691,7 +704,7 @@ suite.describe('matrices', function()
         held[name] = tensor.view(made, 0, part.format, part.shape)
       end
 
-      local graph = engine:graph { positions = 64, capacity = 128, halfSums = true }
+      local graph = engine:graph { positions = 64, capacity = 128, halfSums = true, halfCache = halfCache }
       local state = graph:lookup('embedding', held.embedding)
       local normal = graph:norm('attention norm', state, held.attentionNorm, 1e-5)
       local seen = graph:attention(
@@ -709,7 +722,8 @@ suite.describe('matrices', function()
       return graph:compile()
     end
 
-    local fast, exact = layer(), layer()
+    -- What it is checked against keeps its cache as floats.
+    local fast, exact = layer(true), layer(false)
     -- Two runs, so that the second attends over what the first left in the cache.
     local position = 0
     for _, count in { 64, 32 } do
