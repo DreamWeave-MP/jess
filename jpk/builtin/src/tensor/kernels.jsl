@@ -2468,9 +2468,14 @@ local function most(kernel: string, count: number)
   end
 end
 
---- Whether `value` can be found at all: a NaN can't, nor what is under an entry of nothing.
+--- Whether `value` is a NaN, by its bits: a device may take a comparison for one that never holds.
+local function notNumber(value: ShaderExpr): ShaderExpr
+  return shader.greater(shader.bitAnd(shader.bitcastUint(value), uint(0x7fffffff)), uint(0x7f800000))
+end
+
+--- Whether `value` can be found at all: not what is under an entry of nothing.
 local function counted(value: ShaderExpr): ShaderExpr
-  return shader.greaterEqual(value, shader.float(Least))
+  return shader.logicalOr(notNumber(value), shader.greaterEqual(value, shader.float(Least)))
 end
 
 --- An entry of nothing: past every other.
@@ -2478,12 +2483,15 @@ local function nothing(): ShaderExpr
   return shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
 end
 
---- Sorts the entries `held` shares, an index and the bits of its value each, the largest first
---- and the first of equals first: a bitonic sort, which compares the same places whatever they
---- hold, so the workgroup takes each step together.
+--- Sorts the entries `held` shares, an index and the bits of its value each, NaNs first, then the
+--- largest, and the first of equals first: a bitonic sort, which compares the same places whatever
+--- they hold, so the workgroup takes each step together.
 local function sort(held: ShaderExpr, index: ShaderExpr)
   local function ahead(one: ShaderExpr, other: ShaderExpr): ShaderExpr
-    return before(shader.bitcastFloat(one.y), one.x, shader.bitcastFloat(other.y), other.x)
+    local value, beside = shader.bitcastFloat(one.y), shader.bitcastFloat(other.y)
+    local unnumbered, otherUnnumbered = notNumber(value), notNumber(beside)
+    local alike = shader.select(unnumbered, shader.less(one.x, other.x), before(value, one.x, beside, other.x))
+    return shader.select(shader.notEqual(unnumbered, otherUnnumbered), unnumbered, alike)
   end
 
   local size = 2

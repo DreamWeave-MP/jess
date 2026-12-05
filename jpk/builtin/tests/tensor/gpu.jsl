@@ -790,10 +790,11 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds no NaN, infinities in their order, and nothing where there is no more', function()
+  suite.it('finds NaNs first, infinities in their order, and nothing where there is no more', function()
     local least = -3.4e38
     local kinds = { 0 / 0, math.huge, -math.huge, least }
-    -- What is under the least there is room to find, and what is no number, isn't there.
+    -- What is under the least there is room to find isn't there; what is no number comes first, so
+    -- that whoever reads the best knows of it.
     local floor = exactly { least }[1]
     for _, total in { 1, 63, 1025, 4100 } do
       local input: { number } = {}
@@ -804,13 +805,21 @@ suite.describe('@jess/tensor on a GPU', function()
       input = exactly(input)
       local expected: { number } = {}
       for index, value in input do
-        if value >= floor then
+        if value ~= value or value >= floor then
           table.insert(expected, index - 1)
         end
       end
 
       table.sort(expected, function(left: number, right: number)
         local one, other = input[left + 1], input[right + 1]
+        if (one ~= one) ~= (other ~= other) then
+          return one ~= one
+        end
+
+        if one ~= one then
+          return left < right
+        end
+
         return one > other or (one == other and left < right)
       end)
 
