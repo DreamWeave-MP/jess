@@ -118,7 +118,7 @@ suite.describe('matrices', function()
 
   -- A q6_K block takes 105 halves, so a row of one starts in the middle of a word every other row.
   -- The fourth of a shape is how many subgroups split a workgroup where every subgroup is 32 wide,
-  -- and a fifth that its sums are halves, 256 positions a workgroup.
+  -- and a fifth that its sums are halves, as many positions a workgroup as the sixth, or 256.
   local splitting = device.limits.leastSubgroup == 32 and device.limits.mostSubgroup == 32
   local shapes = {
     { 'q4_K', 32, 256, 1 },
@@ -131,20 +131,22 @@ suite.describe('matrices', function()
     { 'q6_K', 256, 256, 4 },
     { 'q4_K', 128, 512, 4, true },
     { 'q6_K', 256, 256, 4, true },
+    { 'q4_K', 128, 512, 4, true, 128 },
   }
 
   for _, shape in shapes do
     local format, rows, columns = shape[1] :: string, shape[2] :: number, shape[3] :: number
     local split = if splitting then shape[4] :: number else 1
     local halfSums = shape[5] == true
-    local named = `{if split > 1 then ` split {split}` else ''}{if halfSums then ' half sums' else ''}`
+    local widest = if halfSums then (shape[6] or 256) :: number else nil
+    local named = `{if split > 1 then ` split {split}` else ''}{if halfSums then ` half sums by {widest}` else ''}`
     suite.it(`multiply {format} {rows}×{columns}{named}`, function()
       -- A matrix of 96 or 256 rows adds a value to what it writes, as a residual sum does.
       local adding = rows == 96 or rows == 256
       -- 80 positions are held 32 at a time where a matrix has few rows, so the last workgroup holds 16.
-      -- A split one holds a whole matrix a subgroup at least, and then 128 more, or 256 with half sums.
-      local counts = if halfSums
-        then { 16 * split, 16 * split + 256 }
+      -- A split one holds a whole matrix a subgroup at least, and then 128 more, or its widest.
+      local counts = if widest
+        then { 16 * split, 16 * split + widest }
         elseif split > 1 then { 16 * split, 16 * split + 128 }
         elseif columns == 256 then { 16, 80, 144 }
         else { 64 }
@@ -175,7 +177,7 @@ suite.describe('matrices', function()
             added = adding,
             split = split,
             halfSums = halfSums,
-            widest = if halfSums then 256 else nil,
+            widest = widest,
           }
 
           local halves = device:buffer(positions * columns * 2, 'storage')
@@ -703,6 +705,35 @@ suite.describe('matrices', function()
       }
       expect(tensor.kernels.multipliesHalves(spec)).toBe(case[4] :: boolean)
     end
+
+    -- Kept as halves, sums split four ways hold 256 positions, or 128 of rows longer than 4096.
+    for _, case in { { 128, 256, 256 }, { 128, 8192, 128 }, { 96, 256, nil }, { 128, 4096, 256 } } do
+      local spec: tensor.HalvesSpec = {
+        format = 'q4_K',
+        rows = case[1] :: number,
+        columns = case[2] :: number,
+        total = case[1] :: number,
+        phase = 0,
+        positions = 64,
+        packed = true,
+      }
+      expect(tensor.kernels.widestHalves(spec)).toBe(case[3])
+    end
+
+    -- However few workgroups that makes: one of 128 rows by 512 positions is two.
+    local kept: tensor.HalvesSpec = {
+      format = 'q4_K',
+      rows = 128,
+      columns = 256,
+      total = 128,
+      phase = 0,
+      positions = 512,
+      packed = true,
+      split = 4,
+      halfSums = true,
+      widest = 256,
+    }
+    expect(tensor.kernels.multiplyHalves(kept).workgroups(512, 512)).toEqual { 1, 2 }
   end)
 
   suite.it('move back inside what holds them', function()

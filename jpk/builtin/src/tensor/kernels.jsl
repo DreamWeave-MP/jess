@@ -395,13 +395,14 @@ function kernels.splitHalves(spec: HalvesSpec): number
   return 1
 end
 
---- Whether `multiplyHalves` is the faster for this much with its sums kept as halves, split between
---- four subgroups and holding `WideHalves` positions: where its workgroups still make `Crowd` of them.
---- Elsewhere halves were no faster than floats. Measured, not derived.
-function kernels.widensHalves(spec: HalvesSpec): boolean
+--- The most positions a workgroup of `multiplyHalves` holds where its sums are halves, split between
+--- four subgroups, as is the fastest: `WideHalves`, or `Wide` for rows longer than 4096 columns, whose
+--- workgroups wait longer on their reads. Nil where it can't keep them so. Measured, not derived.
+function kernels.widestHalves(spec: HalvesSpec): number?
   local tried = table.clone(spec)
-  tried.split, tried.halfSums, tried.widest = 4, true, WideHalves
-  return kernels.multipliesHalves(tried) and rowsOf(spec) // (Tall * 4) * math.ceil(spec.positions / WideHalves) >= Crowd
+  tried.split, tried.halfSums = 4, true
+  tried.widest = if spec.columns > 4096 then Wide else WideHalves
+  return if kernels.multipliesHalves(tried) then tried.widest else nil
 end
 
 --- A matrix of `multiplyHalves`: its format, rows, and the rows of its results, where its weights and
@@ -472,7 +473,8 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
   local unit = Side * split
   local narrow = math.max(Narrow, unit)
   local together = math.min(spec.widest or Wide, spec.positions)
-  while together > narrow and rows // tall * math.ceil(spec.positions / together) < Crowd do
+  -- Sums kept as halves hold all they may: fewer workgroups of them were the faster.
+  while not spec.halfSums and together > narrow and rows // tall * math.ceil(spec.positions / together) < Crowd do
     together = math.max(narrow, math.ceil(together / 2 / unit) * unit)
   end
   -- A workgroup takes `tall` rows, an invocation each, and `together` positions, a chunk of

@@ -381,10 +381,13 @@ local function graph(tools: Tools, options: Options): Graph
       return
     end
 
-    wide.split = kernels.splitHalves(wide)
-    if options.halfSums and kernels.widensHalves(wide) then
-      wide.split, wide.halfSums, wide.widest = 4, true, 256
+    local widest = if options.halfSums then kernels.widestHalves(wide) else nil
+    if widest then
+      wide.split, wide.halfSums, wide.widest = 4, true, widest
+      return
     end
+
+    wide.split = kernels.splitHalves(wide)
   end
 
   local function join(input: Value, matrix: Weights, word: number, phase: number)

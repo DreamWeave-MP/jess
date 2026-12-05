@@ -461,9 +461,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
   the fastest: more for matrices of more rows.
   With `halfSums`, it keeps its sums as halves, which round at every addition, and an infinity past
   65504 that makes NaNs of its position's sixteen rows; with `widest` 256, a workgroup holds up to
-  256 positions instead of 128. A graph made with `halfSums` does both, split four ways, where
-  `tensor.kernels.widensHalves` says that is the faster: matrices of many rows. Elsewhere halves
-  were no faster.
+  256 positions instead of 128, and it holds as many as it may, however few workgroups that makes. A
+  graph made with `halfSums` keeps them so wherever it can, split four ways, holding the positions
+  `tensor.kernels.widestHalves` says: the fastest for every shape it was measured on.
   `joined` adds up to two more whole matrices of the same input, of `format`, `rows`, and `phase` 0
   each, and nothing added: the second binds `weights2` and `output2`, its first word at `at.z`, the
   third `weights3` and `output3` at `at.w`, and each workgroup takes rows of one of them. A graph
