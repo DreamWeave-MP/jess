@@ -314,7 +314,34 @@ local Splits = { 4, 2 }
 --- the room floats do.
 local WideHalves = 256
 
---- Whether `multiplyHalves` can multiply this much: whole matrices of a format of 256-element blocks.
+--- What `multiplyHalves` multiplies: see it.
+export type HalvesSpec = {
+  format: string,
+  rows: number,
+  columns: number,
+  total: number,
+  phase: number,
+  positions: number,
+  packed: boolean,
+  added: boolean?,
+  split: number?,
+  halfSums: boolean?,
+  widest: number?,
+  joined: { Joined }?,
+}
+
+--- The rows of every matrix `spec` multiplies.
+local function rowsOf(spec: HalvesSpec): number
+  local rows = spec.rows
+  for _, matrix in spec.joined or {} do
+    rows += matrix.rows
+  end
+
+  return rows
+end
+
+--- Whether `multiplyHalves` can multiply this much: whole matrices of a format of 256-element blocks,
+--- and up to two more of them joined, which add nothing.
 function kernels.multipliesHalves(spec: {
   format: string,
   rows: number,
@@ -324,8 +351,22 @@ function kernels.multipliesHalves(spec: {
   positions: number,
   split: number?,
   widest: number?,
+  added: boolean?,
+  joined: { Joined }?,
 }): boolean
   local split = spec.split or 1
+  local joined = spec.joined or {}
+  if #joined > 2 or (#joined > 0 and spec.added) then
+    return false
+  end
+
+  for _, matrix in joined do
+    local whole = (matrix.format == 'q4_K' or matrix.format == 'q6_K') and matrix.phase == 0
+    if not whole or matrix.rows % (Tall * split) ~= 0 or matrix.rows % 4 ~= 0 then
+      return false
+    end
+  end
+
   return (spec.format == 'q4_K' or spec.format == 'q6_K')
     and spec.phase == 0
     and table.find({ 1, 2, 4 }, split) ~= nil
@@ -342,26 +383,11 @@ end
 --- How many subgroups `multiplyHalves` is fastest split between, on a device whose subgroups are
 --- always 32 wide: the most whose bigger workgroups still make `Crowd` of them at their widest, or 1.
 --- Measured, not derived.
-function kernels.splitHalves(spec: {
-  format: string,
-  rows: number,
-  columns: number,
-  total: number,
-  phase: number,
-  positions: number,
-}): number
+function kernels.splitHalves(spec: HalvesSpec): number
   for _, split in Splits do
-    local fits = kernels.multipliesHalves {
-      format = spec.format,
-      rows = spec.rows,
-      columns = spec.columns,
-      total = spec.total,
-      phase = spec.phase,
-      positions = spec.positions,
-      split = split,
-    }
-
-    if fits and spec.rows // (Tall * split) * math.ceil(spec.positions / Wide) >= Crowd then
+    local tried = table.clone(spec)
+    tried.split, tried.halfSums, tried.widest = split, nil, nil
+    if kernels.multipliesHalves(tried) and rowsOf(spec) // (Tall * split) * math.ceil(spec.positions / Wide) >= Crowd then
       return split
     end
   end
@@ -372,53 +398,76 @@ end
 --- Whether `multiplyHalves` is the faster for this much with its sums kept as halves, split between
 --- four subgroups and holding `WideHalves` positions: where its workgroups still make `Crowd` of them.
 --- Elsewhere halves were no faster than floats. Measured, not derived.
-function kernels.widensHalves(spec: {
-  format: string,
-  rows: number,
-  columns: number,
-  total: number,
-  phase: number,
-  positions: number,
-}): boolean
-  local fits = kernels.multipliesHalves {
-    format = spec.format,
-    rows = spec.rows,
-    columns = spec.columns,
-    total = spec.total,
-    phase = spec.phase,
-    positions = spec.positions,
-    split = 4,
-    widest = WideHalves,
-  }
-
-  return fits and spec.rows // (Tall * 4) * math.ceil(spec.positions / WideHalves) >= Crowd
+function kernels.widensHalves(spec: HalvesSpec): boolean
+  local tried = table.clone(spec)
+  tried.split, tried.halfSums, tried.widest = 4, true, WideHalves
+  return kernels.multipliesHalves(tried) and rowsOf(spec) // (Tall * 4) * math.ceil(spec.positions / WideHalves) >= Crowd
 end
+
+--- A matrix of `multiplyHalves`: its format, rows, and the rows of its results, where its weights and
+--- results are bound, and which of `at` its first word is.
+type HalvesMatrix = {
+  format: formats.Format,
+  rows: number,
+  total: number,
+  weights: string,
+  output: string,
+  word: (at: ShaderExpr) -> ShaderExpr,
+}
 
 --- `multiply` over halves, by a device's own matrices: `positions` is all a run has room for, and
 --- the rows past a shorter run's last hold nothing. With `split` above 1, a workgroup of that many
 --- subgroups of 32 takes as many times the rows, each subgroup a share of its positions: only on a
 --- device whose subgroups are always 32 wide. With `halfSums`, the sums are halves, which are rounder
 --- and an infinity past 65504, and a workgroup holds up to `widest` positions, 128 by default.
-function kernels.multiplyHalves(spec: {
-  format: string,
-  rows: number,
-  columns: number,
-  total: number,
-  phase: number,
-  positions: number,
-  packed: boolean,
-  added: boolean?,
-  split: number?,
-  halfSums: boolean?,
-  widest: number?,
-}): Kernel
+--- `joined` adds up to two more whole matrices of the same input, each a workgroup's rows apart:
+--- the second binds `weights2` and `output2`, its first word at `at.z`, and the third `weights3` and
+--- `output3` at `at.w`.
+function kernels.multiplyHalves(spec: HalvesSpec): Kernel
   if not kernels.multipliesHalves(spec) then
     error(`@jess/tensor: multiplyHalves can't multiply {spec.format} {spec.rows}x{spec.columns}`)
   end
 
-  local format, rows, columns, total = formats.of(spec.format), spec.rows, spec.columns, spec.total
+  local columns = spec.columns
   local split = spec.split or 1
   local tall = Tall * split
+  local reads: { [string]: ShaderType } = { halves = shader.uint, weights = shader.uint, count = shader.uint }
+  local writes: { [string]: ShaderType } = { output = shader.float }
+  if spec.added then
+    reads.added = shader.float
+  end
+
+  -- What each matrix is, where its weights and results are bound, and where its first word is.
+  local words: { (at: ShaderExpr) -> ShaderExpr } = {
+    function(at) return at.x end,
+    function(at) return at.z end,
+    function(at) return at.w end,
+  }
+
+  local matrices: { HalvesMatrix } = {
+    {
+      format = formats.of(spec.format),
+      rows = spec.rows,
+      total = spec.total,
+      weights = 'weights',
+      output = 'output',
+      word = words[1],
+    },
+  }
+
+  local rows, named = spec.rows, ''
+  for number, joined in spec.joined or {} do
+    local weights, output = `weights{number + 1}`, `output{number + 1}`
+    reads[weights], writes[output] = shader.uint, shader.float
+    local format = formats.of(joined.format)
+    table.insert(
+      matrices,
+      { format = format, rows = joined.rows, total = joined.rows, weights = weights, output = output, word = words[number + 1] }
+    )
+    rows += joined.rows
+    named ..= ` and {format.name} {joined.rows}`
+  end
+
   -- Each subgroup takes a whole matrix of positions at least.
   local unit = Side * split
   local narrow = math.max(Narrow, unit)
@@ -426,7 +475,6 @@ function kernels.multiplyHalves(spec: {
   while together > narrow and rows // tall * math.ceil(spec.positions / together) < Crowd do
     together = math.max(narrow, math.ceil(together / 2 / unit) * unit)
   end
-  local count = columns // format.elements
   -- A workgroup takes `tall` rows, an invocation each, and `together` positions, a chunk of
   -- `Chunk` columns at a time: it unpacks the rows' weights of the chunk into memory it shares,
   -- then multiplies them sixteen by sixteen by the activations, which it reads where they are. A
@@ -436,17 +484,14 @@ function kernels.multiplyHalves(spec: {
   local splitName = if split > 1 then ` split {split}` else ''
   local sumsName = if spec.halfSums then ' half sums' else ''
   return compute(
-    `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}{if spec.added then ' added' else ''}{splitName}{sumsName}`,
+    `multiply halves {spec.format} {spec.rows}x{columns}{named} of {spec.total} {spec.packed} by {together}{if spec.added then ' added' else ''}{splitName}{sumsName}`,
     { tall },
     true,
-    if spec.added
-      then { halves = shader.uint, weights = shader.uint, count = shader.uint, added = shader.float }
-      else { halves = shader.uint, weights = shader.uint, count = shader.uint },
-    { output = shader.float },
+    reads,
+    writes,
     function(frame)
       local pass, index = frame.pass, frame.index
       local weighed = shader.halves(tall * Stride)
-      local first = frame.group.x * uint(tall)
       local position = frame.group.y * uint(together)
       local left = pass.count[uint(0)] - position
       -- The subgroup's first position in the workgroup's.
@@ -462,158 +507,181 @@ function kernels.multiplyHalves(spec: {
 
       local right = shader.factor 'right'
       local spoiled = shader.var(uint(0))
-      each(count, function(block)
-        local start, _, odd = aligned(frame.at.x, 0, format.halves, (first + index) * uint(count) + block)
-        for chunk = 0, format.elements // Chunk - 1 do
-          -- A chunk decodes only its own groups, so an invocation holds no more of a block at once.
-          local fours: { ShaderExpr } = {}
-          local bound: ShaderExpr? = nil
-          local reached = 0
-          for _, group in formats.decode(format, reader(pass.weights, start, 0, odd), spec.packed) do
-            local from = reached
-            reached += #group.values * 4
-            if from < chunk * Chunk or from >= (chunk + 1) * Chunk then
+      -- The workgroups of a matrix are those of the one before it, then its own.
+      local function multiply(matrix: HalvesMatrix, opening: number)
+        local format, total = matrix.format, matrix.total
+        local count = columns // format.elements
+        local first = (frame.group.x - uint(opening)) * uint(tall)
+        -- Where the first matrix's results start among `total` a position.
+        local shift = if opening == 0 then frame.at.y else uint(0)
+        each(count, function(block)
+          local start, _, odd = aligned(matrix.word(frame.at), 0, format.halves, (first + index) * uint(count) + block)
+          for chunk = 0, format.elements // Chunk - 1 do
+            -- A chunk decodes only its own groups, so an invocation holds no more of a block at once.
+            local fours: { ShaderExpr } = {}
+            local bound: ShaderExpr? = nil
+            local reached = 0
+            for _, group in formats.decode(format, reader(pass[matrix.weights], start, 0, odd), spec.packed) do
+              local from = reached
+              reached += #group.values * 4
+              if from < chunk * Chunk or from >= (chunk + 1) * Chunk then
+                continue
+              end
+
+              local scale = assert(group.scale)
+              local most = shader.abs(scale) * assert(format.extent)
+              most = if group.offset then most + shader.abs(group.offset) else most
+              bound = if bound then shader.max(bound, most) else most
+              for _, values in group.values do
+                local scaled = values * scale
+                table.insert(fours, if group.offset then scaled - group.offset else scaled)
+              end
+            end
+
+            for number, values in fours do
+              weighed:write(index * uint(Stride) + uint((number - 1) * 4), values)
+            end
+
+            -- A row with a weight that doesn't fit a half gives NaNs, as `halves` has it. What its
+            -- scales allow is enough to clear nearly every chunk, so only the rest look at each weight.
+            shader.when(shader.notEqual(shader.less(assert(bound), LargestHalf), true), function()
+              local most: ShaderExpr? = nil
+              for _, weights in fours do
+                local magnitudes = shader.abs(weights)
+                local biggest = shader.max(shader.max(magnitudes.x, magnitudes.y), shader.max(magnitudes.z, magnitudes.w))
+                most = if most then shader.max(most, biggest) else biggest
+              end
+
+              local lost = shader.select(shader.less(assert(most), LargestHalf), uint(0), uint(FloatNaN))
+              spoiled:set(shader.bitOr(spoiled.value, lost))
+            end)
+
+            shader.barrier()
+            for step = 0, Chunk // Side - 1 do
+              for tile, factor in lefts do
+                factor:load(weighed, uint((tile - 1) * Side * Stride + step * Side), uint(Stride))
+              end
+
+              for part = 1, parts do
+                local column = block * uint(format.elements) + uint(chunk * Chunk + step * Side)
+                local from = position + down + uint((part - 1) * Side)
+                right:load(pass.halves, from * uint(columns) + column, uint(columns))
+                for tile = 1, tiles do
+                  sums[tile][part]:addProduct(lefts[tile], right)
+                end
+              end
+            end
+
+            shader.barrier()
+          end
+        end)
+
+        for tile = 1, tiles do
+          for part, sum in sums[tile] do
+            if spec.halfSums then
               continue
             end
 
-            local scale = assert(group.scale)
-            local most = shader.abs(scale) * assert(format.extent)
-            most = if group.offset then most + shader.abs(group.offset) else most
-            bound = if bound then shader.max(bound, most) else most
-            for _, values in group.values do
-              local scaled = values * scale
-              table.insert(fours, if group.offset then scaled - group.offset else scaled)
-            end
-          end
-
-          for number, values in fours do
-            weighed:write(index * uint(Stride) + uint((number - 1) * 4), values)
-          end
-
-          -- A row with a weight that doesn't fit a half gives NaNs, as `halves` has it. What its
-          -- scales allow is enough to clear nearly every chunk, so only the rest look at each weight.
-          shader.when(shader.notEqual(shader.less(assert(bound), LargestHalf), true), function()
-            local most: ShaderExpr? = nil
-            for _, weights in fours do
-              local magnitudes = shader.abs(weights)
-              local biggest = shader.max(shader.max(magnitudes.x, magnitudes.y), shader.max(magnitudes.z, magnitudes.w))
-              most = if most then shader.max(most, biggest) else biggest
-            end
-
-            local lost = shader.select(shader.less(assert(most), LargestHalf), uint(0), uint(FloatNaN))
-            spoiled:set(shader.bitOr(spoiled.value, lost))
-          end)
-
-          shader.barrier()
-          for step = 0, Chunk // Side - 1 do
-            for tile, factor in lefts do
-              factor:load(weighed, uint((tile - 1) * Side * Stride + step * Side), uint(Stride))
-            end
-
-            for part = 1, parts do
-              local column = block * uint(format.elements) + uint(chunk * Chunk + step * Side)
-              local from = position + down + uint((part - 1) * Side)
-              right:load(pass.halves, from * uint(columns) + column, uint(columns))
-              for tile = 1, tiles do
-                sums[tile][part]:addProduct(lefts[tile], right)
-              end
-            end
-          end
-
-          shader.barrier()
-        end
-      end)
-
-      for tile = 1, tiles do
-        for part, sum in sums[tile] do
-          if spec.halfSums then
-            continue
-          end
-
-          local skipped = down + uint((part - 1) * Side)
-          shader.when(shader.less(skipped, left), function()
-            local from = position + skipped
-            local row = first + uint((tile - 1) * Side)
-            sum:write(pass.output, from * uint(total) + frame.at.y + row, uint(total))
-          end)
-        end
-      end
-
-      -- Sums kept as halves go to the output through the memory the weights were unpacked in: the
-      -- identity first, then a few matrices at a time in each subgroup's share of the rest, each
-      -- multiplied by the identity into floats that are written as a matrix of floats is. A sum past
-      -- 65504 is an infinity, which the identity's zeros make NaNs of its column.
-      if spec.halfSums then
-        local matrix = Side * Side
-        local share = (tall * Stride - matrix) // split // matrix * matrix
-        local batch = share // matrix
-        local region = uint(matrix) + (if split > 1 then frame.builtin.subgroupId * uint(share) else uint(0))
-        each(math.ceil(matrix / tall), function(round)
-          local element = round * uint(tall) + index
-          shader.when(shader.less(element, uint(matrix)), function()
-            weighed:write(element, shader.select(shader.equal(element / uint(Side), element % uint(Side)), 1, 0))
-          end)
-        end)
-
-        local identity = shader.factor 'left'
-        local written: { { number } } = {}
-        for tile = 1, tiles do
-          for part = 1, parts do
-            table.insert(written, { tile, part })
-          end
-        end
-
-        shader.barrier()
-        identity:load(weighed, 0, Side)
-        for opening = 1, #written, batch do
-          local closing = math.min(opening + batch - 1, #written)
-          for number = opening, closing do
-            local tile, part = written[number][1], written[number][2]
-            sums[tile][part]:write(weighed, region + uint((number - opening) * matrix), uint(Side))
-          end
-
-          shader.barrier()
-          for number = opening, closing do
-            local tile, part = written[number][1], written[number][2]
-            local floats = shader.matrix()
-            right:load(weighed, region + uint((number - opening) * matrix), uint(Side))
-            floats:addProduct(identity, right)
             local skipped = down + uint((part - 1) * Side)
             shader.when(shader.less(skipped, left), function()
               local from = position + skipped
               local row = first + uint((tile - 1) * Side)
-              floats:write(pass.output, from * uint(total) + frame.at.y + row, uint(total))
+              sum:write(pass[matrix.output], from * uint(total) + shift + row, uint(total))
             end)
+          end
+        end
+
+        -- Sums kept as halves go to the output through the memory the weights were unpacked in: the
+        -- identity first, then a few matrices at a time in each subgroup's share of the rest, each
+        -- multiplied by the identity into floats that are written as a matrix of floats is. A sum past
+        -- 65504 is an infinity, which the identity's zeros make NaNs of its column.
+        if spec.halfSums then
+          local square = Side * Side
+          local share = (tall * Stride - square) // split // square * square
+          local batch = share // square
+          local region = uint(square) + (if split > 1 then frame.builtin.subgroupId * uint(share) else uint(0))
+          each(math.ceil(square / tall), function(round)
+            local element = round * uint(tall) + index
+            shader.when(shader.less(element, uint(square)), function()
+              weighed:write(element, shader.select(shader.equal(element / uint(Side), element % uint(Side)), 1, 0))
+            end)
+          end)
+
+          local identity = shader.factor 'left'
+          local written: { { number } } = {}
+          for tile = 1, tiles do
+            for part = 1, parts do
+              table.insert(written, { tile, part })
+            end
           end
 
           shader.barrier()
-        end
-      end
+          identity:load(weighed, 0, Side)
+          for opening = 1, #written, batch do
+            local closing = math.min(opening + batch - 1, #written)
+            for number = opening, closing do
+              local tile, part = written[number][1], written[number][2]
+              sums[tile][part]:write(weighed, region + uint((number - opening) * square), uint(Side))
+            end
 
-      -- Over what the matrices wrote. Halves can't carry a NaN there: a float that is one is written
-      -- as any half the driver likes.
-      shader.barrier()
-      shader.when(shader.notEqual(spoiled.value, uint(0)), function()
-        each(together, function(number)
-          shader.when(shader.less(number, shader.bitAnd(left + uint(Side - 1), uint(0xfffffff0))), function()
-            local place = (position + number) * uint(total) + frame.at.y + first + index
-            shader.write(pass.output, place, shader.bitcastFloat(spoiled.value))
+            shader.barrier()
+            for number = opening, closing do
+              local tile, part = written[number][1], written[number][2]
+              local floats = shader.matrix()
+              right:load(weighed, region + uint((number - opening) * square), uint(Side))
+              floats:addProduct(identity, right)
+              local skipped = down + uint((part - 1) * Side)
+              shader.when(shader.less(skipped, left), function()
+                local from = position + skipped
+                local row = first + uint((tile - 1) * Side)
+                floats:write(pass[matrix.output], from * uint(total) + shift + row, uint(total))
+              end)
+            end
+
+            shader.barrier()
+          end
+        end
+
+        -- Over what the matrices wrote. Halves can't carry a NaN there: a float that is one is written
+        -- as any half the driver likes.
+        shader.barrier()
+        shader.when(shader.notEqual(spoiled.value, uint(0)), function()
+          each(together, function(number)
+            shader.when(shader.less(number, shader.bitAnd(left + uint(Side - 1), uint(0xfffffff0))), function()
+              local place = (position + number) * uint(total) + shift + first + index
+              shader.write(pass[matrix.output], place, shader.bitcastFloat(spoiled.value))
+            end)
           end)
         end)
-      end)
 
-      if not spec.added then
-        return
+        if not spec.added then
+          return
+        end
+
+        -- What the matrices and the NaNs wrote, which only a barrier shows the workgroup.
+        shader.barrier()
+        each(together, function(number)
+          shader.when(shader.less(number, left), function()
+            local place = (position + number) * uint(total) + shift + first + index
+            shader.write(pass[matrix.output], place, pass[matrix.output][place] + pass.added[place])
+          end)
+        end)
       end
 
-      -- What the matrices and the NaNs wrote, which only a barrier shows the workgroup.
-      shader.barrier()
-      each(together, function(number)
-        shader.when(shader.less(number, left), function()
-          local place = (position + number) * uint(total) + frame.at.y + first + index
-          shader.write(pass.output, place, pass.output[place] + pass.added[place])
-        end)
-      end)
+      local opening = 0
+      for _, matrix in matrices do
+        local workgroups = matrix.rows // tall
+        if #matrices == 1 then
+          multiply(matrix, 0)
+          break
+        end
+
+        -- One comparison, which wraps below the first: naga takes `&&` for a branch, which varies.
+        local from = opening
+        local inside = shader.less(frame.group.x - uint(from), uint(workgroups))
+        shader.when(inside, function() multiply(matrix, from) end)
+        opening += workgroups
+      end
     end,
     function(positions) return { rows // tall, math.ceil(positions / together) } end
   )

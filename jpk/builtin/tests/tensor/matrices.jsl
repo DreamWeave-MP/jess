@@ -238,6 +238,95 @@ suite.describe('matrices', function()
     end)
   end
 
+  -- Three matrices of one input in one pass, the second's weights four words into what holds them
+  -- and the third's eight, each whole and its own: as each alone, or split, or with half sums.
+  for _, case in { { 1, false }, { 2, false }, { 4, true } } do
+    local split, halfSums = case[1] :: number, case[2] :: boolean
+    local named = `{if split > 1 then ` split {split}` else ''}{if halfSums then ' half sums' else ''}`
+    suite.it(`multiply three matrices of one input in one pass{named}`, function()
+      if split > 1 and not splitting then
+        return
+      end
+
+      local columns, tall = 256, 32 * split
+      local positions = if halfSums then 16 * split + 256 else 64
+      local shapes = { { 'q4_K', tall * 2, 0 }, { 'q6_K', tall, 4 }, { 'q4_K', tall, 8 } }
+      local values: { number } = {}
+      for index = 1, positions * columns do
+        values[index] = math.random(-1024, 1024) / 1024
+      end
+
+      local halves = device:buffer(positions * columns * 2, 'storage')
+      engine:bind(tensor.kernels.halves { columns = columns }, { input = floats(values), output = halves }):run(positions)
+      local spec: tensor.HalvesSpec = {
+        format = shapes[1][1] :: string,
+        rows = shapes[1][2] :: number,
+        columns = columns,
+        total = shapes[1][2] :: number,
+        phase = 0,
+        positions = positions,
+        packed = device.packedHalves,
+        split = split,
+        halfSums = halfSums or nil,
+        widest = if halfSums then 256 else nil,
+        joined = {
+          { format = shapes[2][1] :: string, rows = shapes[2][2] :: number, phase = 0 },
+          { format = shapes[3][1] :: string, rows = shapes[3][2] :: number, phase = 0 },
+        },
+      }
+
+      expect(tensor.kernels.multipliesHalves(spec)).toBe(true)
+      local count = device:buffer(16, 'storage')
+      local counted = buffer.create(16)
+      buffer.writeu32(counted, 0, positions - 5)
+      count:write(0, counted)
+      local bindings: { [string]: tensor.Bindable } = { halves = halves, count = count }
+      local made: { { bytes: buffer, output: GpuBuffer } } = {}
+      for number, shape in shapes do
+        local format, rows, words = shape[1] :: string, shape[2] :: number, shape[3] :: number
+        local bytes = weights(format, rows, columns)
+        local held = device:buffer(buffer.len(bytes) + words * 4, 'storage')
+        held:write(words * 4, bytes)
+        local suffix = if number == 1 then '' else tostring(number)
+        local output = floats(table.create(positions * rows, 7))
+        bindings[`weights{suffix}`], bindings[`output{suffix}`] = held, output
+        made[number] = { bytes = bytes, output = output }
+      end
+
+      local bound = engine:bind(tensor.kernels.multiplyHalves(spec), bindings)
+      bound:at { 0, 0, 4, 8 }
+      bound:run(positions - 5)
+      local exact = floats(values):read(0, positions * columns * 4)
+      for index in values do
+        values[index] = buffer.readf32(exact, (index - 1) * 4)
+      end
+
+      for number, shape in shapes do
+        local format, rows = shape[1] :: string, shape[2] :: number
+        local expected, sizes = oracle.multiply(format, made[number].bytes, 0, rows, columns, values)
+        local found = made[number].output:read(0, positions * rows * 4)
+        for position = 0, positions - 1 do
+          -- A run writes up to the end of its last sixteen positions.
+          local ran = position < math.ceil((positions - 5) / 16) * 16
+          for row = 0, rows - 1 do
+            local value = buffer.readf32(found, (position * rows + row) * 4)
+            if not ran then
+              expect(value).toBe(7)
+              continue
+            end
+
+            local index = position * rows + row + 1
+            local summing = if halfSums then Half else Unit
+            local allowed = sizes[index] * (2 * Half + Half * Half + (columns + 8) * summing) + columns * Least * 8
+            if not (math.abs(value - expected[index]) <= allowed) then
+              error(`{format} {number}, {position}, {row}: {value}, not {expected[index]} within {allowed}`)
+            end
+          end
+        end
+      end
+    end)
+  end
+
   -- Queries, keys, and values in 512ths up to 2 are exact halves, so what is rounded is each
   -- chance, to a half, and an answer is off by that much of the largest value, and a float's
   -- rounding of the sums. A run of one only fills the cache, so the next starts past its first row.
@@ -580,8 +669,8 @@ suite.describe('matrices', function()
 
   suite.it('aren\'t used where Vulkan has no place for a result', function()
     for total, fits in { [32] = true, [34] = false, [36] = true } do
-      local spec =
-        { format = 'q4_K', rows = 32, columns = 256, total = total, phase = 0, positions = 64, packed = true, split = 1 :: number?, widest = nil :: number? }
+      local spec: tensor.HalvesSpec =
+        { format = 'q4_K', rows = 32, columns = 256, total = total, phase = 0, positions = 64, packed = true }
       expect(tensor.kernels.multipliesHalves(spec)).toBe(fits)
     end
 
@@ -601,7 +690,7 @@ suite.describe('matrices', function()
 
     for _, case in cases do
       local rows, positions = case[1] :: number, case[2] :: number
-      local spec = {
+      local spec: tensor.HalvesSpec = {
         format = 'q4_K',
         rows = rows,
         columns = 256,

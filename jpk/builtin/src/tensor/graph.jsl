@@ -142,6 +142,8 @@ type Pass = {
   joined: boolean?,
   --- Only a run of one makes it: a run of several has another pass for it.
   alone: boolean?,
+  --- What its kernel for a run of several multiplies, where that is `multiplyHalves`.
+  halves: kernels.HalvesSpec?,
 }
 
 -- The fewest positions a run has room for before a device's own matrices multiply them.
@@ -370,6 +372,21 @@ local function graph(tools: Tools, options: Options): Graph
 
   --- Joins the pass a multiply just added, of all of a matrix's rows from `word` of its window, to
   --- those of the same input before it, where a run of one can make them all in one pass.
+  --- Splits `wide` between subgroups, and keeps its sums as halves, where those are the faster.
+  local function widen(wide: kernels.HalvesSpec)
+    wide.split, wide.halfSums, wide.widest = 1, nil, nil
+    -- Subgroups split a bigger workgroup where every subgroup is 32 wide, which holds more
+    -- positions where its sums are halves.
+    if device.limits.leastSubgroup ~= 32 or device.limits.mostSubgroup ~= 32 then
+      return
+    end
+
+    wide.split = kernels.splitHalves(wide)
+    if options.halfSums and kernels.widensHalves(wide) then
+      wide.split, wide.halfSums, wide.widest = 4, true, 256
+    end
+  end
+
   local function join(input: Value, matrix: Weights, word: number, phase: number)
     local pass = passes[#passes]
     local part: kernels.Joined = { format = matrix.format, rows = matrix.shape[1], phase = phase }
@@ -389,6 +406,20 @@ local function graph(tools: Tools, options: Options): Graph
         leader.single = kernels.multiplies(spec)
         pass.joined = true
         joining = { input = input.name, leader = leader, final = pass, parts = parts, words = words }
+        -- A run of several multiplies them in one pass too, where it multiplies each by halves.
+        local leading, joined = leader.halves, pass.halves
+        if leading and joined and #(leading.joined or {}) == number - 2 then
+          local wide = table.clone(leading)
+          local matrices = table.clone(leading.joined or {})
+          table.insert(matrices, { format = joined.format, rows = joined.rows, phase = joined.phase })
+          wide.joined = matrices
+          widen(wide)
+          if kernels.multipliesHalves(wide) then
+            leader.kernel, leader.halves = kernels.multiplyHalves(wide), wide
+            pass.alone = true
+          end
+        end
+
         return
       end
     end
@@ -457,6 +488,7 @@ local function graph(tools: Tools, options: Options): Graph
       -- What holds less than that at once would only ever leave positions over.
       local together = math.min(formats.of(matrix.format).together, room(input))
       local windows: { Window } = {}
+      local chosen: kernels.HalvesSpec? = nil
       through(name, matrix, input.each, function(window)
         table.insert(windows, window)
         local function kernel(size: number): kernels.Kernel
@@ -478,7 +510,7 @@ local function graph(tools: Tools, options: Options): Graph
           bindings.added = added.name
         end
 
-        local wide = {
+        local wide: kernels.HalvesSpec = {
           format = matrix.format,
           rows = window.rows,
           columns = columns,
@@ -487,19 +519,9 @@ local function graph(tools: Tools, options: Options): Graph
           positions = room(input),
           packed = device.packedHalves,
           added = if added then true else nil,
-          split = 1 :: number?,
-          halfSums = nil :: boolean?,
-          widest = nil :: number?,
         }
 
-        -- Subgroups split a bigger workgroup where every subgroup is 32 wide, which holds more
-        -- positions where its sums are halves.
-        if device.limits.leastSubgroup == 32 and device.limits.mostSubgroup == 32 then
-          wide.split = kernels.splitHalves(wide)
-          if options.halfSums and kernels.widensHalves(wide) then
-            wide.split, wide.halfSums, wide.widest = 4, true, 256
-          end
-        end
+        widen(wide)
 
         if
           device.matrices
@@ -511,6 +533,7 @@ local function graph(tools: Tools, options: Options): Graph
         then
           bindings.halves = asHalves(input)
           bindings.count = runCount
+          chosen = wide
           return kernels.multiplyHalves(wide), bindings, kernel(1)
         end
 
@@ -525,6 +548,7 @@ local function graph(tools: Tools, options: Options): Graph
       -- Only a whole matrix, of a run of one whose kernel is its own, joins others.
       local window = windows[1]
       if #windows == 1 and window.first == 0 and not added and input.each and passes[#passes].single then
+        passes[#passes].halves = chosen
         join(input, matrix, window.word, window.phase)
       end
 

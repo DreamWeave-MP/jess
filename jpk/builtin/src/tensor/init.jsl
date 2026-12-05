@@ -12,6 +12,7 @@ export type Kernel = kernels.Kernel
 export type Step = kernels.Step
 export type Attention = kernels.Attention
 export type Joined = kernels.Joined
+export type HalvesSpec = kernels.HalvesSpec
 export type Graph = makeGraph.Graph
 export type Model = makeGraph.Model
 export type Value = makeGraph.Value
@@ -423,7 +424,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 |---|---|---|---|---|
 | `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
 | `halves` | `columns` | `input` | `output` | |
-| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split`, `halfSums`, `widest` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
+| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split`, `halfSums`, `widest`, `joined` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `multiplies` | `parts`, `columns`, `packed`, `subgroup` | `input`, `weights`, `weights2`, `weights3` | `output`, `output2`, `output3` | first words of parts 1, 2 (`z`), and 3 (`w`) |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps` | `input1` and on | `output` | |
@@ -463,6 +464,10 @@ has four whole numbers a run can change without a pipeline or a bind group being
   256 positions instead of 128. A graph made with `halfSums` does both, split four ways, where
   `tensor.kernels.widensHalves` says that is the faster: matrices of many rows. Elsewhere halves
   were no faster.
+  `joined` adds up to two more whole matrices of the same input, of `format`, `rows`, and `phase` 0
+  each, and nothing added: the second binds `weights2` and `output2`, its first word at `at.z`, the
+  third `weights3` and `output3` at `at.w`, and each workgroup takes rows of one of them. A graph
+  joins the multiplies a run of one joins where each would be by halves.
 - `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and
   `{ 'multiply', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
   `tanh`, and `gelu` (its `tanh` approximation) nothing.
