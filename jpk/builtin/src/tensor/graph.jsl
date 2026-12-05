@@ -825,26 +825,31 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       -- A pass that writes halves beside a value that no other pass of a run of several reads, and
-      -- the graph doesn't keep, writes only the halves there.
+      -- the graph doesn't keep, writes only the halves there. How many of those passes bind each
+      -- value is counted once, so that this looks at each pass's bindings once.
+      local binding: { [string]: number } = {}
+      for _, pass in passes do
+        if pass.alone then
+          continue
+        end
+
+        local numbers, named = tools.numbers(pass.kernel), {}
+        for name, given in pass.bindings do
+          if type(given) == 'string' and numbers[name] ~= nil and not named[given] then
+            named[given] = true
+            binding[given] = (binding[given] or 0) + 1
+          end
+        end
+      end
+
       for _, pass in passes do
         local halving, output = pass.halving, pass.bindings.output
         if not pass.halved or not halving or type(output) ~= 'string' or buffers[output].kept then
           continue
         end
 
-        local read = false
-        for _, other in passes do
-          if other == pass or other.alone then
-            continue
-          end
-
-          local numbers = tools.numbers(other.kernel)
-          for binding, given in other.bindings do
-            read = read or (given == output and numbers[binding] ~= nil)
-          end
-        end
-
-        if not read then
+        -- The pass binds what it writes itself, where it runs in a run of several.
+        if (binding[output] or 0) == (if pass.alone then 0 else 1) then
           pass.kernel = halving(false)
         end
       end
