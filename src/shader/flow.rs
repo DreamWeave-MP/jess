@@ -103,7 +103,7 @@ pub enum Side {
 /// What a [`LocalKind::Matrix`] keeps its sums as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sums {
-    /// Floats, written to a `ReadWrite` buffer of them.
+    /// Floats, written to a `ReadWrite` buffer of them or to `Float`s a workgroup shares.
     Float,
     /// Halves, written to halves a workgroup shares: on many devices twice as fast to add to, and as
     /// rounded and as short of range as halves are.
@@ -113,8 +113,9 @@ pub enum Sums {
 /// What a [`Statement::FactorLoad`] reads, or a [`Statement::MatrixWrite`] writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MatrixMemory {
-    /// Halves a workgroup shares.
-    Halves(SharedId),
+    /// Memory a workgroup shares: halves, from which a factor is loaded and to which a matrix of
+    /// half sums is written, or `Float`s, to which a matrix of float sums is.
+    Shared(SharedId),
     /// A buffer: `Read` and of `UInt`s, read as halves and nothing else, for a factor; `ReadWrite` and
     /// of `Float`s for a matrix.
     Storage(StorageId),
@@ -262,7 +263,7 @@ pub enum Statement {
         origin: Option<SourceOrigin>,
     },
     /// Writes a matrix's columns, `stride` apart: one of [`Sums::Float`] to a `ReadWrite` buffer of
-    /// `Float`s, and one of [`Sums::Half`] to shared halves. A matrix placed past the end of what
+    /// `Float`s or to shared `Float`s, and one of [`Sums::Half`] to shared halves. A matrix placed past the end of what
     /// holds it is moved back inside.
     MatrixWrite {
         /// A [`LocalKind::Matrix`].

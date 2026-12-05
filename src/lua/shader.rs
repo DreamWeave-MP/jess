@@ -1616,6 +1616,15 @@ fn storage_of(buffer: ValueView<'_>) -> Option<(&LuaShaderPlace, StorageId)> {
     }
 }
 
+/// A whole array a workgroup shares, as `shader.shared` gives it.
+fn shared_of(place: ValueView<'_>) -> Option<(&LuaShaderPlace, SharedId)> {
+    let place = l3i::userdata::receiver::<LuaShaderPlace>(place)?;
+    match (&place.at, place.place.root) {
+        (Some(Descriptor::Array(..)), PlaceRoot::Shared(shared)) if place.indices.is_empty() => Some((place, shared)),
+        _ => None,
+    }
+}
+
 fn not_storage(operation: &str, found: ValueView<'_>) -> l3i::Error {
     error(format!(
         "{operation} takes a storage buffer, such as input.pass.particles, not {}",
@@ -1801,13 +1810,16 @@ fn describe_matrix(d: &mut ExtensionDescriptor) {
                 const NAME: &str = "ShaderMatrix:write";
                 let memory = if let Some(halves) = l3i::userdata::receiver::<LuaShaderHalves>(to) {
                     one_program(&this.build, &halves.build)?;
-                    MatrixMemory::Halves(halves.shared)
+                    MatrixMemory::Shared(halves.shared)
                 } else if let Some((place, storage)) = storage_of(to) {
                     one_program(&this.build, &place.build)?;
                     MatrixMemory::Storage(storage)
+                } else if let Some((place, shared)) = shared_of(to) {
+                    one_program(&this.build, &place.build)?;
+                    MatrixMemory::Shared(shared)
                 } else {
                     return Err(error(format!(
-                        "{NAME} takes a storage buffer or shader.halves, not {}",
+                        "{NAME} takes a storage buffer, shader.shared, or shader.halves, not {}",
                         shader_kind(to)
                     )));
                 };
@@ -1861,7 +1873,7 @@ fn describe_factors(d: &mut ExtensionDescriptor) {
                 const NAME: &str = "ShaderFactor:load";
                 let source = if let Some(halves) = l3i::userdata::receiver::<LuaShaderHalves>(from) {
                     one_program(&this.build, &halves.build)?;
-                    MatrixMemory::Halves(halves.shared)
+                    MatrixMemory::Shared(halves.shared)
                 } else if let Some((place, storage)) = storage_of(from) {
                     one_program(&this.build, &place.build)?;
                     MatrixMemory::Storage(storage)

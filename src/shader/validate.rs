@@ -2495,6 +2495,8 @@ pub enum MatrixProblem {
     Output(String),
     /// Shared halves a matrix doesn't fit in.
     Short(u32),
+    /// A factor loaded from, or multiplied by, shared memory that isn't halves.
+    NotHalves,
     /// Shared memory of no length, or more bytes than any device shares in all: the bytes.
     Length(u32),
     /// Shared memory of something no workgroup shares.
@@ -2515,7 +2517,8 @@ pub enum MatrixProblem {
     Local,
     /// A stride to write by that has columns lie over each other.
     Overlapping(u32),
-    /// A matrix written to what its sums aren't: one of these to anything but what they are written to.
+    /// A matrix written to what its sums aren't: floats to a buffer of them or shared floats, halves to
+    /// shared halves.
     Sums(Sums),
 }
 
@@ -2572,7 +2575,7 @@ impl fmt::Display for MatrixProblem {
             ),
             MatrixProblem::Short(length) => write!(
                 formatter,
-                "a matrix of 16×16 is read from {length} shared halves: expected at least 256"
+                "a matrix of 16×16 is in {length} shared numbers: expected at least 256"
             ),
             MatrixProblem::Length(length) => write!(
                 formatter,
@@ -2598,12 +2601,17 @@ impl fmt::Display for MatrixProblem {
                 formatter,
                 "a matrix is written by a stride of {stride}: expected at least {COLUMN}, the numbers of a column"
             ),
-            MatrixProblem::Sums(Sums::Float) => formatter.write_str(
-                "a matrix of float sums is written to shader.halves: expected a read_write storage buffer of Floats",
-            ),
-            MatrixProblem::Sums(Sums::Half) => {
-                formatter.write_str("a matrix of half sums is written to a storage buffer: expected shader.halves")
+            MatrixProblem::NotHalves => {
+                formatter.write_str("a factor is read from shared memory that isn't shader.halves: expected halves")
             }
+            MatrixProblem::Sums(Sums::Float) => formatter.write_str(
+                "a matrix of float sums is written to shader.halves: expected a read_write storage buffer of Floats, \
+                 or shader.shared Floats",
+            ),
+            MatrixProblem::Sums(Sums::Half) => formatter.write_str(
+                "a matrix of half sums is written to a storage buffer or shared numbers that aren't halves: expected \
+                 shader.halves",
+            ),
             MatrixProblem::Apart => formatter.write_str(
                 "a matrix's place or stride may differ between the invocations of a subgroup, and it takes one \
                  from them all: compute it from constants, uniforms, workgroupId, subgroupId, or what is only read",
@@ -2656,8 +2664,8 @@ pub fn matrix_error(
             .find(|place| !place.is_multiple_of(multiple))
             .map(|found| MatrixProblem::Unaligned { found, multiple })
     };
-    // A matrix of shared halves: they fit one, and its last half is inside them.
-    let halves = |shared: SharedId, at: &[ExpressionId; 2]| {
+    // A matrix of shared numbers: they fit one, and its last is inside them.
+    let shared = |shared: SharedId, at: &[ExpressionId; 2], multiple: u32| {
         let Some(declared) = program.shared.get(shared.index()) else {
             return Some(MatrixProblem::Undefined);
         };
@@ -2667,13 +2675,24 @@ pub fn matrix_error(
         let last = constant(&at[0])
             .zip(constant(&at[1]))
             .map(|(first, stride)| stride.saturating_mul(15).saturating_add(15).saturating_add(first));
-        place(at).or_else(|| unaligned(at, READ_MULTIPLE)).or_else(|| {
+        place(at).or_else(|| unaligned(at, multiple)).or_else(|| {
             last.filter(|last| *last >= declared.length)
                 .map(|last| MatrixProblem::PastEnd {
                     last,
                     length: declared.length,
                 })
         })
+    };
+    // A factor of shared halves.
+    let halves = |held: SharedId, at: &[ExpressionId; 2]| {
+        if program
+            .shared
+            .get(held.index())
+            .is_some_and(|declared| declared.element.is_some())
+        {
+            return Some(MatrixProblem::NotHalves);
+        }
+        shared(held, at, READ_MULTIPLE)
     };
     // A matrix of a buffer read as halves and nothing else.
     let storage = |storage: StorageId, at: &[ExpressionId; 2]| {
@@ -2723,7 +2742,7 @@ pub fn matrix_error(
             ..
         } => halves(*left, left_at).or_else(|| storage(*right, right_at)),
         Statement::FactorLoad { from, at, .. } => match from {
-            MatrixMemory::Halves(shared) => halves(*shared, at),
+            MatrixMemory::Shared(shared) => halves(*shared, at),
             MatrixMemory::Storage(buffer) => storage(*buffer, at),
         },
         Statement::MatrixWrite { matrix, to, at, .. } => {
@@ -2740,8 +2759,17 @@ pub fn matrix_error(
                     }
                     place(at).or_else(|| unaligned(at, WRITE_MULTIPLE)).or_else(overlapping)
                 }
-                (Sums::Half, MatrixMemory::Halves(shared)) => halves(*shared, at).or_else(overlapping),
-                (sums, _) => Some(MatrixProblem::Sums(sums)),
+                (sums, MatrixMemory::Shared(held)) => {
+                    match program.shared.get(held.index()).map(|declared| declared.element) {
+                        None => Some(MatrixProblem::Undefined),
+                        Some(None) if sums == Sums::Half => shared(*held, at, READ_MULTIPLE).or_else(overlapping),
+                        Some(Some(Type::Float)) if sums == Sums::Float => {
+                            shared(*held, at, WRITE_MULTIPLE).or_else(overlapping)
+                        }
+                        Some(_) => Some(MatrixProblem::Sums(sums)),
+                    }
+                }
+                (Sums::Half, MatrixMemory::Storage(_)) => Some(MatrixProblem::Sums(Sums::Half)),
             }
         }
         _ => None,

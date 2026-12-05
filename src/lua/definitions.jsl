@@ -649,8 +649,8 @@ end
 --- A 16×16 matrix of sums, from `shader.matrix`. `:add` adds the product of a matrix of shared
 --- halves, its rows `leftStride` apart, and one in a storage buffer of `UInt`s read as halves, its
 --- columns `rightStride` apart; `:write` writes its columns `stride` apart, at least 16: one of float
---- sums to a storage buffer of `Float`s, and one of half sums to shared halves. `:addProduct` adds
---- the product of a loaded left factor and a loaded right one.
+--- sums to a storage buffer of `Float`s or to `shader.shared` `Float`s, and one of half sums to shared
+--- halves. `:addProduct` adds the product of a loaded left factor and a loaded right one.
 declare extern type ShaderMatrix with
   function addProduct(self, left: ShaderFactor, right: ShaderFactor): ()
   function add(

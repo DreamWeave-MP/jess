@@ -147,7 +147,7 @@ fn half_sums_are_written_to_shared_halves() {
     let (zero, one, eight, stride) = (site.uint(0), site.uint(1), site.uint(8), site.uint(16));
     let half = site.matrix(Sums::Half).unwrap();
     let float = site.matrix(Sums::Float).unwrap();
-    let to = MatrixMemory::Halves(halves);
+    let to = MatrixMemory::Shared(halves);
     assert_eq!(
         problem(site.write_matrix(half, MatrixMemory::Storage(output), [zero, stride])),
         MatrixProblem::Sums(Sums::Half)
@@ -157,7 +157,7 @@ fn half_sums_are_written_to_shared_halves() {
         MatrixProblem::Sums(Sums::Float)
     );
     assert_eq!(
-        problem(site.write_matrix(half, MatrixMemory::Halves(short), [zero, stride])),
+        problem(site.write_matrix(half, MatrixMemory::Shared(short), [zero, stride])),
         MatrixProblem::Short(255)
     );
     assert_eq!(
@@ -413,7 +413,7 @@ fn factors_lower_to_loads_and_products() {
     let (first, second) = (site.matrix(Sums::Float).unwrap(), site.matrix(Sums::Float).unwrap());
     let left = site.factor(Side::Left).unwrap();
     let right = site.factor(Side::Right).unwrap();
-    site.load_factor(left, MatrixMemory::Halves(halves), [zero, stride]).unwrap();
+    site.load_factor(left, MatrixMemory::Shared(halves), [zero, stride]).unwrap();
     site.load_factor(right, MatrixMemory::Storage(input), [zero, stride]).unwrap();
     site.add_product(first, left, right).unwrap();
     site.add_product(second, left, right).unwrap();
@@ -458,15 +458,15 @@ fn a_badly_used_factor_is_refused() {
     assert_eq!(mismatch(site.add_product(matrix, left, left)), LocalKind::Factor(Side::Right));
     assert_eq!(mismatch(site.add_product(left, left, right)), LocalKind::Matrix(Sums::Float));
     assert_eq!(
-        mismatch(site.load_factor(matrix, MatrixMemory::Halves(halves), at)),
+        mismatch(site.load_factor(matrix, MatrixMemory::Shared(halves), at)),
         LocalKind::Factor(Side::Left)
     );
     assert_eq!(
-        problem(site.load_factor(left, MatrixMemory::Halves(short), at)),
+        problem(site.load_factor(left, MatrixMemory::Shared(short), at)),
         MatrixProblem::Short(255)
     );
     assert_eq!(
-        problem(site.load_factor(left, MatrixMemory::Halves(halves), [stride, stride])),
+        problem(site.load_factor(left, MatrixMemory::Shared(halves), [stride, stride])),
         MatrixProblem::PastEnd { last: 271, length: 256 }
     );
     assert_eq!(
@@ -507,4 +507,54 @@ fn a_factor_is_loaded_where_all_of_the_workgroup_is() {
         }),
         [MatrixProblem::Apart]
     );
+}
+
+/// A matrix of float sums is written to shared floats, which a factor is never read from.
+#[test]
+fn float_sums_are_written_to_shared_floats() {
+    let mut builder = ProgramBuilder::compute([32, 1, 1]);
+    let mut site = builder.site();
+    let [_, output] = buffers(&mut site);
+    site.enter(Stage::Compute).unwrap();
+    let floats = site.shared(Type::Float, 256).unwrap();
+    let vectors = site.shared(Type::Vec4f, 256).unwrap();
+    let (zero, four, stride) = (site.uint(0), site.uint(4), site.uint(16));
+    let half = site.matrix(Sums::Half).unwrap();
+    let float = site.matrix(Sums::Float).unwrap();
+    let to = MatrixMemory::Shared(floats);
+    assert_eq!(
+        problem(site.write_matrix(half, to, [zero, stride])),
+        MatrixProblem::Sums(Sums::Half)
+    );
+    assert_eq!(
+        problem(site.write_matrix(float, MatrixMemory::Shared(vectors), [zero, stride])),
+        MatrixProblem::Sums(Sums::Float)
+    );
+    assert_eq!(
+        problem(site.write_matrix(float, to, [four, stride])),
+        MatrixProblem::PastEnd { last: 259, length: 256 }
+    );
+    let left = site.factor(Side::Left).unwrap();
+    assert_eq!(
+        problem(site.load_factor(left, MatrixMemory::Shared(floats), [zero, stride])),
+        MatrixProblem::NotHalves
+    );
+    site.write_matrix(float, to, [zero, stride]).unwrap();
+    site.barrier().unwrap();
+    let read = site
+        .load(
+            Place::new(PlaceRoot::Shared(floats), &[Step::Index(four.expression())]).unwrap(),
+            &[four],
+        )
+        .unwrap();
+    let place = Place::new(PlaceRoot::Storage(output), &[Step::Index(four.expression())]).unwrap();
+    site.write(place, read, &[four]).unwrap();
+    let source = wgsl::lower(&builder.finish().unwrap()).unwrap().source;
+    for line in [
+        "var<workgroup> h0: array<f32, 256>;",
+        "let to_at = min(0u, 256u - 16u - 15u * to) / 4u * 4u;",
+        "coopStore(sum, &h0[to_at], to);",
+    ] {
+        assert!(source.contains(line), "{line}\n{source}");
+    }
 }

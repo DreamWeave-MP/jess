@@ -552,7 +552,7 @@ impl Lowering<'_> {
                 }
                 Statement::FactorLoad { factor, from, at, .. } => {
                     let (array, length) = match from {
-                        MatrixMemory::Halves(shared) => (
+                        MatrixMemory::Shared(shared) => (
                             format!("h{}", shared.index()),
                             format!("{}u", self.program.shared[shared.index()].length),
                         ),
@@ -577,10 +577,14 @@ impl Lowering<'_> {
                 }
                 Statement::MatrixWrite { matrix, to, at, .. } => {
                     let (array, length, multiple) = match to {
-                        MatrixMemory::Halves(shared) => (
+                        MatrixMemory::Shared(shared) => (
                             format!("h{}", shared.index()),
                             format!("{}u", self.program.shared[shared.index()].length),
-                            READ_MULTIPLE,
+                            if halves(self.program, *shared) {
+                                READ_MULTIPLE
+                            } else {
+                                WRITE_MULTIPLE
+                            },
                         ),
                         MatrixMemory::Storage(storage) => {
                             let buffer = self.buffer(*storage);
