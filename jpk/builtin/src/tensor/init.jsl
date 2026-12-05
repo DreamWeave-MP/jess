@@ -436,6 +436,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `attend` | `heads`, `sharing`, `dimensions`, `capacity`, `block` | `query`, `keys`, `values` | `spans` | first position |
 | `gather` | `heads`, `sharing`, `dimensions`, `capacity`, `subgroup` | `spans` | `output` | first position |
 | `flash` | `heads`, `sharing`, `dimensions`, `capacity`, `block` | `query`, `keys`, `values` | `output` | first position |
+| `flashHalves` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys`, `values` | `output` | first position |
 | `topChunks` | `total`, `count` | `input` | `found` | |
 | `topMerge` | `lists`, `count` | `found` | `best` | |
 
@@ -479,6 +480,12 @@ has four whole numbers a run can change without a pipeline or a bind group being
   block and goes over every span itself, so it is the faster where a run fills the device. It takes
   heads whose fours divide 128, which `tensor.kernels.flashes` says, and a graph uses it for its
   runs of several.
+- `flashHalves` is `flash` by a device's own matrices, where every subgroup is 32 wide: a workgroup
+  takes sixteen positions, and a subgroup each of the heads that share keys. It goes over the rows
+  they see twice, once for each position's largest score, then for its answer. Queries, keys,
+  values, and the chances it weighs them by are halves: a number past 65504 makes a NaN. It takes
+  heads of whole sixteens, up to eight to a key head, which `tensor.kernels.flashesHalves` says, and
+  a graph uses it on such a device where its runs are whole sixteens.
 - `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, the
   largest first, the first of equals first, and at most 512 of them. `tensor.kernels.topCandidates` is how many `found` holds.
   `tensor.kernels.topRounds(total, count)` gives the `lists` of each `topMerge` in turn, each reading

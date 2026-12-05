@@ -683,8 +683,16 @@ local function graph(tools: Tools, options: Options): Graph
       -- A run of several goes over every span in one pass, and a run of one splits the spans between
       -- workgroups, then gathers what they found.
       local flashing = blocked and kernels.flashes(blocked)
-      if blocked and flashing then
-        add(`{name} flash`, kernels.flash(blocked), true, { query = asked, keys = keys, values = answers, output = name }, step)
+      -- A device with matrices of its own, and subgroups of 32, takes sixteen positions at a time by them.
+      local halving = device.matrices
+        and device.limits.leastSubgroup == 32
+        and device.limits.mostSubgroup == 32
+        and positions % 16 == 0
+        and kernels.flashesHalves(spec)
+      if blocked and (flashing or halving) then
+        flashing = true
+        local kernel = if halving then kernels.flashHalves(spec) else kernels.flash(blocked)
+        add(`{name} flash`, kernel, true, { query = asked, keys = keys, values = answers, output = name }, step)
         passes[#passes].joined = true
       end
 

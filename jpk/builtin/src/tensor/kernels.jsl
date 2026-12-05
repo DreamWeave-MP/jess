@@ -2106,6 +2106,198 @@ function kernels.flash(spec: Attention): Kernel
   )
 end
 
+--- The rows of keys `flashHalves` takes at a time, and the most bytes a workgroup of it shares, the
+--- least a device does.
+local FlashRows, FlashShared = 16, 16384
+
+--- What a workgroup of `flashHalves` shares: a span of keys as halves, with the queries in their
+--- place first, its values turned, and for each subgroup its scores, their chances, and its totals.
+local function flashBytes(spec: Attention): number
+  local dimensions, sharing = spec.dimensions, spec.sharing
+  return FlashRows * (dimensions + 8) * 2 + dimensions * FlashRows * 2 + sharing * (Side * Side * 6 + Side * 4)
+end
+
+--- Whether `flashHalves` takes this attention: heads of whole sixteens, a subgroup for each head that
+--- shares keys, and what they share in what any device shares.
+function kernels.flashesHalves(spec: Attention): boolean
+  local dimensions, sharing = spec.dimensions, spec.sharing
+  return dimensions % Side == 0
+    and sharing >= 1
+    and sharing <= 8
+    and FlashRows * (dimensions + 8) >= sharing * Side * Side
+    and flashBytes(spec) <= FlashShared
+end
+
+--- `flash` by a device's own matrices, on a device whose subgroups are always 32 wide: a workgroup
+--- takes the heads that share a head of keys and values, a subgroup each, at sixteen positions. It
+--- goes over the rows they see twice, the first time for each position's largest score, so that
+--- the second adds every row's share of the values into the same sums. Queries, keys, and values
+--- are multiplied as halves, which a number past 65504 makes a NaN of.
+function kernels.flashHalves(spec: Attention): Kernel
+  local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
+  positive('flashHalves', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity })
+  if not kernels.flashesHalves(spec) then
+    error(`@jess/tensor: flashHalves can't take {sharing} heads of {dimensions} a key head`)
+  end
+
+  local keyHeads, parts, fours = heads // sharing, dimensions // Side, dimensions // 4
+  local stride, size = dimensions + 8, sharing * 32
+  local scale = 1 / math.sqrt(dimensions)
+  return compute(
+    `flash halves {heads}/{sharing}x{dimensions} of {capacity}`,
+    { size },
+    true,
+    { query = shader.float, keys = shader.vec4, values = shader.vec4 },
+    { output = shader.float },
+    function(frame)
+      local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
+      local keyHead, opening = frame.group.x, frame.group.y * uint(Side)
+      local subgroup, lane = frame.builtin.subgroupId, frame.builtin.subgroupInvocationId
+      -- What the last position sees, and the spans of rows that holds.
+      local count = shader.min(frame.at.x + opening + uint(Side), uint(capacity))
+      local used = (count + uint(FlashRows - 1)) / uint(FlashRows)
+      local held, turned = shader.halves(FlashRows * stride), shader.halves(dimensions * FlashRows)
+      local scores, chances = shader.shared(shader.float, sharing * Side * Side), shader.halves(sharing * Side * Side)
+      local totals = shader.shared(shader.float, sharing * Side)
+      local region = subgroup * uint(Side * Side)
+      -- A lane of the first sixteen keeps a position: the rows it sees, and where its scores start in
+      -- the subgroup's, which a matrix writes a column at a time, and its chances, a row at a time.
+      local seen = shader.min(frame.at.x + opening + lane + uint(1), uint(capacity))
+      local scored, row = region + lane, region + lane * uint(Side)
+
+      -- Each subgroup's queries, sixteen of their numbers at a time, put where the keys go after.
+      local asked: { ShaderFactor } = {}
+      for part = 1, parts do
+        each(Side * Side * sharing // size, function(round)
+          local item = round * uint(size) + index
+          local head = item / uint(Side * Side)
+          local position = opening + item / uint(Side) % uint(Side)
+          local at = (position * uint(heads) + keyHead * uint(sharing) + head) * uint(dimensions)
+          held:write(item, query[at + uint((part - 1) * Side) + item % uint(Side)])
+        end)
+
+        shader.barrier()
+        asked[part] = shader.factor 'left'
+        asked[part]:load(held, region, Side)
+        shader.barrier()
+      end
+
+      -- Puts the span from `start` of `from` in its place, a row past what the block sees reading
+      -- the last it sees, which counts for nothing.
+      local function load(from: ShaderExpr, start: ShaderExpr, put: (item: ShaderExpr, value: ShaderExpr) -> ())
+        each(math.ceil(FlashRows * fours / size), function(round)
+          local item = round * uint(size) + index
+          local function one()
+            local at = shader.min(start + item / uint(fours), count - uint(1))
+            put(item, from[(at * uint(keyHeads) + keyHead) * uint(fours) + item % uint(fours)])
+          end
+
+          if FlashRows * fours % size == 0 then
+            one()
+            return
+          end
+
+          shader.when(shader.less(item, uint(FlashRows * fours)), one)
+        end)
+      end
+
+      local function keyed(item: ShaderExpr, value: ShaderExpr)
+        held:write(item / uint(fours) * uint(stride) + item % uint(fours) * uint(4), value)
+      end
+
+      -- The scores of the span the keys hold, written to the subgroup's own.
+      local function score()
+        local sum = shader.matrix()
+        for part = 1, parts do
+          local key = shader.factor 'right'
+          key:load(held, uint((part - 1) * Side), stride)
+          sum:addProduct(asked[part], key)
+        end
+
+        sum:write(scores, region, Side)
+        shader.barrier()
+      end
+
+      local largest = shader.var(shader.float(Unseen))
+      shader.loop(used, function(span)
+        local start = span * uint(FlashRows)
+        load(keys, start, keyed)
+        shader.barrier()
+        score()
+        shader.when(shader.less(lane, uint(Side)), function()
+          each(FlashRows, function(column)
+            local counts = shader.less(start + column, seen)
+            local score = scores[scored + column * uint(Side)]
+            largest:set(shader.select(counts, shader.max(largest.value, score), largest.value))
+          end)
+        end)
+
+        shader.barrier()
+      end)
+
+      local total = shader.var(shader.float(0))
+      local sums: { ShaderMatrix } = {}
+      for part = 1, parts do
+        sums[part] = shader.matrix()
+      end
+
+      shader.loop(used, function(span)
+        local start = span * uint(FlashRows)
+        load(keys, start, keyed)
+        -- Each value's numbers go down a column, a row of keys apart.
+        load(values, start, function(item, value)
+          local first = item % uint(fours) * uint(4 * FlashRows) + item / uint(fours)
+          for number, component in { value.x, value.y, value.z, value.w } do
+            turned:write(first + uint((number - 1) * FlashRows), component)
+          end
+        end)
+
+        shader.barrier()
+        score()
+        shader.when(shader.less(lane, uint(Side)), function()
+          each(FlashRows, function(column)
+            local chance = shader.exp((scores[scored + column * uint(Side)] - largest.value) * scale)
+            chance = shader.select(shader.less(start + column, seen), chance, 0)
+            total:set(total.value + chance)
+            chances:write(row + column, chance)
+          end)
+        end)
+
+        shader.barrier()
+        local weighed = shader.factor 'left'
+        weighed:load(chances, region, Side)
+        for part, sum in sums do
+          local value = shader.factor 'right'
+          value:load(turned, uint((part - 1) * Side * FlashRows), FlashRows)
+          sum:addProduct(weighed, value)
+        end
+
+        shader.barrier()
+      end)
+
+      shader.when(shader.less(lane, uint(Side)), function()
+        shader.write(totals, subgroup * uint(Side) + lane, total.value)
+      end)
+
+      local head = keyHead * uint(sharing) + subgroup
+      for part, sum in sums do
+        sum:write(scores, region, Side)
+        shader.barrier()
+        each(Side * Side // 32, function(round)
+          local item = round * uint(32) + lane
+          local position = item % uint(Side)
+          local at = ((opening + position) * uint(heads) + head) * uint(dimensions) + uint((part - 1) * Side)
+          local answer = scores[region + item] / totals[subgroup * uint(Side) + position]
+          shader.write(frame.pass.output, at + item / uint(Side), answer)
+        end)
+
+        shader.barrier()
+      end
+    end,
+    function(positions) return { keyHeads, math.ceil(positions / Side) } end
+  )
+end
+
 --- Whether (`value`, `index`) comes before (`other`, `beside`): larger, or first of equals.
 local function before(
   value: ShaderExpr,

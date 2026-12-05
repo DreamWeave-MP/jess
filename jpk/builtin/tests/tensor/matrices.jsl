@@ -238,6 +238,82 @@ suite.describe('matrices', function()
     end)
   end
 
+  -- Queries, keys, and values in 512ths up to 2 are exact halves, so what is rounded is each
+  -- chance, to a half, and an answer is off by that much of the largest value, and a float's
+  -- rounding of the sums. A run of one only fills the cache, so the next starts past its first row.
+  for _, case in { { 4, 2, 32, { 1, 16, 48 } }, { 8, 4, 128, { 32, 1, 16 } } } do
+    local heads, sharing, dimensions = case[1] :: number, case[2] :: number, case[3] :: number
+    suite.it(`attend sixteen positions at a time, {sharing} heads of {dimensions} a key head`, function()
+      if not splitting then
+        return
+      end
+
+      local capacity = 70
+      local spec: tensor.Attention = { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity }
+      expect(tensor.kernels.flashesHalves(spec)).toBe(true)
+      local shared = heads // sharing
+      local keys = floats(table.create(capacity * shared * dimensions, 0))
+      local values = floats(table.create(capacity * shared * dimensions, 0))
+      local rows: { { number } }, answers: { { number } } = {}, {}
+      local position = 0
+      local function random(count: number): { number }
+        local made = table.create(count, 0)
+        for index in made do
+          made[index] = math.random(-1024, 1024) / 512
+        end
+
+        return made
+      end
+
+      for _, positions in case[4] :: { number } do
+        local key, value = random(positions * shared * dimensions), random(positions * shared * dimensions)
+        local query = random(positions * heads * dimensions)
+        for row = 0, positions * shared - 1 do
+          table.insert(rows, table.move(key, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
+          table.insert(answers, table.move(value, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
+        end
+
+        local store = tensor.kernels.store { columns = shared * dimensions }
+        for _, pair in { { floats(key), keys }, { floats(value), values } } do
+          local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
+          bound:at { position }
+          bound:run(positions)
+        end
+
+        if positions == 1 then
+          position += 1
+          continue
+        end
+
+        local output = floats(table.create(positions * heads * dimensions, 7))
+        local kernel = tensor.kernels.flashHalves(spec)
+        local bound = engine:bind(kernel, { query = floats(query), keys = keys, values = values, output = output })
+        bound:at { position }
+        bound:run(positions)
+        local found = output:read(0, positions * heads * dimensions * 4)
+        for row = 0, positions * heads - 1 do
+          local seen, group = position + row // heads + 1, row % heads // sharing
+          local asked = table.move(query, row * dimensions + 1, (row + 1) * dimensions, 1, {})
+          local known, told: { { number } } = {}, {}
+          for index = 0, seen - 1 do
+            known[index + 1] = rows[index * shared + group + 1]
+            told[index + 1] = answers[index * shared + group + 1]
+          end
+
+          for at, expected in oracle.attend(asked, known, told) do
+            local answer = buffer.readf32(found, (row * dimensions + at - 1) * 4)
+            local allowed = 2 * 2 * Half + 64 * Unit
+            if not (math.abs(answer - expected) <= allowed) then
+              error(`{kernel.key} at {position}, row {row}, {at}: {answer}, not {expected} within {allowed}`)
+            end
+          end
+        end
+
+        position += positions
+      end
+    end)
+  end
+
   -- Each subgroup multiplies its own block by the identity and writes it where its own goes, but the
   -- second, which a condition on its index keeps from writing.
   suite.it('belong each to its subgroup', function()
