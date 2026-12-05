@@ -390,3 +390,38 @@ fn a_scripts_table_nothing_could_use_is_refused() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+/// The driver frees its memory as the process exits, whoever is still copying a file into it.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_script_that_ends_while_a_file_loads_exits_as_any_other() {
+    let root = temp_dir_path("ends-loading");
+    drop(fs::remove_dir_all(&root));
+    fs::create_dir_all(&root).unwrap();
+    let file = fs::File::create(root.join("weights")).unwrap();
+    file.set_len(64 << 20).unwrap();
+    let script = root.join("load.jsl");
+    fs::write(
+        &script,
+        "local device = jess.gpu.device { power = 'high' }\n\
+         local target = device:buffer(64 * 2 ^ 20, 'storage')\n\
+         local load = target:writeFile(0, ..., 0, 64 * 2 ^ 20)\n\
+         print(load.size)\n",
+    )
+    .unwrap();
+    for _ in 0..4 {
+        let output = jess()
+            .args(["run", "--capability", "filesystem.read"])
+            .arg(&script)
+            .arg(root.join("weights"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("no GPU adapter") {
+            eprintln!("SKIPPED a_script_that_ends_while_a_file_loads: no wgpu adapter on this machine");
+            break;
+        }
+        assert!(output.status.success(), "{:?} {stderr}", output.status);
+    }
+    fs::remove_dir_all(&root).unwrap();
+}

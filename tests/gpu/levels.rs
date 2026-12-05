@@ -144,7 +144,10 @@ fn a_mip_chain_is_drawn_level_by_level_inside_one_target() {
     let pixels = gpu.read_buffer(&bytes, 0, ROW * 4).unwrap();
     let red = pixels[0];
     assert!((63..=65).contains(&red), "a quarter of 255, not {red}");
-    assert_eq!(pixels[3 * ROW_BYTES + 12..3 * ROW_BYTES + 16], [red, 0, 0, 64]);
+    // A quarter of 255 is halfway between two bytes, and a driver may round either way.
+    let corner = &pixels[3 * ROW_BYTES + 12..3 * ROW_BYTES + 16];
+    assert_eq!(corner[..3], [red, 0, 0]);
+    assert!((63..=64).contains(&corner[3]), "a quarter of 255, not {}", corner[3]);
 }
 
 #[test]

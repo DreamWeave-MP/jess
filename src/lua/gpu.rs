@@ -42,7 +42,10 @@ pub fn module(runtime: &Runtime, jess: &Rc<Jess>) -> l3i::Result<Table> {
         move |call: &l3i::bind::Call<'_>, given: Option<l3i::stack::ValueView<'_>>| {
             guard(&state, "jess.gpu.device", DEVICE_CAPABILITY)?;
             #[cfg(feature = "gpu")]
-            return opened.device(device::power(call, given)?);
+            return opened.device(
+                device::wanted(call, given)?,
+                crate::lua::granted(&state, l3i::fs::READ_CAPABILITY),
+            );
             #[cfg(not(feature = "gpu"))]
             let _ = (call, given);
             #[cfg(not(feature = "gpu"))]

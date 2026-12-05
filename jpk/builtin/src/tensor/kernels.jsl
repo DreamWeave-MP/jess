@@ -1,0 +1,2716 @@
+--!strict
+-- @jess/tensor's kernels: each function writes a compute program for one shape. Activations are
+-- floats, a row for each position; a program runs as many positions as it is dispatched over.
+--
+-- A program that depends on where it runs has a uniform, `at`: four whole numbers that its own
+-- comment names. Nothing here uses an optional feature of a device but unpacking halves and, in
+-- `multiplyHalves`, its matrices, which the caller says it has.
+local formats = require './formats'
+
+local shader = jess.shader
+
+--- A program to build, the buffers it binds by name, whether it has `at`, and how many workgroups
+--- cover `positions` positions. `key` names the program: two kernels of one key build the same.
+--- `length` is how many positions of a cache it looks at, for a kernel that looks at one.
+export type Kernel = {
+  key: string,
+  build: () -> ShaderProgram,
+  at: boolean,
+  reads: { string },
+  writes: { string },
+  workgroups: (positions: number, length: number) -> { number },
+}
+
+--- One step of a chain: its name, and the input it takes beside the result so far or a number.
+export type Step = { string | number }
+
+--- `heads` queries of `dimensions` numbers a position, each `sharing` of them one head of a cache of
+--- `capacity` rows.
+--- `subgroup` is what `tensor.Engine` says of its subgroups, and `block` how many positions a
+--- workgroup of `attend` takes, 1 unless it says.
+export type Attention = {
+  heads: number,
+  sharing: number,
+  dimensions: number,
+  capacity: number,
+  subgroup: number?,
+  block: number?,
+  --- Its keys and values are halves, four to two words, as `remember` writes them with `halfCache`.
+  halfCache: boolean?,
+}
+
+type Frame = {
+  pass: ShaderPlace,
+  at: ShaderExpr,
+  id: ShaderExpr,
+  --- The workgroup, and the invocation's place in it.
+  group: ShaderExpr,
+  index: ShaderExpr,
+  --- The rest of what the pipeline gives, read only where a kernel wants it.
+  builtin: ShaderBuiltins,
+}
+
+--- A row a decode step's invocation reads: the word it starts in, and the half that starts it
+--- (`opening`), what `at` reads a word of it by, and the sum so far.
+type Held = {
+  row: ShaderExpr,
+  start: ShaderExpr,
+  parity: number,
+  odd: ShaderExpr?,
+  at: formats.At,
+  opening: ShaderExpr,
+  sum: ShaderVar,
+}
+
+local WorkgroupSize = 64
+
+--- The most invocations that share a row of a decode step's multiply, unless it has too few rows
+--- to keep the device busy: then up to `MostWideLanes`, until it has `Busy` invocations in all.
+--- Measured on the model's shapes, more lanes serve long rows and fewer rows an invocation short
+--- ones: lanes go up first only while each keeps `LongRow` units to read.
+local MostLanes = 32
+local MostWideLanes = 256
+local Busy = 32768
+local LongRow = 4
+--- How many lanes a round of a reduction folds into one.
+local Fold = 8
+
+local kernels = {}
+
+local function uint(value: number): ShaderExpr return shader.uint(value) end
+
+local function groups(count: number): number return math.ceil(count / WorkgroupSize) end
+
+local function positive(kernel: string, sizes: { [string]: number })
+  for name, size in sizes do
+    if size < 1 or size % 1 ~= 0 then
+      error(`@jess/tensor: {kernel}'s {name} is a whole number of at least 1, not {size}`)
+    end
+  end
+end
+
+--- A program over `reads` and `writes` (the element each holds), with `at` if it wants it.
+local function compute(
+  key: string,
+  workgroupSize: { number },
+  at: boolean,
+  reads: { [string]: ShaderType },
+  writes: { [string]: ShaderType },
+  body: (frame: Frame) -> (),
+  workgroups: (positions: number, length: number) -> { number }
+): Kernel
+  local pass: { [string]: ShaderType } = {}
+  local read: { string }, written: { string } = {}, {}
+  for name, element in reads do
+    pass[name] = shader.storage(element)
+    table.insert(read, name)
+  end
+
+  for name, element in writes do
+    pass[name] = shader.storage(element, 'readWrite')
+    table.insert(written, name)
+  end
+
+  if at then
+    pass.at = shader.vec4u
+  end
+
+  table.sort(read)
+  table.sort(written)
+  return {
+    key = key,
+    build = function()
+      return shader.compute {
+        workgroupSize = workgroupSize,
+        pass = pass,
+        compute = function(input)
+          local pass = input.pass
+          local where = if at then pass.at else shader.vec4u(uint(0), uint(0), uint(0), uint(0))
+          local builtin = input.builtin
+          body {
+            pass = pass,
+            at = where,
+            id = builtin.globalInvocationId,
+            group = builtin.workgroupId,
+            index = builtin.localInvocationIndex,
+            builtin = builtin,
+          }
+        end,
+      }
+    end,
+    at = at,
+    reads = read,
+    writes = written,
+    workgroups = workgroups,
+  }
+end
+
+--- What holds a row of `columns` activations: vectors where they fill whole ones.
+local function elementOf(columns: number): ShaderType
+  return if columns % 4 == 0 then shader.vec4 else shader.float
+end
+
+--- Four activations from element `index` of a row that starts at `first` (in whichever element the
+--- row is held in), an index counted in fours.
+local function four(place: ShaderExpr, columns: number, first: ShaderExpr, index: ShaderExpr): ShaderExpr
+  if columns % 4 == 0 then
+    return place[first + index]
+  end
+
+  local start = first + index * uint(4)
+  return shader.vec4(place[start], place[start + uint(1)], place[start + uint(2)], place[start + uint(3)])
+end
+
+--- Runs `body` over 0 to `count` - 1, without a loop for one.
+local function each(count: number, body: (index: ShaderExpr) -> ())
+  if count == 1 then
+    body(uint(0))
+  elseif count > 1 then
+    shader.loop(count, body)
+  end
+end
+
+--- Reads `weights` from word `start`, whose blocks begin `parity` halves of a word later, and one
+--- more where `odd` holds, which only the GPU knows.
+local function reader(weights: ShaderExpr, start: ShaderExpr, parity: number, odd: ShaderExpr?): formats.Reader
+  local fetched: { [number]: ShaderExpr } = {}
+  local function fetch(word: number): ShaderExpr
+    local known = fetched[word]
+    if known then
+      return known
+    end
+
+    local value = weights[start + uint(word)]
+    fetched[word] = value
+    return value
+  end
+
+  local function word(place: number): ShaderExpr
+    if place % 2 == 0 then
+      return fetch(place // 2)
+    end
+
+    local first, second = fetch(place // 2), fetch(place // 2 + 1)
+    return shader.bitOr(shader.shiftRight(first, uint(16)), shader.shiftLeft(second, uint(16)))
+  end
+
+  local function half(place: number): ShaderExpr
+    return shader.bitAnd(shader.shiftRight(fetch(place // 2), uint(place % 2 * 16)), uint(0xffff))
+  end
+
+  local function either(read: (place: number) -> ShaderExpr, place: number): ShaderExpr
+    return if odd then shader.select(odd, read(place + 1), read(place)) else read(place)
+  end
+
+  return {
+    word = function(place) return either(word, parity + place) end,
+    half = function(place) return either(half, parity + place) end,
+  }
+end
+
+--- The word a run of halves starts in and whether it starts in its second half, which is known where
+--- `stride`, what the run's place is a multiple of, is even, and is otherwise what the last says. One
+--- program that reads either is smaller than one for each, and faster.
+local function aligned(
+  base: ShaderExpr,
+  phase: number,
+  stride: number,
+  index: ShaderExpr
+): (ShaderExpr, number, ShaderExpr?)
+  if stride % 2 == 0 then
+    return base + index * uint(stride // 2), phase, nil
+  end
+
+  local place = index * uint(stride) + uint(phase)
+  local start = base + shader.shiftRight(place, uint(1))
+  return start, 0, shader.equal(shader.bitAnd(place, uint(1)), uint(1))
+end
+
+--- Runs `body` over the blocks of a row, two at a time where a block takes an odd half.
+local function blocks(
+  format: formats.Format,
+  columns: number,
+  weights: ShaderExpr,
+  start: ShaderExpr,
+  parity: number,
+  odd: ShaderExpr?,
+  body: (index: ShaderExpr, read: formats.Reader) -> ()
+)
+  local count = columns // format.elements
+  local together = if format.halves % 2 == 0 then 1 else 2
+  local function run(first: ShaderExpr, size: number)
+    local word = start + first * uint(format.halves * together // 2)
+    for part = 0, size - 1 do
+      local index = if together == 1 then first else first * uint(2) + uint(part)
+      body(index, reader(weights, word, parity + part * format.halves, odd))
+    end
+  end
+
+  each(count // together, function(index) run(index, together) end)
+  if count % together > 0 then
+    run(uint(count // together), count % together)
+  end
+end
+
+-- What rounds to the largest half is under this, and the bits of a half that is no number.
+-- And of a float.
+local LargestHalf, HalfNaN, FloatNaN = 65520, 0x7e00, 0x7fc00000
+
+--- Writes the four numbers of `value` as halves to the two words from `place` times two of `output`:
+--- each past 65504 as a NaN, as `halves` has it.
+local function writeHalves(output: ShaderExpr, place: ShaderExpr, value: ShaderExpr)
+  local function pack(pair: ShaderExpr): ShaderExpr
+    local low = shader.less(shader.abs(pair.x), LargestHalf)
+    local high = shader.less(shader.abs(pair.y), LargestHalf)
+    local held = shader.vec2(shader.select(low, pair.x, 0), shader.select(high, pair.y, 0))
+    local lost = shader.bitOr(
+      shader.select(low, uint(0), uint(HalfNaN)),
+      shader.select(high, uint(0), uint(HalfNaN * 2 ^ 16))
+    )
+
+    return shader.bitOr(shader.pack2x16float(held), lost)
+  end
+
+  shader.write(output, place * uint(2), pack(value.xy))
+  shader.write(output, place * uint(2) + uint(1), pack(value.zw))
+end
+
+--- What a cache of keys or values is bound as: floats four at a time, or with `halfCache` words, two
+--- for every four halves.
+local function cacheType(halfCache: boolean?): ShaderType
+  return if halfCache then shader.uint else shader.vec4
+end
+
+--- The four numbers from `index` times four of a cache bound as `cacheType` says.
+local function cached(cache: ShaderExpr, index: ShaderExpr, halfCache: boolean?): ShaderExpr
+  if not halfCache then
+    return cache[index]
+  end
+
+  local low = shader.unpack2x16float(cache[index * uint(2)])
+  local high = shader.unpack2x16float(cache[index * uint(2) + uint(1)])
+  return shader.vec4(low.x, low.y, high.x, high.y)
+end
+
+--- What `chain` or `norm` writes: `output`, `halves` beside it, or only `halves`, of rows of whole
+--- fours.
+local function written(
+  kernel: string,
+  columns: number,
+  spec: { halves: boolean?, floats: boolean? }
+): { [string]: ShaderType }
+  local writes: { [string]: ShaderType } = {}
+  if spec.floats ~= false then
+    writes.output = elementOf(columns)
+  elseif not spec.halves then
+    error(`@jess/tensor: {kernel} without floats writes halves`)
+  end
+
+  if not spec.halves then
+    return writes
+  end
+
+  if columns % 4 ~= 0 then
+    error(`@jess/tensor: {kernel} writes halves of whole fours, not {columns} a row`)
+  end
+
+  writes.halves = shader.uint
+  return writes
+end
+
+--- What a kernel's key says of what `written` says it writes.
+local function writing(spec: { halves: boolean?, floats: boolean? }): string
+  return if not spec.halves then '' elseif spec.floats == false then ' halves only' else ' halves'
+end
+
+--- Activations as halves, two to a word, for `multiplyHalves`. One that is past 65504 doesn't fit, and
+--- WGSL says nothing of what it would become: it is written as a NaN, which what it is multiplied by
+--- becomes too, so that an answer it spoils is not mistaken for one.
+function kernels.halves(spec: { columns: number }): Kernel
+  local columns = spec.columns
+  positive('halves', { columns = columns })
+  if columns % 4 ~= 0 then
+    error(`@jess/tensor: halves takes whole fours, not {columns} a row`)
+  end
+
+  local fours = columns // 4
+  return compute(
+    `halves {columns}`,
+    { WorkgroupSize },
+    false,
+    { input = shader.vec4 },
+    { output = shader.uint },
+    function(frame)
+      local at = frame.id.x
+      shader.when(shader.less(at, uint(fours)), function()
+        local place = frame.id.y * uint(fours) + at
+        writeHalves(frame.pass.output, place, shader.var(frame.pass.input[place]).value)
+      end)
+    end,
+    function(positions) return { groups(fours), positions } end
+  )
+end
+
+--- The most positions `multiplyHalves` holds at once, and the sixteen a matrix does. It holds fewer,
+--- down to `Narrow`, where a matrix has too few rows for `Crowd` workgroups: what was fastest where it
+--- was measured.
+local Wide, Side, Narrow, Crowd = 128, 16, 32, 128
+
+--- The rows a workgroup of `multiplyHalves` takes, the columns it unpacks at once, and the halves
+--- a row of them takes in the memory it shares: eight more than it holds, so that the rows a matrix
+--- reads start in other banks.
+local Tall, Chunk, Stride = 32, 32, 40
+
+--- The subgroups of 32 that may split a workgroup of `multiplyHalves`, most first.
+local Splits = { 4, 2 }
+
+--- The most positions a workgroup of `multiplyHalves` holds where its sums are halves, which take half
+--- the room floats do.
+local WideHalves = 256
+
+--- Where each matrix of a pass that multiplies several binds its weights and results, and where in
+--- `at` its first word is: the same for a run of one, `multiplies`, and of several, `multiplyHalves`
+--- with `joined`, so that a graph joins both alike.
+local Joining: { { weights: string, output: string, word: (at: ShaderExpr) -> ShaderExpr } } = {
+  { weights = 'weights', output = 'output', word = function(at) return at.x end },
+  { weights = 'weights2', output = 'output2', word = function(at) return at.z end },
+  { weights = 'weights3', output = 'output3', word = function(at) return at.w end },
+}
+
+--- What the `number`th matrix of a pass that multiplies several binds its weights and results to.
+function kernels.joining(number: number): { weights: string, output: string }
+  local names = Joining[number]
+  if not names then
+    error(`@jess/tensor: a pass multiplies at most {#Joining} matrices, not {number}`)
+  end
+
+  return { weights = names.weights, output = names.output }
+end
+
+--- What `multiplyHalves` multiplies: see it.
+export type HalvesSpec = {
+  format: string,
+  rows: number,
+  columns: number,
+  total: number,
+  phase: number,
+  positions: number,
+  packed: boolean,
+  added: boolean?,
+  split: number?,
+  halfSums: boolean?,
+  widest: number?,
+  joined: { Joined }?,
+}
+
+--- The rows of every matrix `spec` multiplies.
+local function rowsOf(spec: HalvesSpec): number
+  local rows = spec.rows
+  for _, matrix in spec.joined or {} do
+    rows += matrix.rows
+  end
+
+  return rows
+end
+
+--- Whether `multiplyHalves` can multiply this much: whole matrices of a format of 256-element blocks,
+--- and up to two more of them joined, which add nothing.
+function kernels.multipliesHalves(spec: {
+  format: string,
+  rows: number,
+  columns: number,
+  total: number,
+  phase: number,
+  positions: number,
+  split: number?,
+  widest: number?,
+  added: boolean?,
+  joined: { Joined }?,
+}): boolean
+  local split = spec.split or 1
+  local joined = spec.joined or {}
+  if #joined >= #Joining or (#joined > 0 and spec.added) then
+    return false
+  end
+
+  for _, matrix in joined do
+    local whole = (matrix.format == 'q4_K' or matrix.format == 'q6_K') and matrix.phase == 0
+    if not whole or matrix.rows % (Tall * split) ~= 0 or matrix.rows % 4 ~= 0 then
+      return false
+    end
+  end
+
+  return (spec.format == 'q4_K' or spec.format == 'q6_K')
+    and spec.phase == 0
+    and table.find({ 1, 2, 4 }, split) ~= nil
+    and table.find({ Wide, WideHalves }, spec.widest or Wide) ~= nil
+    and spec.rows % (Tall * split) == 0
+    -- A split workgroup gives each subgroup whole matrices of positions.
+    and spec.positions % (Side * split) == 0
+    -- Its results start on whole sixteens of bytes, whichever position's they are.
+    and spec.total % 4 == 0
+    and spec.columns % 256 == 0
+    and spec.positions % Side == 0
+end
+
+--- How many subgroups `multiplyHalves` is fastest split between, on a device whose subgroups are
+--- always 32 wide: the most whose bigger workgroups still make `Crowd` of them at their widest, or 1.
+--- Measured, not derived.
+function kernels.splitHalves(spec: HalvesSpec): number
+  for _, split in Splits do
+    local tried = table.clone(spec)
+    tried.split, tried.halfSums, tried.widest = split, nil, nil
+    if kernels.multipliesHalves(tried) and rowsOf(spec) // (Tall * split) * math.ceil(spec.positions / Wide) >= Crowd then
+      return split
+    end
+  end
+
+  return 1
+end
+
+--- The most positions a workgroup of `multiplyHalves` holds where its sums are halves, split between
+--- four subgroups, as is the fastest: `WideHalves`, or `Wide` for rows longer than 4096 columns, whose
+--- workgroups wait longer on their reads. Nil where it can't keep them so. Measured, not derived.
+function kernels.widestHalves(spec: HalvesSpec): number?
+  local tried = table.clone(spec)
+  tried.split, tried.halfSums = 4, true
+  tried.widest = if spec.columns > 4096 then Wide else WideHalves
+  return if kernels.multipliesHalves(tried) then tried.widest else nil
+end
+
+--- A matrix of `multiplyHalves`: its format, rows, and the rows of its results, where its weights and
+--- results are bound, and which of `at` its first word is.
+type HalvesMatrix = {
+  format: formats.Format,
+  rows: number,
+  total: number,
+  weights: string,
+  output: string,
+  word: (at: ShaderExpr) -> ShaderExpr,
+}
+
+--- `multiply` over halves, by a device's own matrices: `positions` is all a run has room for, and
+--- the rows past a shorter run's last hold nothing. With `split` above 1, a workgroup of that many
+--- subgroups of 32 takes as many times the rows, each subgroup a share of its positions: only on a
+--- device whose subgroups are always 32 wide. With `halfSums`, the sums are halves, which are rounder
+--- and an infinity past 65504, and a workgroup holds up to `widest` positions, 128 by default.
+--- `joined` adds up to two more whole matrices of the same input, each a workgroup's rows apart:
+--- the second binds `weights2` and `output2`, its first word at `at.z`, and the third `weights3` and
+--- `output3` at `at.w`.
+function kernels.multiplyHalves(spec: HalvesSpec): Kernel
+  if not kernels.multipliesHalves(spec) then
+    error(`@jess/tensor: multiplyHalves can't multiply {spec.format} {spec.rows}x{spec.columns}`)
+  end
+
+  local columns = spec.columns
+  local split = spec.split or 1
+  local tall = Tall * split
+  local reads: { [string]: ShaderType } = { halves = shader.uint, weights = shader.uint, count = shader.uint }
+  local writes: { [string]: ShaderType } = { output = shader.float }
+  if spec.added then
+    reads.added = shader.float
+  end
+
+  -- What each matrix is, where its weights and results are bound, and where its first word is.
+  local matrices: { HalvesMatrix } = {
+    {
+      format = formats.of(spec.format),
+      rows = spec.rows,
+      total = spec.total,
+      weights = Joining[1].weights,
+      output = Joining[1].output,
+      word = Joining[1].word,
+    },
+  }
+
+  local rows, named = spec.rows, ''
+  for number, joined in spec.joined or {} do
+    local names = Joining[number + 1]
+    reads[names.weights], writes[names.output] = shader.uint, shader.float
+    local format = formats.of(joined.format)
+    table.insert(matrices, {
+      format = format,
+      rows = joined.rows,
+      total = joined.rows,
+      weights = names.weights,
+      output = names.output,
+      word = names.word,
+    })
+    rows += joined.rows
+    named ..= ` and {format.name} {joined.rows}`
+  end
+
+  -- Each subgroup takes a whole matrix of positions at least.
+  local unit = Side * split
+  local narrow = math.max(Narrow, unit)
+  local together = math.min(spec.widest or Wide, spec.positions)
+  -- Sums kept as halves hold all they may: fewer workgroups of them were the faster.
+  while not spec.halfSums and together > narrow and rows // tall * math.ceil(spec.positions / together) < Crowd do
+    together = math.max(narrow, math.ceil(together / 2 / unit) * unit)
+  end
+  -- A workgroup takes `tall` rows, an invocation each, and `together` positions, a chunk of
+  -- `Chunk` columns at a time: it unpacks the rows' weights of the chunk into memory it shares,
+  -- then multiplies them sixteen by sixteen by the activations, which it reads where they are. A
+  -- position past the run reads what the matrix moves back inside the buffer, and is never written.
+  -- Each subgroup takes every row and its share of the positions.
+  local tiles, parts = tall // Side, together // split // Side
+  local splitName = if split > 1 then ` split {split}` else ''
+  local sumsName = if spec.halfSums then ' half sums' else ''
+  return compute(
+    `multiply halves {spec.format} {spec.rows}x{columns}{named} of {spec.total} {spec.packed} by {together}{if spec.added then ' added' else ''}{splitName}{sumsName}`,
+    { tall },
+    true,
+    reads,
+    writes,
+    function(frame)
+      local pass, index = frame.pass, frame.index
+      local weighed = shader.halves(tall * Stride)
+      local position = frame.group.y * uint(together)
+      local left = pass.count[uint(0)] - position
+      -- The subgroup's first position in the workgroup's.
+      local down = if split > 1 then frame.builtin.subgroupId * uint(together // split) else uint(0)
+      local sums: { { ShaderMatrix } } = {}
+      local lefts: { ShaderFactor } = {}
+      for tile = 1, tiles do
+        sums[tile], lefts[tile] = {}, shader.factor 'left'
+        for part = 1, parts do
+          sums[tile][part] = shader.matrix(if spec.halfSums then 'half' else nil)
+        end
+      end
+
+      local right = shader.factor 'right'
+      local spoiled = shader.var(uint(0))
+      -- The workgroups of a matrix are those of the one before it, then its own.
+      local function multiply(matrix: HalvesMatrix, opening: number)
+        local format, total = matrix.format, matrix.total
+        local count = columns // format.elements
+        local first = (frame.group.x - uint(opening)) * uint(tall)
+        -- Where the first matrix's results start among `total` a position.
+        local shift = if opening == 0 then frame.at.y else uint(0)
+        each(count, function(block)
+          local start, _, odd = aligned(matrix.word(frame.at), 0, format.halves, (first + index) * uint(count) + block)
+          for chunk = 0, format.elements // Chunk - 1 do
+            -- A chunk decodes only its own groups, so an invocation holds no more of a block at once.
+            local fours: { ShaderExpr } = {}
+            local bound: ShaderExpr? = nil
+            local reached = 0
+            for _, group in formats.decode(format, reader(pass[matrix.weights], start, 0, odd), spec.packed) do
+              local from = reached
+              reached += #group.values * 4
+              if from < chunk * Chunk or from >= (chunk + 1) * Chunk then
+                continue
+              end
+
+              local scale = assert(group.scale)
+              local most = shader.abs(scale) * assert(format.extent)
+              most = if group.offset then most + shader.abs(group.offset) else most
+              bound = if bound then shader.max(bound, most) else most
+              for _, values in group.values do
+                local scaled = values * scale
+                table.insert(fours, if group.offset then scaled - group.offset else scaled)
+              end
+            end
+
+            for number, values in fours do
+              weighed:write(index * uint(Stride) + uint((number - 1) * 4), values)
+            end
+
+            -- A row with a weight that doesn't fit a half gives NaNs, as `halves` has it. What its
+            -- scales allow is enough to clear nearly every chunk, so only the rest look at each weight.
+            shader.when(shader.notEqual(shader.less(assert(bound), LargestHalf), true), function()
+              local most: ShaderExpr? = nil
+              for _, weights in fours do
+                local magnitudes = shader.abs(weights)
+                local biggest = shader.max(shader.max(magnitudes.x, magnitudes.y), shader.max(magnitudes.z, magnitudes.w))
+                most = if most then shader.max(most, biggest) else biggest
+              end
+
+              local lost = shader.select(shader.less(assert(most), LargestHalf), uint(0), uint(FloatNaN))
+              spoiled:set(shader.bitOr(spoiled.value, lost))
+            end)
+
+            shader.barrier()
+            for step = 0, Chunk // Side - 1 do
+              for tile, factor in lefts do
+                factor:load(weighed, uint((tile - 1) * Side * Stride + step * Side), uint(Stride))
+              end
+
+              for part = 1, parts do
+                local column = block * uint(format.elements) + uint(chunk * Chunk + step * Side)
+                local from = position + down + uint((part - 1) * Side)
+                right:load(pass.halves, from * uint(columns) + column, uint(columns))
+                for tile = 1, tiles do
+                  sums[tile][part]:addProduct(lefts[tile], right)
+                end
+              end
+            end
+
+            shader.barrier()
+          end
+        end)
+
+        for tile = 1, tiles do
+          for part, sum in sums[tile] do
+            if spec.halfSums then
+              continue
+            end
+
+            local skipped = down + uint((part - 1) * Side)
+            shader.when(shader.less(skipped, left), function()
+              local from = position + skipped
+              local row = first + uint((tile - 1) * Side)
+              sum:write(pass[matrix.output], from * uint(total) + shift + row, uint(total))
+            end)
+          end
+        end
+
+        -- Sums kept as halves go to the output through the memory the weights were unpacked in: the
+        -- identity first, then a few matrices at a time in each subgroup's share of the rest, each
+        -- multiplied by the identity into floats that are written as a matrix of floats is. A sum past
+        -- 65504 is an infinity, which the identity's zeros make NaNs of its column.
+        if spec.halfSums then
+          local square = Side * Side
+          local share = (tall * Stride - square) // split // square * square
+          local batch = share // square
+          local region = uint(square) + (if split > 1 then frame.builtin.subgroupId * uint(share) else uint(0))
+          each(math.ceil(square / tall), function(round)
+            local element = round * uint(tall) + index
+            shader.when(shader.less(element, uint(square)), function()
+              weighed:write(element, shader.select(shader.equal(element / uint(Side), element % uint(Side)), 1, 0))
+            end)
+          end)
+
+          local identity = shader.factor 'left'
+          local written: { { number } } = {}
+          for tile = 1, tiles do
+            for part = 1, parts do
+              table.insert(written, { tile, part })
+            end
+          end
+
+          shader.barrier()
+          identity:load(weighed, 0, Side)
+          for opening = 1, #written, batch do
+            local closing = math.min(opening + batch - 1, #written)
+            for number = opening, closing do
+              local tile, part = written[number][1], written[number][2]
+              sums[tile][part]:write(weighed, region + uint((number - opening) * square), uint(Side))
+            end
+
+            shader.barrier()
+            for number = opening, closing do
+              local tile, part = written[number][1], written[number][2]
+              local floats = shader.matrix()
+              right:load(weighed, region + uint((number - opening) * square), uint(Side))
+              floats:addProduct(identity, right)
+              local skipped = down + uint((part - 1) * Side)
+              shader.when(shader.less(skipped, left), function()
+                local from = position + skipped
+                local row = first + uint((tile - 1) * Side)
+                floats:write(pass[matrix.output], from * uint(total) + shift + row, uint(total))
+              end)
+            end
+
+            shader.barrier()
+          end
+        end
+
+        -- Over what the matrices wrote. Halves can't carry a NaN there: a float that is one is written
+        -- as any half the driver likes.
+        shader.barrier()
+        shader.when(shader.notEqual(spoiled.value, uint(0)), function()
+          each(together, function(number)
+            shader.when(shader.less(number, shader.bitAnd(left + uint(Side - 1), uint(0xfffffff0))), function()
+              local place = (position + number) * uint(total) + shift + first + index
+              shader.write(pass[matrix.output], place, shader.bitcastFloat(spoiled.value))
+            end)
+          end)
+        end)
+
+        if not spec.added then
+          return
+        end
+
+        -- What the matrices and the NaNs wrote, which only a barrier shows the workgroup.
+        shader.barrier()
+        each(together, function(number)
+          shader.when(shader.less(number, left), function()
+            local place = (position + number) * uint(total) + shift + first + index
+            shader.write(pass[matrix.output], place, pass[matrix.output][place] + pass.added[place])
+          end)
+        end)
+      end
+
+      local opening = 0
+      for _, matrix in matrices do
+        local workgroups = matrix.rows // tall
+        if #matrices == 1 then
+          multiply(matrix, 0)
+          break
+        end
+
+        local from = opening
+        local group = frame.group.x
+        local inside =
+          shader.logicalAnd(shader.greaterEqual(group, uint(from)), shader.less(group, uint(from + workgroups)))
+        shader.when(inside, function() multiply(matrix, from) end)
+        opening += workgroups
+      end
+    end,
+    function(positions) return { rows // tall, math.ceil(positions / together) } end
+  )
+end
+
+--- What a lane of a run of one reads at a time of a row of `columns` in `format`: a slice of a block
+--- where its format has them, each lane reading neighbouring words of it; otherwise whole blocks,
+--- those of an odd number of halves two at a time, so that each pair starts where the first did in
+--- its word; or four elements, for a format without blocks. Returns how many blocks a unit is, and
+--- how many units a row has.
+local function unitsOf(format: formats.Format, columns: number): (number, number)
+  local blocked, slices = format.elements > 1, format.slices
+  local together = if blocked and not slices and format.halves % 2 == 1 then 2 else 1
+  local units = if slices
+    then columns // format.elements * slices
+    elseif blocked then columns // format.elements // together
+    else columns // 4
+  return together, units
+end
+
+--- How a run of one multiplies a matrix: how many lanes share a row, how many rows an invocation
+--- holds, and the workgroup's size.
+type EachLayout = { lanes: number, count: number, size: number }
+
+--- The layout of a matrix of `format` and `columns`, in a pass that multiplies `rows` rows in all.
+local function eachLayout(format: formats.Format, rows: number, columns: number): EachLayout
+  local _, units = unitsOf(format, columns)
+  local lanes = 1
+  while lanes < units and lanes < MostLanes do
+    lanes *= 2
+  end
+
+  -- An invocation that reads slices reads them of `count` rows, so that what it reads of the
+  -- activations, many times the bytes of the weights, serves them all.
+  local count = format.sliceRows or 1
+  local function idle(): boolean return rows * lanes // count < Busy end
+
+  while idle() and units >= lanes * 2 * LongRow and lanes < MostWideLanes do
+    lanes *= 2
+  end
+
+  while idle() and count > 1 do
+    count //= 2
+  end
+
+  while idle() and lanes < units and lanes < MostWideLanes do
+    lanes *= 2
+  end
+
+  return { lanes = lanes, count = count, size = math.max(WorkgroupSize, lanes) }
+end
+
+--- A matrix a pass of a run of one multiplies: the names its weights and output are bound by, and
+--- where in `at` its window's first word and first row are.
+type EachPart = {
+  format: formats.Format,
+  rows: number,
+  columns: number,
+  total: number,
+  phase: number,
+  packed: boolean,
+  added: boolean,
+  subgroup: number?,
+  weights: string,
+  output: string,
+  word: (frame: Frame) -> ShaderExpr,
+  first: (frame: Frame) -> ShaderExpr,
+}
+
+--- How many workgroups multiply a matrix of `rows` in `layout`.
+local function eachGroups(rows: number, layout: EachLayout): number
+  return math.ceil(rows / (layout.size // layout.lanes * layout.count))
+end
+
+--- A matrix times one position's row, the workgroup sharing each row: what a decode step does. Its
+--- `lanes` invocations of a row each read their own units, neighbours reading neighbouring ones, and
+--- add what they find among themselves. `group` is the workgroup's place among the part's.
+local function multiplyRows(part: EachPart, layout: EachLayout, frame: Frame, group: ShaderExpr)
+  local format, rows, columns, total = part.format, part.rows, part.columns, part.total
+  local phase, packed, added, subgroup = part.phase, part.packed, part.added, part.subgroup
+  local lanes, count, size = layout.lanes, layout.count, layout.size
+  local each = size // lanes
+  local stride = formats.halves(format, columns)
+  local blocked, slices = format.elements > 1, format.slices
+  local together, units = unitsOf(format, columns)
+  local quarters = if columns % 4 == 0 then columns // 4 else columns
+
+  local input, weights, index = frame.pass.input, frame.pass[part.weights], frame.index
+  local lane, line = index % uint(lanes), index / uint(lanes)
+  local first = frame.group.y * uint(quarters)
+  local held: { Held } = {}
+  for number = 0, count - 1 do
+    local row = group * uint(each * count) + uint(number * each) + line
+    -- A row past the last reads the last, and writes nothing: every invocation reaches the
+    -- barriers.
+    local start, parity, odd = aligned(part.word(frame), phase, stride, shader.min(row, uint(rows - 1)))
+    -- The word at a half of the row; where that may be a second half, the two words it straddles.
+    local even = not odd and parity % 2 == 0 and format.halves % 2 == 0
+    local opening = start * uint(2) + uint(parity)
+    local function at(half: ShaderExpr): ShaderExpr
+      local word = shader.shiftRight(half, uint(1))
+      if even then
+        return weights[word]
+      end
+
+      local following = shader.shiftLeft(weights[word + uint(1)], uint(16))
+      local straddled = shader.bitOr(shader.shiftRight(weights[word], uint(16)), following)
+      return shader.select(shader.equal(shader.bitAnd(half, uint(1)), uint(1)), straddled, weights[word])
+    end
+
+    held[number + 1] = {
+      row = row,
+      start = start,
+      parity = parity,
+      odd = odd,
+      at = at,
+      opening = if odd then opening + shader.select(odd, uint(1), uint(0)) else opening,
+      sum = shader.var(0),
+    }
+  end
+
+  local start, parity, odd, sum = held[1].start, held[1].parity, held[1].odd, held[1].sum
+
+  local function addSlices(unit: ShaderExpr, sliced: number)
+    local block, slice = unit / uint(sliced), unit % uint(sliced)
+    local place = block * uint(format.elements // 4)
+    local read: { { formats.Slice } } = {}
+    for number, mine in held do
+      read[number] = formats.slice(format, mine.at, mine.opening + block * uint(format.halves), slice, packed)
+    end
+
+    for number, part in read[1] do
+      local activations: { ShaderExpr } = {}
+      local plain: ShaderExpr? = nil
+      for vector = 1, #part.values do
+        local activation = four(input, columns, first, place + part.place + uint(vector - 1))
+        activations[vector] = activation
+        if part.offset then
+          local whole = shader.dot(activation, shader.vec4(1, 1, 1, 1))
+          plain = if plain then plain + whole else whole
+        end
+      end
+
+      for row, mine in held do
+        local slicePart = read[row][number]
+        local products: ShaderExpr? = nil
+        for vector, values in slicePart.values do
+          local product = shader.dot(activations[vector], values)
+          products = if products then products + product else product
+        end
+
+        local scaled = slicePart.scale * assert(products)
+        local offset = slicePart.offset
+        mine.sum:set(mine.sum.value + (if offset and plain then scaled - offset * plain else scaled))
+      end
+    end
+  end
+
+  local function addBlock(block: ShaderExpr, reading: formats.Reader)
+    local place = block * uint(format.elements // 4)
+    local vectors = 0
+    for _, group in formats.decode(format, reading, packed) do
+      local products: ShaderExpr?, plain: ShaderExpr? = nil, nil
+      for number, values in group.values do
+        local activations = four(input, columns, first, place + uint(vectors + number - 1))
+        local product = shader.dot(activations, values)
+        products = if products then products + product else product
+        if group.offset then
+          local whole = shader.dot(activations, shader.vec4(1, 1, 1, 1))
+          plain = if plain then plain + whole else whole
+        end
+      end
+
+      vectors += #group.values
+      local scaled = assert(group.scale) * assert(products)
+      sum:set(sum.value + (if group.offset and plain then scaled - group.offset * plain else scaled))
+    end
+  end
+
+  local function addUnit(unit: ShaderExpr)
+    if slices then
+      addSlices(unit, slices)
+      return
+    end
+
+    if not blocked then
+      local width = format.halves * 2
+      local reading = reader(weights, start + unit * uint(width), parity, odd)
+      local function weight(element: number): ShaderExpr
+        if format.whole then
+          return shader.bitcastFloat(reading.word(element * 2))
+        end
+
+        return formats.half(reading.half(element), packed)
+      end
+
+      local values = shader.vec4(weight(0), weight(1), weight(2), weight(3))
+      sum:set(sum.value + shader.dot(four(input, columns, first, unit), values))
+      return
+    end
+
+    local word = start + unit * uint(format.halves * together // 2)
+    for part = 0, together - 1 do
+      local block = if together == 1 then unit else unit * uint(2) + uint(part)
+      addBlock(block, reader(weights, word, parity + part * format.halves, odd))
+    end
+  end
+
+  local rounds = math.ceil(units / lanes)
+  shader.loop(rounds, function(round)
+    local unit = lane + round * uint(lanes)
+    if units % lanes == 0 then
+      addUnit(unit)
+      return
+    end
+
+    shader.when(shader.less(unit, uint(units)), function() addUnit(unit) end)
+  end)
+
+  -- What no unit holds: a block left from the pairs, or elements left from the fours.
+  local leftBlocks = if blocked and not slices then columns // format.elements % together else 0
+  local leftElements = if blocked then 0 else columns % 4
+  if leftBlocks + leftElements > 0 then
+    shader.when(shader.equal(lane, uint(0)), function()
+      if leftBlocks > 0 then
+        local word = start + uint(units * format.halves * together // 2)
+        addBlock(uint(units * together), reader(weights, word, parity, odd))
+        return
+      end
+
+      local width = format.halves * 2
+      local reading = reader(weights, start + uint(units * width), parity, odd)
+      for element = 0, leftElements - 1 do
+        local value = if format.whole
+          then shader.bitcastFloat(reading.word(element * 2))
+          else formats.half(reading.half(element), packed)
+        sum:set(sum.value + value * input[first + uint(units * 4 + element)])
+      end
+    end)
+  end
+
+  -- Each run of `width` lanes, inside a subgroup, adds its sums by shuffling them: every lane of
+  -- it then holds them all.
+  local width = if subgroup then math.min(lanes, subgroup) else 1
+  local sums: { ShaderExpr } = {}
+  for number, mine in held do
+    sums[number] = mine.sum.value
+  end
+
+  local mask = width // 2
+  while mask >= 1 do
+    for number, sum in sums do
+      sums[number] = sum + shader.subgroupShuffleXor(sum, uint(mask))
+    end
+
+    mask //= 2
+  end
+
+  -- The first lane writes each row's sum.
+  local function write(sum: (number: number) -> ShaderExpr)
+    shader.when(shader.equal(lane, uint(0)), function()
+      for number, mine in held do
+        shader.when(shader.less(mine.row, uint(rows)), function()
+          local place = frame.group.y * uint(total) + part.first(frame) + mine.row
+          local found = sum(number)
+          shader.write(frame.pass[part.output], place, if added then found + frame.pass.added[place] else found)
+        end)
+      end
+    end)
+  end
+
+  -- What each run found, a row's in a run of its partials, for each row number in turn.
+  local partials = lanes // width
+  if partials == 1 then
+    write(function(number) return sums[number] end)
+    return
+  end
+
+  local row, part = line * uint(partials), lane / uint(width)
+  local shared = shader.shared(shader.float, each * partials * count)
+  local function share()
+    for number, sum in sums do
+      shader.write(shared, uint((number - 1) * each * partials) + row + part, sum)
+    end
+  end
+
+  if width == 1 then
+    share()
+  else
+    shader.when(shader.equal(lane % uint(width), uint(0)), share)
+  end
+
+  -- A round folds up to `Fold` partials into one, so that few barriers are passed.
+  local remaining = partials
+  while remaining > 1 do
+    local kept = remaining // math.min(Fold, remaining)
+    shader.barrier()
+    shader.when(shader.less(lane, uint(kept)), function()
+      for number = 0, count - 1 do
+        local place = uint(number * each * partials) + row + lane
+        local folded = shared[place]
+        for other = 1, remaining // kept - 1 do
+          folded += shared[place + uint(other * kept)]
+        end
+
+        shader.write(shared, place, folded)
+      end
+    end)
+
+    remaining = kept
+  end
+
+  shader.barrier()
+  write(function(number) return shared[uint((number - 1) * each * partials) + row] end)
+end
+
+local function atX(frame: Frame): ShaderExpr return frame.at.x end
+local function atY(frame: Frame): ShaderExpr return frame.at.y end
+local function none(): ShaderExpr return uint(0) end
+
+--- `multiplyRows` as a kernel of its own, for one matrix.
+local function multiplyEach(
+  format: formats.Format,
+  rows: number,
+  columns: number,
+  total: number,
+  phase: number,
+  packed: boolean,
+  added: boolean,
+  subgroup: number?
+): Kernel
+  local layout = eachLayout(format, rows, columns)
+  local part: EachPart = {
+    format = format,
+    rows = rows,
+    columns = columns,
+    total = total,
+    phase = phase,
+    packed = packed,
+    added = added,
+    subgroup = subgroup,
+    weights = 'weights',
+    output = 'output',
+    word = atX,
+    first = atY,
+  }
+
+  return compute(
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {layout.count} of {layout.lanes} by {subgroup or 1}{if added then ' added' else ''}`,
+    { layout.size },
+    true,
+    if added
+      then { input = elementOf(columns), weights = shader.uint, added = shader.float }
+      else { input = elementOf(columns), weights = shader.uint },
+    { output = shader.float },
+    function(frame) multiplyRows(part, layout, frame, frame.group.x) end,
+    function(positions) return { eachGroups(rows, layout), positions } end
+  )
+end
+
+--- One of the matrices `kernels.multiplies` multiplies: whole, `rows` of the pass's `columns`.
+export type Joined = { format: string, rows: number, phase: number }
+
+--- The layouts of `parts`, each in a pass that multiplies them all. Nil where they differ in the
+--- size of their workgroups, or there are more parts than `Joining` has room for.
+local function joinedLayouts(parts: { Joined }, columns: number): { EachLayout }?
+  if #parts > #Joining then
+    return nil
+  end
+
+  local rows = 0
+  for _, part in parts do
+    rows += part.rows
+  end
+
+  local layouts: { EachLayout } = {}
+  for number, part in parts do
+    layouts[number] = eachLayout(formats.of(part.format), rows, columns)
+    if layouts[number].size ~= layouts[1].size then
+      return nil
+    end
+  end
+
+  return layouts
+end
+
+--- Whether `kernels.multiplies` can multiply these in one pass.
+function kernels.joins(spec: { parts: { Joined }, columns: number }): boolean
+  return joinedLayouts(spec.parts, spec.columns) ~= nil
+end
+
+--- Up to three matrices times one position's row in one pass, each as `multiply` would for a
+--- run of one, so that the device needn't finish one before it starts the next. Part 1 binds
+--- `weights` and `output`, its first word at `at.x`; part 2 `weights2` and `output2` at `at.z`; and
+--- part 3 `weights3` and `output3` at `at.w`. `kernels.joins` says whether they can be.
+function kernels.multiplies(spec: { parts: { Joined }, columns: number, packed: boolean, subgroup: number? }): Kernel
+  local columns, parts = spec.columns, spec.parts
+  local layouts = joinedLayouts(parts, columns)
+  if not layouts or #parts == 0 then
+    error(`@jess/tensor: these {#parts} matrices can't be multiplied in one pass`)
+  end
+
+  local reads: { [string]: ShaderType } = { input = elementOf(columns) }
+  local writes: { [string]: ShaderType } = {}
+  local made: { EachPart } = {}
+  local named: { string } = {}
+  local groups = 0
+  for number, joined in parts do
+    positive('multiplies', { rows = joined.rows, columns = columns })
+    local names = Joining[number]
+    reads[names.weights], writes[names.output] = shader.uint, shader.float
+    made[number] = {
+      format = formats.of(joined.format),
+      rows = joined.rows,
+      columns = columns,
+      total = joined.rows,
+      phase = joined.phase,
+      packed = spec.packed,
+      added = false,
+      subgroup = spec.subgroup,
+      weights = names.weights,
+      output = names.output,
+      word = function(frame) return names.word(frame.at) end,
+      first = none,
+    }
+    named[number] = `{joined.format} {joined.rows} +{joined.phase} each {layouts[number].count} of {layouts[number].lanes}`
+    groups += eachGroups(joined.rows, layouts[number])
+  end
+
+  return compute(
+    `multiplies {table.concat(named, ', ')} of {columns} {spec.packed} by {spec.subgroup or 1}`,
+    { layouts[1].size },
+    true,
+    reads,
+    writes,
+    function(frame)
+      -- Each part takes a run of workgroups: what one takes is the same for all its invocations.
+      local first = 0
+      for number, part in made do
+        local group = frame.group.x - uint(first)
+        local taken = eachGroups(part.rows, layouts[number])
+        shader.when(shader.less(group, uint(taken)), function() multiplyRows(part, layouts[number], frame, group) end)
+        first += taken
+      end
+    end,
+    function() return { groups, 1 } end
+  )
+end
+
+--- A matrix times the row of every position. `weights` is `rows` rows of `columns` in a format, and
+--- begins `phase` halves past word `at.x`; the results of these rows start at `at.y` of `total`.
+---
+--- With `together` above 1 an invocation reads a row's weights once for so many positions, and
+--- `count` holds how many positions the run has, which decides what is written. One position costs
+--- as much as that many, so a run of one wants a kernel without.
+---
+--- With `subgroup`, the least a subgroup holds on a device whose subgroups hold neighbouring
+--- invocations, a run of one adds what its lanes found by shuffling them.
+function kernels.multiply(spec: {
+  format: string,
+  rows: number,
+  columns: number,
+  total: number?,
+  phase: number?,
+  together: number?,
+  packed: boolean,
+  added: boolean?,
+  subgroup: number?,
+}): Kernel
+  local format, rows, columns = formats.of(spec.format), spec.rows, spec.columns
+  local total, phase, together = spec.total or rows, spec.phase or 0, spec.together or 1
+  positive('multiply', { rows = rows, columns = columns, together = together })
+  local stride = formats.halves(format, columns)
+  if format.whole and phase ~= 0 then
+    error(`@jess/tensor: {format.name} weights start on a word`)
+  end
+
+  local reads: { [string]: ShaderType } = { input = elementOf(columns), weights = shader.uint }
+  if together > 1 then
+    reads.count = shader.uint
+  end
+
+  if spec.added then
+    reads.added = shader.float
+  end
+
+  --- Multiplies `size` positions from `position` by row `row`, and writes those before `left`.
+  local function run(
+    frame: Frame,
+    row: ShaderExpr,
+    position: ShaderExpr,
+    size: number,
+    left: ShaderExpr?
+  )
+    local input, weights = frame.pass.input, frame.pass.weights
+    local sums: { ShaderVar }, firsts: { ShaderExpr } = {}, {}
+    for number = 1, size do
+      local place = if size == 1 then position else position + uint(number - 1)
+      sums[number] = shader.var(0)
+      firsts[number] = place * uint(if columns % 4 == 0 then columns // 4 else columns)
+    end
+
+    local function add(value: (first: ShaderExpr) -> ShaderExpr)
+      for number, sum in sums do
+        sum:set(sum.value + value(firsts[number]))
+      end
+    end
+
+    --- Adds the products of a row of weights to the sums.
+    local function addRow(start: ShaderExpr, parity: number, odd: ShaderExpr?)
+      if format.elements > 1 then
+        blocks(format, columns, weights, start, parity, odd, function(index, read)
+          local place = index * uint(format.elements // 4)
+          local vectors = 0
+          for _, group in formats.decode(format, read, spec.packed) do
+            local before = vectors
+            vectors += #group.values
+            add(function(first)
+              local products: ShaderExpr?, plain: ShaderExpr? = nil, nil
+              for number, values in group.values do
+                local activations = four(input, columns, first, place + uint(before + number - 1))
+                local product = shader.dot(activations, values)
+                products = if products then products + product else product
+                if group.offset then
+                  local whole = shader.dot(activations, shader.vec4(1, 1, 1, 1))
+                  plain = if plain then plain + whole else whole
+                end
+              end
+
+              local scaled = assert(group.scale) * assert(products)
+              return if group.offset and plain then scaled - group.offset * plain else scaled
+            end)
+          end
+        end)
+
+        return
+      end
+
+      local width = format.halves * 4 // 2
+      local function weight(read: formats.Reader, element: number): ShaderExpr
+        if format.whole then
+          return shader.bitcastFloat(read.word(element * 2))
+        end
+
+        return formats.half(read.half(element), spec.packed)
+      end
+
+      each(columns // 4, function(index)
+        local read = reader(weights, start + index * uint(width), parity, odd)
+        local values = shader.vec4(weight(read, 0), weight(read, 1), weight(read, 2), weight(read, 3))
+        add(function(first) return shader.dot(four(input, columns, first, index), values) end)
+      end)
+
+      local whole = columns // 4
+      local read = reader(weights, start + uint(whole * width), parity, odd)
+      for element = 0, columns % 4 - 1 do
+        local value = weight(read, element)
+        add(function(first) return value * input[first + uint(whole * 4 + element)] end)
+      end
+    end
+
+    addRow(aligned(frame.at.x, phase, stride, row))
+
+    for number, sum in sums do
+      local function write()
+        local place = (if size == 1 then position else position + uint(number - 1)) * uint(total) + frame.at.y + row
+        shader.write(frame.pass.output, place, if spec.added then sum.value + frame.pass.added[place] else sum.value)
+      end
+
+      if left then
+        shader.when(shader.less(uint(number - 1), left), write)
+      else
+        write()
+      end
+    end
+  end
+
+  if together == 1 then
+    return multiplyEach(format, rows, columns, total, phase, spec.packed, spec.added == true, spec.subgroup)
+  end
+
+  return compute(
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed} by {together}{if spec.added then ' added' else ''}`,
+    { WorkgroupSize },
+    true,
+    reads,
+    { output = shader.float },
+    function(frame)
+      local row = frame.id.x
+      shader.when(shader.less(row, uint(rows)), function()
+        local position = frame.id.y * uint(together)
+        local left = frame.pass.count[uint(0)] - position
+        run(frame, row, position, together, left)
+      end)
+    end,
+    function(positions) return { groups(rows), math.ceil(positions / together) } end
+  )
+end
+
+--- The rows of a matrix that `indices` names, one a position. `weights` holds `rows` of its rows
+--- from row `at.y`, and begins `phase` halves past word `at.x`; indices outside them do nothing.
+function kernels.lookup(spec: {
+  format: string,
+  rows: number,
+  columns: number,
+  phase: number?,
+  packed: boolean,
+}): Kernel
+  local format, rows, columns = formats.of(spec.format), spec.rows, spec.columns
+  local phase = spec.phase or 0
+  positive('lookup', { rows = rows, columns = columns })
+  local stride = formats.halves(format, columns)
+  local count = columns // format.elements
+  if format.whole and phase ~= 0 then
+    error(`@jess/tensor: {format.name} weights start on a word`)
+  end
+
+  return compute(
+    `lookup {format.name} {rows}x{columns} +{phase} {spec.packed}`,
+    { WorkgroupSize },
+    true,
+    { indices = shader.uint, weights = shader.uint },
+    { output = shader.float },
+    function(frame)
+      local weights = frame.pass.weights
+      local block, position = frame.id.x, frame.id.y
+      local index = frame.pass.indices[position] - frame.at.y
+      -- An index before the first row wraps to one far past the last.
+      local here = shader.logicalAnd(shader.less(block, uint(count)), shader.less(index, uint(rows)))
+      shader.when(here, function()
+        local place = position * uint(columns) + block * uint(format.elements)
+        local run = index * uint(count) + block
+        if stride == 0 then
+          return
+        end
+
+        local start, parity, odd = aligned(frame.at.x, phase, format.halves, run)
+        local read = reader(weights, start, parity, odd)
+        if format.whole then
+          shader.write(frame.pass.output, place, shader.bitcastFloat(read.word(0)))
+          return
+        end
+
+        if format.elements == 1 then
+          shader.write(frame.pass.output, place, formats.half(read.half(0), spec.packed))
+          return
+        end
+
+        local element = 0
+        for _, group in formats.decode(format, read, spec.packed) do
+          for _, values in group.values do
+            local scaled = values * assert(group.scale)
+            local result = if group.offset then scaled - group.offset else scaled
+            for part = 1, 4 do
+              local value = result[string.sub('xyzw', part, part)]
+              shader.write(frame.pass.output, place + uint(element), value)
+              element += 1
+            end
+          end
+        end
+      end)
+    end,
+    function(positions) return { groups(count), positions } end
+  )
+end
+
+local function one(value: ShaderExpr, vectors: boolean): ShaderExpr
+  return if vectors then shader.vec4(value, value, value, value) else value
+end
+
+--- The steps that take another input or a number.
+local Arithmetic: { [string | number]: boolean } = {
+  add = true,
+  subtract = true,
+  multiply = true,
+  scale = true,
+}
+
+--- What is negative made 0, and a NaN kept: what gave it is wrong, and 0 would say otherwise. It
+--- is judged by its bits, since a driver may take a float for never a NaN, and `x < 0` for `max`.
+local function relu(value: ShaderExpr, vectors: boolean): ShaderExpr
+  local function each(part: ShaderExpr): ShaderExpr
+    -- Below 0x80000000 a float is positive, and past 0xff800000 a NaN; this wraps both past it.
+    local bits = shader.bitcastUint(part)
+    local negative = shader.less(bits - uint(0x80000000), uint(0x7f800001))
+    return shader.bitcastFloat(shader.select(negative, uint(0), bits))
+  end
+
+  if not vectors then
+    return each(value)
+  end
+
+  return shader.vec4(each(value.x), each(value.y), each(value.z), each(value.w))
+end
+
+local Activations: { [string | number]: (value: ShaderExpr, vectors: boolean) -> ShaderExpr } = {
+  relu = relu,
+  silu = function(value) return value / (shader.exp(-value) + 1) end,
+  sigmoid = function(value) return (value * 0 + 1) / (shader.exp(-value) + 1) end,
+  tanh = function(value) return shader.tanh(value) end,
+  gelu = function(value)
+    local cubed = value * value * value * 0.044715
+    return value * 0.5 * (shader.tanh((value + cubed) * math.sqrt(2 / math.pi)) + 1)
+  end,
+}
+
+--- `steps` over every element, in one program: each takes the result so far, which is `input1` at
+--- first, and for `add`, `subtract`, and `multiply` another input by number, or for `scale` a
+--- number. With `halves`, it writes the result as halves to `halves` too, as `halves` would: only of
+--- rows of whole fours. With `floats` false as well, it writes only them.
+function kernels.chain(spec: {
+  columns: number,
+  inputs: number,
+  steps: { Step },
+  halves: boolean?,
+  floats: boolean?,
+}): Kernel
+  local columns = spec.columns
+  positive('chain', { columns = columns, inputs = spec.inputs })
+  local vectors = columns % 4 == 0
+  local writes = written('chain', columns, spec)
+
+  local count = if vectors then columns // 4 else columns
+  local reads: { [string]: ShaderType }, names: { string } = {}, {}
+  for index = 1, spec.inputs do
+    reads[`input{index}`] = elementOf(columns)
+  end
+
+  for _, step in spec.steps do
+    local name = step[1]
+    if not Arithmetic[name] and not Activations[name] then
+      error(`@jess/tensor: no step is called {name}`)
+    end
+
+    table.insert(names, `{step[1]}:{step[2] or ''}`)
+  end
+
+  return compute(
+    `chain {columns} of {spec.inputs}: {table.concat(names, ' ')}{writing(spec)}`,
+    { WorkgroupSize },
+    false,
+    reads,
+    writes,
+    function(frame)
+      shader.when(shader.less(frame.id.x, uint(count)), function()
+        local place = frame.id.y * uint(count) + frame.id.x
+        local function input(number: string | number): ShaderExpr
+          return frame.pass[`input{number}`][place]
+        end
+
+        local result = input(1)
+        for _, step in spec.steps do
+          local name, operand = step[1], step[2]
+          if name == 'add' then
+            result += input(operand)
+          elseif name == 'subtract' then
+            result -= input(operand)
+          elseif name == 'multiply' then
+            result *= input(operand)
+          elseif name == 'scale' then
+            result *= operand :: number
+          else
+            result = Activations[name](result, vectors)
+          end
+        end
+
+        if not spec.halves then
+          shader.write(frame.pass.output, place, result)
+          return
+        end
+
+        local held = shader.var(result).value
+        if spec.floats ~= false then
+          shader.write(frame.pass.output, place, held)
+        end
+
+        writeHalves(frame.pass.halves, place, held)
+      end)
+    end,
+    function(positions) return { groups(count), positions } end
+  )
+end
+
+--- The invocations of a workgroup that works through one row together.
+local Wide = 256
+
+--- What `combine` makes of `value` over a workgroup of `size`, a power of two: folded in memory the
+--- workgroup shares until the first invocation holds it. Every invocation reaches it, and gets it.
+--- With `subgroup`, as `tensor.Engine` says it, each run of that many shuffles theirs together
+--- first, and only the runs' meet in memory.
+local function workgroup(
+  value: ShaderExpr,
+  index: ShaderExpr,
+  size: number,
+  combine: (left: ShaderExpr, right: ShaderExpr) -> ShaderExpr,
+  subgroup: number?
+): ShaderExpr
+  if subgroup then
+    local width = math.min(size, subgroup)
+    local mask = width // 2
+    while mask >= 1 do
+      value = combine(value, shader.subgroupShuffleXor(value, uint(mask)))
+      mask //= 2
+    end
+
+    local runs = size // width
+    if runs == 1 then
+      return value
+    end
+
+    local found = shader.shared(shader.float, runs)
+    shader.when(shader.equal(index % uint(width), uint(0)), function()
+      shader.write(found, index / uint(width), value)
+    end)
+
+    shader.barrier()
+    local result = found[uint(0)]
+    for run = 1, runs - 1 do
+      result = combine(result, found[uint(run)])
+    end
+
+    return result
+  end
+
+  local held = shader.shared(shader.float, size)
+  shader.write(held, index, value)
+  local remaining = size
+  while remaining > 1 do
+    local kept = remaining // math.min(Fold, remaining)
+    shader.barrier()
+    shader.when(shader.less(index, uint(kept)), function()
+      local folded = held[index]
+      for other = 1, remaining // kept - 1 do
+        folded = combine(folded, held[index + uint(other * kept)])
+      end
+
+      shader.write(held, index, folded)
+    end)
+
+    remaining = kept
+  end
+
+  shader.barrier()
+  return held[uint(0)]
+end
+
+local function add(left: ShaderExpr, right: ShaderExpr): ShaderExpr return left + right end
+
+--- Runs `body` over the places of `count` that invocation `index` of `Wide` takes: its own, and
+--- every `Wide`th after it.
+local function strided(count: number, index: ShaderExpr, body: (place: ShaderExpr) -> ())
+  each(math.ceil(count / Wide), function(round)
+    local place = index + round * uint(Wide)
+    if count % Wide == 0 then
+      body(place)
+      return
+    end
+
+    shader.when(shader.less(place, uint(count)), function() body(place) end)
+  end)
+end
+
+--- Each row over the root of its mean square, times `weight`; with `center`, each row less its mean
+--- first, times `weight` plus `bias`. A workgroup takes a row. With `halves` and `floats`, as `chain`.
+function kernels.norm(spec: {
+  columns: number,
+  epsilon: number,
+  center: boolean,
+  subgroup: number?,
+  halves: boolean?,
+  floats: boolean?,
+}): Kernel
+  local columns = spec.columns
+  positive('norm', { columns = columns })
+  local writes = written('norm', columns, spec)
+
+  local vectors = columns % 4 == 0
+  local count = if vectors then columns // 4 else columns
+  local element = elementOf(columns)
+  local reads: { [string]: ShaderType } = { input = element, weight = element }
+  if spec.center then
+    reads.bias = element
+  end
+
+  return compute(
+    `norm {columns} {spec.epsilon} {spec.center} by {spec.subgroup or 1}{writing(spec)}`,
+    { Wide },
+    false,
+    reads,
+    writes,
+    function(frame)
+      local input, index = frame.pass.input, frame.index
+      local first = frame.group.y * uint(count)
+      local function total(body: (value: ShaderExpr) -> ShaderExpr): ShaderExpr
+        local sum = shader.var(one(shader.float(0), vectors))
+        strided(count, index, function(place) sum:set(sum.value + body(input[first + place])) end)
+        local mine = if vectors then shader.dot(sum.value, shader.vec4(1, 1, 1, 1)) else sum.value
+        return workgroup(mine, index, Wide, add, spec.subgroup)
+      end
+
+      local mean: ShaderExpr? = nil
+      if spec.center then
+        mean = one(total(function(value) return value end) / columns, vectors)
+      end
+
+      local squares = total(function(value)
+        local centered = if mean then value - mean else value
+        return centered * centered
+      end)
+
+      local scale = shader.inverseSqrt(squares / columns + spec.epsilon)
+      strided(count, index, function(place)
+        local value = input[first + place]
+        local centered = if mean then value - mean else value
+        local result = centered * scale * frame.pass.weight[place]
+        if spec.center then
+          result += frame.pass.bias[place]
+        end
+
+        if not spec.halves then
+          shader.write(frame.pass.output, first + place, result)
+          return
+        end
+
+        local held = shader.var(result).value
+        if spec.floats ~= false then
+          shader.write(frame.pass.output, first + place, held)
+        end
+
+        writeHalves(frame.pass.halves, first + place, held)
+      end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
+--- Each row as probabilities: `columns` of them, or with `causal` the first `at.x` + position + 1
+--- of them, `heads` rows a position, the rest left as they were. A workgroup takes a row.
+function kernels.softmax(spec: { columns: number, heads: number?, causal: boolean?, subgroup: number? }): Kernel
+  local columns, heads = spec.columns, spec.heads or 1
+  positive('softmax', { columns = columns, heads = heads })
+  local causal = spec.causal == true
+  return compute(
+    `softmax {columns} {heads} {causal} by {spec.subgroup or 1}`,
+    { Wide },
+    causal,
+    {},
+    { values = shader.float },
+    function(frame)
+      local values, index = frame.pass.values, frame.index
+      local first = (frame.group.y * uint(heads) + frame.group.x) * uint(columns)
+      local count = if causal then shader.min(frame.at.x + frame.group.y + uint(1), uint(columns)) else nil
+      local function within(body: (place: ShaderExpr) -> ())
+        strided(columns, index, function(place)
+          if not count then
+            body(place)
+            return
+          end
+
+          shader.when(shader.less(place, count), function() body(place) end)
+        end)
+      end
+
+      local most = shader.var(values[first])
+      within(function(place) most:set(shader.max(most.value, values[first + place])) end)
+      local largest = workgroup(most.value, index, Wide, shader.max, spec.subgroup)
+      local sum = shader.var(0)
+      within(function(place)
+        local value = shader.exp(values[first + place] - largest)
+        sum:set(sum.value + value)
+        shader.write(values, first + place, value)
+      end)
+
+      local whole = workgroup(sum.value, index, Wide, add, spec.subgroup)
+      within(function(place) shader.write(values, first + place, values[first + place] / whole) end)
+    end,
+    function(positions) return { heads, positions } end
+  )
+end
+
+--- Turns every head's row to its position, `at.x` + position: `turns` holds the cosine and sine of
+--- each pair's angle, `dimensions` numbers a position. A pair is two neighbors, or with `halves` an
+--- element of the first half and the same one of the second.
+function kernels.rotate(spec: { heads: number, dimensions: number, halves: boolean? }): Kernel
+  local heads, dimensions = spec.heads, spec.dimensions
+  positive('rotate', { heads = heads, ['half of its dimensions'] = dimensions / 2 })
+  local pairs, halves = dimensions // 2, spec.halves == true
+  return compute(
+    `rotate {heads}x{dimensions} {halves}`,
+    { WorkgroupSize },
+    true,
+    { input = shader.float, turns = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, turns = frame.pass.input, frame.pass.turns
+      shader.when(shader.less(frame.id.x, uint(heads * pairs)), function()
+        local head, pair = frame.id.x / uint(pairs), frame.id.x % uint(pairs)
+        local row = (frame.id.y * uint(heads) + head) * uint(dimensions)
+        local first = row + (if halves then pair else pair * uint(2))
+        local second = first + uint(if halves then pairs else 1)
+        local turn = (frame.at.x + frame.id.y) * uint(dimensions) + pair * uint(2)
+        local cosine, sine = turns[turn], turns[turn + uint(1)]
+        local left, right = input[first], input[second]
+        shader.write(frame.pass.output, first, left * cosine - right * sine)
+        shader.write(frame.pass.output, second, left * sine + right * cosine)
+      end)
+    end,
+    function(positions) return { groups(heads * pairs), positions } end
+  )
+end
+
+--- Puts rows of `input`, from row `at.y`, into a cache of rows, from row `at.x`.
+function kernels.store(spec: { columns: number }): Kernel
+  local columns = spec.columns
+  positive('store', { columns = columns })
+  local element = elementOf(columns)
+  local count = if columns % 4 == 0 then columns // 4 else columns
+  return compute(
+    `store {columns}`,
+    { WorkgroupSize },
+    true,
+    { input = element },
+    { cache = element },
+    function(frame)
+      shader.when(shader.less(frame.id.x, uint(count)), function()
+        local value = frame.pass.input[(frame.at.y + frame.id.y) * uint(count) + frame.id.x]
+        shader.write(frame.pass.cache, (frame.at.x + frame.id.y) * uint(count) + frame.id.x, value)
+      end)
+    end,
+    function(positions) return { groups(count), positions } end
+  )
+end
+
+--- Puts rows of `key` and `value`, from row `at.y`, into the caches `keys` and `values`, from row
+--- `at.x`: `heads` heads of `dimensions` a row. With `turned` each key's pairs are turned first, as
+--- `rotate` turns them, by the angles of the position it is stored at. With `halfCache` it writes
+--- them as halves, as `halves` would, four numbers to two words, an invocation each four.
+function kernels.remember(spec: {
+  heads: number,
+  dimensions: number,
+  halves: boolean?,
+  turned: boolean,
+  halfCache: boolean?,
+}): Kernel
+  local heads, dimensions = spec.heads, spec.dimensions
+  positive('remember', { heads = heads, ['half of its dimensions'] = dimensions / 2 })
+  local pairs, halves, turned = dimensions // 2, spec.halves == true, spec.turned
+  local reads: { [string]: ShaderType } = { key = shader.float, value = shader.float }
+  if turned then
+    reads.turns = shader.float
+  end
+
+  if spec.halfCache then
+    -- Four numbers of a head turned by halves are all in one half of it.
+    if dimensions % 4 ~= 0 or (halves and pairs % 4 ~= 0) then
+      error(`@jess/tensor: remember writes halves of whole fours, not {dimensions} dimensions turned so`)
+    end
+
+    local fours = dimensions // 4
+    return compute(
+      `remember {heads}x{dimensions} {halves} {turned} half cache`,
+      { WorkgroupSize },
+      true,
+      reads,
+      { keys = shader.uint, values = shader.uint },
+      function(frame)
+        local key, value = frame.pass.key, frame.pass.value
+        shader.when(shader.less(frame.id.x, uint(heads * fours)), function()
+          local head, four = frame.id.x / uint(fours), frame.id.x % uint(fours)
+          local from = (frame.at.y + frame.id.y) * uint(heads * dimensions) + head * uint(dimensions)
+          local to = (frame.at.x + frame.id.y) * uint(heads * fours) + frame.id.x
+          local turnedKeys: { ShaderExpr } = {}
+          for offset = 0, 3 do
+            local within = four * uint(4) + uint(offset)
+            local number = key[from + within]
+            if not turned then
+              turnedKeys[offset + 1] = number
+              continue
+            end
+
+            -- Its partner, the pair they make, and whether it is the first of the pair: the
+            -- neighbour by `offset`, or the number half a head away.
+            local leading: ShaderExpr | boolean = offset % 2 == 0
+            local partner = if leading then within + uint(1) else within - uint(1)
+            local pair = within / uint(2)
+            if halves then
+              leading = shader.less(within, uint(pairs))
+              partner = shader.select(leading, within + uint(pairs), within - uint(pairs))
+              pair = within % uint(pairs)
+            end
+
+            local turn = (frame.at.x + frame.id.y) * uint(dimensions) + pair * uint(2)
+            local cosine, sine = frame.pass.turns[turn], frame.pass.turns[turn + uint(1)]
+            local sign = shader.select(leading, -1, 1)
+            turnedKeys[offset + 1] = number * cosine + key[from + partner] * sine * sign
+          end
+
+          writeHalves(frame.pass.keys, to, shader.vec4(table.unpack(turnedKeys)))
+          local start = from + four * uint(4)
+          writeHalves(frame.pass.values, to, shader.vec4(value[start], value[start + uint(1)], value[start + uint(2)], value[start + uint(3)]))
+        end)
+      end,
+      function(positions) return { groups(heads * fours), positions } end
+    )
+  end
+
+  return compute(
+    `remember {heads}x{dimensions} {halves} {turned}`,
+    { WorkgroupSize },
+    true,
+    reads,
+    { keys = shader.float, values = shader.float },
+    function(frame)
+      local key, value = frame.pass.key, frame.pass.value
+      shader.when(shader.less(frame.id.x, uint(heads * pairs)), function()
+        local head, pair = frame.id.x / uint(pairs), frame.id.x % uint(pairs)
+        local within = head * uint(dimensions) + (if halves then pair else pair * uint(2))
+        local apart = uint(if halves then pairs else 1)
+        local from = (frame.at.y + frame.id.y) * uint(heads * dimensions) + within
+        local to = (frame.at.x + frame.id.y) * uint(heads * dimensions) + within
+        local left, right = key[from], key[from + apart]
+        if turned then
+          local turn = (frame.at.x + frame.id.y) * uint(dimensions) + pair * uint(2)
+          local cosine, sine = frame.pass.turns[turn], frame.pass.turns[turn + uint(1)]
+          left, right = left * cosine - right * sine, left * sine + right * cosine
+        end
+
+        shader.write(frame.pass.keys, to, left)
+        shader.write(frame.pass.keys, to + apart, right)
+        shader.write(frame.pass.values, to, value[from])
+        shader.write(frame.pass.values, to + apart, value[from + apart])
+      end)
+    end,
+    function(positions) return { groups(heads * pairs), positions } end
+  )
+end
+
+--- How many invocations the probe of a device's subgroups has.
+local Probed = 256
+kernels.subgroupsProbed = Probed
+
+--- Where each of `Probed` invocations is in its subgroup, and how many that holds: two numbers each
+--- in `places`, for `tensor.engine` to see whether a subgroup holds neighbouring invocations.
+function kernels.subgroups(): Kernel
+  return compute(
+    'subgroups',
+    { Probed },
+    false,
+    {},
+    { places = shader.uint },
+    function(frame)
+      local place = frame.index * uint(2)
+      shader.write(frame.pass.places, place, frame.builtin.subgroupInvocationId)
+      shader.write(frame.pass.places, place + uint(1), frame.builtin.subgroupSize)
+    end,
+    function() return { 1 } end
+  )
+end
+
+--- How many rows of a cache a workgroup of `attend` takes.
+local Span = 16
+
+--- Below any score: what a row a position doesn't see scores.
+local Unseen = -1e38
+
+--- How many spans `attend` cuts a cache of `capacity` rows into.
+function kernels.spans(capacity: number): number return math.ceil(capacity / Span) end
+
+--- Attention over a cache of `capacity` rows, of which each position sees `at.x` + position + 1: a
+--- workgroup takes the heads that share a head of keys and values, at `block` positions, over a span
+--- of the rows, whose keys it reads once for them all. It scores each row against each head's query,
+--- the dot product over the root of `dimensions`, makes the span's scores probabilities that sum to
+--- 1, and writes the values weighed by them to `spans` beside the largest score and the sum it
+--- divided by, for `gather` to put together. A run's positions are a whole number of blocks.
+function kernels.attend(spec: Attention): Kernel
+  local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
+  local block = spec.block or 1
+  positive('attend', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity, block = block })
+  positive('attend', { ['dimensions over 4'] = dimensions / 4 })
+  local width, keyHeads, spans = dimensions // 4, heads // sharing, kernels.spans(capacity)
+  -- What asks: each head at each position of the block. An invocation an asker and row of the span,
+  -- as far as a workgroup goes.
+  local askers = sharing * block
+  local entries = Span * askers
+  local size = math.clamp(entries, WorkgroupSize, Wide)
+  return compute(
+    `attend {heads}/{sharing}x{dimensions} of {capacity} by {block}{if spec.halfCache then ' half cache' else ''}`,
+    { size },
+    true,
+    { query = shader.vec4, keys = cacheType(spec.halfCache), values = cacheType(spec.halfCache) },
+    { spans = shader.vec4 },
+    function(frame)
+      local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
+      local span, keyHead, opening = frame.group.x, frame.group.y, frame.group.z * uint(block)
+      local start = span * uint(Span)
+      local function seenBy(position: ShaderExpr): ShaderExpr
+        return shader.min(frame.at.x + position + uint(1), uint(capacity))
+      end
+
+      -- An asker's position, how many rows it sees, and its query's row.
+      local function asking(asker: ShaderExpr): (ShaderExpr, ShaderExpr)
+        local position = opening + asker / uint(sharing)
+        return seenBy(position), position * uint(heads) + keyHead * uint(sharing) + asker % uint(sharing)
+      end
+
+      -- What the block's last position sees, the most any of it does.
+      local count = seenBy(opening + uint(block - 1))
+      -- A span past every row the block sees counts for nothing, and `gather` never reads it.
+      shader.when(shader.less(start, count), function()
+        -- Each asker's scores, then probabilities, a run of the span's rows each; and their largest
+        -- and sums, halved in place.
+        local chances, folded = shader.shared(shader.float, entries), shader.shared(shader.float, entries)
+        -- The span's keys, a row a fourth longer than its parts so that rows fall in other banks.
+        local stride = width + 1
+        local tile = shader.shared(shader.vec4, Span * stride)
+        local function everyEntry(body: (entry: ShaderExpr, asker: ShaderExpr, row: ShaderExpr) -> ())
+          each(math.ceil(entries / size), function(round)
+            local entry = round * uint(size) + index
+            local function run() body(entry, entry / uint(Span), entry % uint(Span)) end
+
+            if entries % size == 0 then
+              run()
+              return
+            end
+
+            shader.when(shader.less(entry, uint(entries)), run)
+          end)
+        end
+
+        --- `combine` over each asker's run in `folded`, which its first then holds.
+        local function fold(combine: (left: ShaderExpr, right: ShaderExpr) -> ShaderExpr)
+          local apart = Span // 2
+          while apart >= 1 do
+            shader.barrier()
+            everyEntry(function(entry, _, row)
+              shader.when(shader.less(row, uint(apart)), function()
+                shader.write(folded, entry, combine(folded[entry], folded[entry + uint(apart)]))
+              end)
+            end)
+
+            apart //= 2
+          end
+
+          shader.barrier()
+        end
+
+        -- Neighbouring invocations read neighbouring parts of a row. A row past what the block sees
+        -- reads the last it sees, and counts for nothing.
+        each(math.ceil(Span * width / size), function(round)
+          local item = round * uint(size) + index
+          local function load()
+            local row, part = item / uint(width), item % uint(width)
+            local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
+            shader.write(tile, row * uint(stride) + part, cached(keys, key + part, spec.halfCache))
+          end
+
+          if Span * width % size == 0 then
+            load()
+            return
+          end
+
+          shader.when(shader.less(item, uint(Span * width)), load)
+        end)
+
+        shader.barrier()
+        everyEntry(function(entry, asker, row)
+          local seen, asked = asking(asker)
+          local key = row * uint(stride)
+          local sum = shader.var(0)
+          each(width, function(part)
+            sum:set(sum.value + shader.dot(query[asked * uint(width) + part], tile[key + part]))
+          end)
+
+          local score = shader.select(shader.less(start + row, seen), sum.value * (1 / math.sqrt(dimensions)), Unseen)
+          shader.write(chances, entry, score)
+          shader.write(folded, entry, score)
+        end)
+
+        fold(shader.max)
+        local tops = shader.shared(shader.float, askers)
+        everyEntry(function(entry, asker, row)
+          local seen = asking(asker)
+          local largest = folded[asker * uint(Span)]
+          local chance = shader.select(shader.less(start + row, seen), shader.exp(chances[entry] - largest), 0)
+          shader.write(chances, entry, chance)
+          shader.when(shader.equal(row, uint(0)), function() shader.write(tops, asker, largest) end)
+        end)
+
+        -- Every largest is read before the sums take its place.
+        shader.barrier()
+        everyEntry(function(entry) shader.write(folded, entry, chances[entry]) end)
+        fold(add)
+
+        -- Where an asker's span starts among the spans.
+        local function based(asked: ShaderExpr): ShaderExpr return (asked * uint(spans) + span) * uint(width + 1) end
+
+        -- What the span's rows give each asker, its parts taken by neighbouring invocations. A row
+        -- past what the block sees reads the last it sees, and weighs nothing: every read is made at
+        -- once.
+        each(math.ceil(width * askers / size), function(round)
+          local output = round * uint(size) + index
+          shader.when(shader.less(output, uint(width * askers)), function()
+            local asker, part = output / uint(width), output % uint(width)
+            local _, asked = asking(asker)
+            local mixed: ShaderExpr? = nil
+            for offset = 0, Span - 1 do
+              local row = shader.min(start + uint(offset), count - uint(1))
+              local value = cached(values, (row * uint(keyHeads) + keyHead) * uint(width) + part, spec.halfCache)
+              local weighed = value * chances[asker * uint(Span) + uint(offset)]
+              mixed = if mixed then mixed + weighed else weighed
+            end
+
+            shader.write(frame.pass.spans, based(asked) + part, assert(mixed))
+          end)
+        end)
+
+        -- The first entry of each asker's run writes what the span's largest score and sum were.
+        everyEntry(function(entry, asker, row)
+          shader.when(shader.equal(row, uint(0)), function()
+            local _, asked = asking(asker)
+            shader.write(frame.pass.spans, based(asked) + uint(width), shader.vec4(tops[asker], folded[entry], 0, 0))
+          end)
+        end)
+      end)
+    end,
+    function(positions, length)
+      return { kernels.spans(math.min(length, capacity)), keyHeads, math.ceil(positions / block) }
+    end
+  )
+end
+
+--- Each head's answer at each position, from the spans `attend` wrote: each span's weighed values
+--- scaled to the largest score of them all, over the sum of their sums so scaled. A workgroup takes
+--- a head: its invocations take neighbouring fours of the values, in strands that each take every
+--- so many spans, and add what the strands found in memory they share.
+function kernels.gather(spec: Attention): Kernel
+  local heads, dimensions, capacity = spec.heads, spec.dimensions, spec.capacity
+  positive('gather', { heads = heads, ['dimensions over 4'] = dimensions / 4, capacity = capacity })
+  local width, spans = dimensions // 4, kernels.spans(capacity)
+  local lanes = 1
+  while lanes < width and lanes < Wide do
+    lanes *= 2
+  end
+
+  local strands = Wide // lanes
+  return compute(
+    `gather {heads}x{dimensions} of {capacity} by {spec.subgroup or 1}`,
+    { Wide },
+    true,
+    { spans = shader.vec4 },
+    { output = shader.vec4 },
+    function(frame)
+      local held, index, head, position = frame.pass.spans, frame.index, frame.group.x, frame.group.y
+      local lane, strand = index % uint(lanes), index / uint(lanes)
+      local count = shader.min(frame.at.x + position + uint(1), uint(capacity))
+      local used = (count + uint(Span - 1)) / uint(Span)
+      local base = (position * uint(heads) + head) * uint(spans * (width + 1))
+      local function told(span: ShaderExpr): ShaderExpr return held[base + span * uint(width + 1) + uint(width)] end
+
+      local most = shader.var(Unseen)
+      strided(spans, index, function(span)
+        shader.when(shader.less(span, used), function() most:set(shader.max(most.value, told(span).x)) end)
+      end)
+
+      local largest = workgroup(most.value, index, Wide, shader.max, spec.subgroup)
+      -- A lane past the head's last part reads its last, and writes nothing: every invocation
+      -- reaches the barriers.
+      local part = shader.min(lane, uint(width - 1))
+      local mixed, total = shader.var(shader.vec4(0, 0, 0, 0)), shader.var(0)
+      local rounds = (used + uint(strands - 1)) / uint(strands)
+      shader.loop(rounds, function(round)
+        local span = round * uint(strands) + strand
+        shader.when(shader.less(span, used), function()
+          local first = base + span * uint(width + 1)
+          local those = held[first + uint(width)]
+          local scale = shader.exp(those.x - largest)
+          mixed:set(mixed.value + held[first + part] * scale)
+          total:set(total.value + those.y * scale)
+        end)
+      end)
+
+      local shared = shader.shared(shader.vec4, Wide)
+      shader.write(shared, index, mixed.value)
+      local sum = workgroup(shader.select(shader.equal(lane, uint(0)), total.value, 0), index, Wide, add, spec.subgroup)
+      local apart = strands // 2
+      while apart >= 1 do
+        shader.barrier()
+        shader.when(shader.less(strand, uint(apart)), function()
+          shader.write(shared, index, shared[index] + shared[index + uint(apart * lanes)])
+        end)
+
+        apart //= 2
+      end
+
+      shader.barrier()
+      shader.when(shader.logicalAnd(shader.equal(strand, uint(0)), shader.less(lane, uint(width))), function()
+        shader.write(frame.pass.output, (position * uint(heads) + head) * uint(width) + lane, shared[index] / sum)
+      end)
+    end,
+    function(positions) return { heads, positions } end
+  )
+end
+
+--- The invocations of a workgroup of `flash`.
+local Flashing = 128
+
+--- Whether `flash` takes this attention: a head's fours divide its invocations.
+function kernels.flashes(spec: Attention): boolean
+  return spec.dimensions % 4 == 0 and Flashing % (spec.dimensions // 4) == 0
+end
+
+--- Attention of a run's positions in one pass, for a run of `block` positions at least: a workgroup
+--- takes the heads that share a head of keys and values, at `block` positions, and goes over every
+--- span of the rows they see, keeping each head's largest score so far, the sum of its chances
+--- scaled to it, and the values they weigh, rescaling all three when a span scores higher. What
+--- `attend` and `gather` give, without writing each span's answer between them.
+function kernels.flash(spec: Attention): Kernel
+  local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
+  local block = spec.block or 1
+  positive('flash', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity, block = block })
+  positive('flash', { ['dimensions over 4'] = dimensions / 4 })
+  local width, keyHeads = dimensions // 4, heads // sharing
+  local askers = sharing * block
+  local entries = Span * askers
+  if not kernels.flashes(spec) then
+    error(`@jess/tensor: flash takes heads whose fours divide {Flashing}, not {dimensions}`)
+  end
+
+  -- Each invocation keeps the values of one part of every `lanes`th asker: neighbours take
+  -- neighbouring parts, so the span's values are read once by each part's invocations.
+  local kept, lanes = math.ceil(askers * width / Flashing), Flashing // width
+  return compute(
+    `flash {heads}/{sharing}x{dimensions} of {capacity} by {block}{if spec.halfCache then ' half cache' else ''}`,
+    { Flashing },
+    true,
+    { query = shader.vec4, keys = cacheType(spec.halfCache), values = cacheType(spec.halfCache) },
+    { output = shader.vec4 },
+    function(frame)
+      local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
+      local keyHead, opening = frame.group.x, frame.group.y * uint(block)
+      local function seenBy(position: ShaderExpr): ShaderExpr
+        return shader.min(frame.at.x + position + uint(1), uint(capacity))
+      end
+
+      -- An asker's position, how many rows it sees, and its query's row.
+      local function asking(asker: ShaderExpr): (ShaderExpr, ShaderExpr)
+        local position = opening + asker / uint(sharing)
+        return seenBy(position), position * uint(heads) + keyHead * uint(sharing) + asker % uint(sharing)
+      end
+
+      -- What the block's last position sees, the most any of it does, and the spans that holds.
+      local count = seenBy(opening + uint(block - 1))
+      local used = (count + uint(Span - 1)) / uint(Span)
+      local stride = width + 1
+      local tile = shader.shared(shader.vec4, Span * stride)
+      -- Each asker's chances in the span, then its largest score, the sum of its chances, and what
+      -- the span scales what came before by.
+      local chances = shader.shared(shader.float, entries)
+      local largest, total = shader.shared(shader.float, askers), shader.shared(shader.float, askers)
+      local scales = shader.shared(shader.float, askers)
+      local part, first = index % uint(width), index / uint(width)
+      local mixed: { ShaderVar } = {}
+      for number = 1, kept do
+        mixed[number] = shader.var(shader.vec4(0, 0, 0, 0))
+      end
+
+      --- `body` for each asker the invocation keeps, but one past the block's last.
+      local function keeping(body: (held: ShaderVar, asker: ShaderExpr) -> ())
+        for number, held in mixed do
+          local asker = first + uint((number - 1) * lanes)
+          if number * lanes <= askers then
+            body(held, asker)
+            continue
+          end
+
+          shader.when(shader.less(asker, uint(askers)), function() body(held, asker) end)
+        end
+      end
+
+      shader.when(shader.less(index, uint(askers)), function()
+        shader.write(largest, index, Unseen)
+        shader.write(total, index, 0)
+      end)
+
+      shader.loop(used, function(span)
+        local start = span * uint(Span)
+        -- Neighbouring invocations read neighbouring parts of a row. A row past what the block sees
+        -- reads the last it sees, and counts for nothing.
+        each(math.ceil(Span * width / Flashing), function(round)
+          local item = round * uint(Flashing) + index
+          local function load()
+            local row, at = item / uint(width), item % uint(width)
+            local key = (shader.min(start + row, count - uint(1)) * uint(keyHeads) + keyHead) * uint(width)
+            shader.write(tile, row * uint(stride) + at, cached(keys, key + at, spec.halfCache))
+          end
+
+          if Span * width % Flashing == 0 then
+            load()
+            return
+          end
+
+          shader.when(shader.less(item, uint(Span * width)), load)
+        end)
+
+        shader.barrier()
+        each(math.ceil(entries / Flashing), function(round)
+          local entry = round * uint(Flashing) + index
+          local function score()
+            local asker, row = entry / uint(Span), entry % uint(Span)
+            local seen, asked = asking(asker)
+            local key = row * uint(stride)
+            local sum = shader.var(0)
+            each(width, function(at)
+              sum:set(sum.value + shader.dot(query[asked * uint(width) + at], tile[key + at]))
+            end)
+
+            local scaled = sum.value * (1 / math.sqrt(dimensions))
+            shader.write(chances, entry, shader.select(shader.less(start + row, seen), scaled, Unseen))
+          end
+
+          if entries % Flashing == 0 then
+            score()
+            return
+          end
+
+          shader.when(shader.less(entry, uint(entries)), score)
+        end)
+
+        -- One invocation an asker turns its scores into chances against its largest score so far.
+        shader.barrier()
+        shader.when(shader.less(index, uint(askers)), function()
+          local base = index * uint(Span)
+          local before = largest[index]
+          local most = shader.var(before)
+          each(Span, function(row) most:set(shader.max(most.value, chances[base + row])) end)
+          local added = shader.var(0)
+          each(Span, function(row)
+            local seen = asking(index)
+            local chance = shader.select(shader.less(start + row, seen), shader.exp(chances[base + row] - most.value), 0)
+            shader.write(chances, base + row, chance)
+            added:set(added.value + chance)
+          end)
+
+          local scale = shader.exp(before - most.value)
+          shader.write(scales, index, scale)
+          shader.write(total, index, total[index] * scale + added.value)
+          shader.write(largest, index, most.value)
+        end)
+
+        -- Each kept part takes the span's values at it, read once for every asker it keeps.
+        shader.barrier()
+        local rows: { ShaderExpr } = {}
+        for offset = 0, Span - 1 do
+          local row = shader.min(start + uint(offset), count - uint(1))
+          rows[offset + 1] = cached(values, (row * uint(keyHeads) + keyHead) * uint(width) + part, spec.halfCache)
+        end
+
+        keeping(function(held, asker)
+          local weighed = held.value * scales[asker]
+          for offset, value in rows do
+            weighed += value * chances[asker * uint(Span) + uint(offset - 1)]
+          end
+
+          held:set(weighed)
+        end)
+
+        -- Every chance is read before the next span's scores take its place.
+        shader.barrier()
+      end)
+
+      keeping(function(held, asker)
+        local _, asked = asking(asker)
+        shader.write(frame.pass.output, asked * uint(width) + part, held.value / total[asker])
+      end)
+    end,
+    function(positions) return { keyHeads, math.ceil(positions / block) } end
+  )
+end
+
+--- The rows of keys `flashHalves` takes at a time, and the most bytes a workgroup of it shares, the
+--- least a device does.
+local FlashRows, FlashShared = 16, 16384
+
+--- What a workgroup of `flashHalves` shares: a span of keys as halves, with the queries in their
+--- place first, its values turned, and for each subgroup its scores, their chances, and its totals.
+local function flashBytes(spec: Attention): number
+  local dimensions, sharing = spec.dimensions, spec.sharing
+  return FlashRows * (dimensions + 8) * 2 + dimensions * FlashRows * 2 + sharing * (Side * Side * 6 + Side * 4)
+end
+
+--- Whether `flashHalves` takes this attention: heads of whole sixteens, a subgroup for each head that
+--- shares keys, and what they share in what any device shares.
+function kernels.flashesHalves(spec: Attention): boolean
+  local dimensions, sharing = spec.dimensions, spec.sharing
+  return dimensions % Side == 0
+    and sharing >= 1
+    and sharing <= 8
+    and FlashRows * (dimensions + 8) >= sharing * Side * Side
+    and flashBytes(spec) <= FlashShared
+end
+
+--- `flash` by a device's own matrices, on a device whose subgroups are always 32 wide: a workgroup
+--- takes the heads that share a head of keys and values, a subgroup each, at sixteen positions. It
+--- goes over the rows they see twice, the first time for each position's largest score, so that
+--- the second adds every row's share of the values into the same sums. Queries, keys, and values
+--- are multiplied as halves, which a number past 65504 makes a NaN of.
+function kernels.flashHalves(spec: Attention): Kernel
+  local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
+  positive('flashHalves', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity })
+  if not kernels.flashesHalves(spec) then
+    error(`@jess/tensor: flashHalves can't take {sharing} heads of {dimensions} a key head`)
+  end
+
+  local keyHeads, parts, fours = heads // sharing, dimensions // Side, dimensions // 4
+  local stride, size = dimensions + 8, sharing * 32
+  local scale = 1 / math.sqrt(dimensions)
+  return compute(
+    `flash halves {heads}/{sharing}x{dimensions} of {capacity}{if spec.halfCache then ' half cache' else ''}`,
+    { size },
+    true,
+    { query = shader.float, keys = cacheType(spec.halfCache), values = cacheType(spec.halfCache) },
+    { output = shader.float },
+    function(frame)
+      local query, keys, values, index = frame.pass.query, frame.pass.keys, frame.pass.values, frame.index
+      local keyHead, opening = frame.group.x, frame.group.y * uint(Side)
+      local subgroup, lane = frame.builtin.subgroupId, frame.builtin.subgroupInvocationId
+      -- What the last position sees, and the spans of rows that holds.
+      local count = shader.min(frame.at.x + opening + uint(Side), uint(capacity))
+      local used = (count + uint(FlashRows - 1)) / uint(FlashRows)
+      local held, turned = shader.halves(FlashRows * stride), shader.halves(dimensions * FlashRows)
+      local scores, chances = shader.shared(shader.float, sharing * Side * Side), shader.halves(sharing * Side * Side)
+      local totals = shader.shared(shader.float, sharing * Side)
+      local region = subgroup * uint(Side * Side)
+      -- A lane of the first sixteen keeps a position: the rows it sees, and where its scores start in
+      -- the subgroup's, which a matrix writes a column at a time, and its chances, a row at a time.
+      local seen = shader.min(frame.at.x + opening + lane + uint(1), uint(capacity))
+      local scored, row = region + lane, region + lane * uint(Side)
+
+      -- Each subgroup's queries, sixteen of their numbers at a time, put where the keys go after.
+      local asked: { ShaderFactor } = {}
+      for part = 1, parts do
+        each(Side * Side * sharing // size, function(round)
+          local item = round * uint(size) + index
+          local head = item / uint(Side * Side)
+          local position = opening + item / uint(Side) % uint(Side)
+          local at = (position * uint(heads) + keyHead * uint(sharing) + head) * uint(dimensions)
+          held:write(item, query[at + uint((part - 1) * Side) + item % uint(Side)])
+        end)
+
+        shader.barrier()
+        asked[part] = shader.factor 'left'
+        asked[part]:load(held, region, Side)
+        shader.barrier()
+      end
+
+      -- Puts the span from `start` of `from` in its place, a row past what the block sees reading
+      -- the last it sees, which counts for nothing.
+      local function load(from: ShaderExpr, start: ShaderExpr, put: (item: ShaderExpr, value: ShaderExpr) -> ())
+        each(math.ceil(FlashRows * fours / size), function(round)
+          local item = round * uint(size) + index
+          local function one()
+            local at = shader.min(start + item / uint(fours), count - uint(1))
+            put(item, cached(from, (at * uint(keyHeads) + keyHead) * uint(fours) + item % uint(fours), spec.halfCache))
+          end
+
+          if FlashRows * fours % size == 0 then
+            one()
+            return
+          end
+
+          shader.when(shader.less(item, uint(FlashRows * fours)), one)
+        end)
+      end
+
+      local function keyed(item: ShaderExpr, value: ShaderExpr)
+        held:write(item / uint(fours) * uint(stride) + item % uint(fours) * uint(4), value)
+      end
+
+      -- The scores of the span the keys hold, written to the subgroup's own.
+      local function score()
+        local sum = shader.matrix()
+        for part = 1, parts do
+          local key = shader.factor 'right'
+          key:load(held, uint((part - 1) * Side), stride)
+          sum:addProduct(asked[part], key)
+        end
+
+        sum:write(scores, region, Side)
+        shader.barrier()
+      end
+
+      local largest = shader.var(shader.float(Unseen))
+      shader.loop(used, function(span)
+        local start = span * uint(FlashRows)
+        load(keys, start, keyed)
+        shader.barrier()
+        score()
+        shader.when(shader.less(lane, uint(Side)), function()
+          each(FlashRows, function(column)
+            local counts = shader.less(start + column, seen)
+            local score = scores[scored + column * uint(Side)]
+            largest:set(shader.select(counts, shader.max(largest.value, score), largest.value))
+          end)
+        end)
+
+        shader.barrier()
+      end)
+
+      local total = shader.var(shader.float(0))
+      local sums: { ShaderMatrix } = {}
+      for part = 1, parts do
+        sums[part] = shader.matrix()
+      end
+
+      shader.loop(used, function(span)
+        local start = span * uint(FlashRows)
+        load(keys, start, keyed)
+        -- Each value's numbers go down a column, a row of keys apart.
+        load(values, start, function(item, value)
+          local first = item % uint(fours) * uint(4 * FlashRows) + item / uint(fours)
+          for number, component in { value.x, value.y, value.z, value.w } do
+            turned:write(first + uint((number - 1) * FlashRows), component)
+          end
+        end)
+
+        shader.barrier()
+        score()
+        shader.when(shader.less(lane, uint(Side)), function()
+          each(FlashRows, function(column)
+            local chance = shader.exp((scores[scored + column * uint(Side)] - largest.value) * scale)
+            chance = shader.select(shader.less(start + column, seen), chance, 0)
+            total:set(total.value + chance)
+            chances:write(row + column, chance)
+          end)
+        end)
+
+        shader.barrier()
+        local weighed = shader.factor 'left'
+        weighed:load(chances, region, Side)
+        for part, sum in sums do
+          local value = shader.factor 'right'
+          value:load(turned, uint((part - 1) * Side * FlashRows), FlashRows)
+          sum:addProduct(weighed, value)
+        end
+
+        shader.barrier()
+      end)
+
+      shader.when(shader.less(lane, uint(Side)), function()
+        shader.write(totals, subgroup * uint(Side) + lane, total.value)
+      end)
+
+      local head = keyHead * uint(sharing) + subgroup
+      for part, sum in sums do
+        sum:write(scores, region, Side)
+        shader.barrier()
+        each(Side * Side // 32, function(round)
+          local item = round * uint(32) + lane
+          local position = item % uint(Side)
+          local at = ((opening + position) * uint(heads) + head) * uint(dimensions) + uint((part - 1) * Side)
+          local answer = scores[region + item] / totals[subgroup * uint(Side) + position]
+          shader.write(frame.pass.output, at + item / uint(Side), answer)
+        end)
+
+        shader.barrier()
+      end
+    end,
+    function(positions) return { keyHeads, math.ceil(positions / Side) } end
+  )
+end
+
+--- Whether (`value`, `index`) comes before (`other`, `beside`): larger, or first of equals.
+local function before(
+  value: ShaderExpr,
+  index: ShaderExpr,
+  other: ShaderExpr,
+  beside: ShaderExpr
+): ShaderExpr
+  local earlier = shader.logicalAnd(shader.equal(value, other), shader.less(index, beside))
+  return shader.logicalOr(shader.greater(value, other), earlier)
+end
+
+local Least = -3.4e38
+local Nowhere = 0xffffffff
+
+--- The entries a workgroup of `topChunks` or `topMerge` sorts, and its invocations.
+local Sorted, Sorting = 1024, 256
+
+--- The most either finds.
+local MostFound = 512
+
+local function most(kernel: string, count: number)
+  if count > MostFound then
+    error(`@jess/tensor: {kernel} finds at most {MostFound}, not {count}`)
+  end
+end
+
+--- Whether `value` is a NaN, by its bits: a device may take a comparison for one that never holds.
+local function notNumber(value: ShaderExpr): ShaderExpr
+  return shader.greater(shader.bitAnd(shader.bitcastUint(value), uint(0x7fffffff)), uint(0x7f800000))
+end
+
+--- Whether `value` can be found at all: not what is under an entry of nothing.
+local function counted(value: ShaderExpr): ShaderExpr
+  return shader.logicalOr(notNumber(value), shader.greaterEqual(value, shader.float(Least)))
+end
+
+--- An entry of nothing: past every other.
+local function nothing(): ShaderExpr
+  return shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
+end
+
+--- Sorts the entries `held` shares, an index and the bits of its value each, NaNs first, then the
+--- largest, and the first of equals first: a bitonic sort, which compares the same places whatever
+--- they hold, so the workgroup takes each step together.
+local function sort(held: ShaderExpr, index: ShaderExpr)
+  local function ahead(one: ShaderExpr, other: ShaderExpr): ShaderExpr
+    local value, beside = shader.bitcastFloat(one.y), shader.bitcastFloat(other.y)
+    local unnumbered, otherUnnumbered = notNumber(value), notNumber(beside)
+    local alike = shader.select(unnumbered, shader.less(one.x, other.x), before(value, one.x, beside, other.x))
+    return shader.select(shader.notEqual(unnumbered, otherUnnumbered), unnumbered, alike)
+  end
+
+  local size = 2
+  while size <= Sorted do
+    local apart = size // 2
+    while apart >= 1 do
+      shader.barrier()
+      for part = 0, Sorted // 2 // Sorting - 1 do
+        -- The first of a pair is `apart` of every twice as many, and the second `apart` after.
+        local pair = index + uint(part * Sorting)
+        local first = pair / uint(apart) * uint(apart * 2) + pair % uint(apart)
+        local second = first + uint(apart)
+        local one, other = shader.var(held[first]).value, shader.var(held[second]).value
+        -- Runs of `size` go largest first and last by turns, and make one in order at the end.
+        local forward = shader.equal(shader.bitAnd(first, uint(size)), uint(0))
+        local swap = shader.select(forward, ahead(other, one), ahead(one, other))
+        shader.write(held, first, shader.vec2u(shader.select(swap, other.x, one.x), shader.select(swap, other.y, one.y)))
+        shader.write(held, second, shader.vec2u(shader.select(swap, one.x, other.x), shader.select(swap, one.y, other.y)))
+      end
+
+      apart //= 2
+    end
+
+    size *= 2
+  end
+
+  shader.barrier()
+end
+
+--- Writes the first `count` of what `sort` sorted to `output` from `first`.
+local function best(held: ShaderExpr, index: ShaderExpr, count: number, output: ShaderExpr, first: ShaderExpr)
+  for part = 0, math.ceil(count / Sorting) - 1 do
+    local slot = index + uint(part * Sorting)
+    shader.when(shader.less(slot, uint(count)), function()
+      shader.write(output, first + slot, held[slot])
+    end)
+  end
+end
+
+--- The best `count` of each 1024 of `total` values, to be merged: `found` holds `count` a chunk, in
+--- order, and an entry of nothing for each the chunk is short of. A workgroup sorts its chunk in the
+--- memory it shares; what doesn't count comes last, as nothing.
+function kernels.topChunks(spec: { total: number, count: number }): Kernel
+  local total, count = spec.total, spec.count
+  positive('topChunks', { total = total, count = count })
+  most('topChunks', count)
+  return compute(
+    `topChunks {count} of {total}`,
+    { Sorting },
+    false,
+    { input = shader.float },
+    { found = shader.vec2u },
+    function(frame)
+      local input, index, chunk = frame.pass.input, frame.index, frame.group.y
+      local first = chunk * uint(Sorted)
+      local held = shader.shared(shader.vec2u, Sorted)
+      for part = 0, Sorted // Sorting - 1 do
+        local at = index + uint(part * Sorting)
+        local place = first + at
+        local value = shader.var(input[shader.min(place, uint(total - 1))]).value
+        local kept = shader.logicalAnd(shader.less(place, uint(total)), counted(value))
+        local entry = shader.vec2u(place, shader.bitcastUint(value))
+        local empty = nothing()
+        shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
+      end
+
+      sort(held, index)
+      best(held, index, count, frame.pass.found, chunk * uint(count))
+    end,
+    function() return { 1, math.ceil(total / Sorted) } end
+  )
+end
+
+--- The best `count` of each run of `lists` lists of `count` in `found`, from `topChunks` or the merge
+--- before, as many as a workgroup sorts at once: `best` holds `count` for each, in order. One run
+--- holds them all where there are as many as `topRounds` says, and then `best` is the largest of
+--- all, an index and the bits of its value each, and an index of 4294967295 where there are fewer.
+function kernels.topMerge(spec: { lists: number, count: number }): Kernel
+  local lists, count = spec.lists, spec.count
+  positive('topMerge', { lists = lists, count = count })
+  most('topMerge', count)
+  local each = Sorted // count
+  local runs = math.ceil(lists / each)
+  return compute(
+    `topMerge {count} of {lists}`,
+    { Sorting },
+    false,
+    { found = shader.vec2u },
+    { best = shader.vec2u },
+    function(frame)
+      local found, index, run = frame.pass.found, frame.index, frame.group.y
+      local first = run * uint(each * count)
+      local length = shader.min(uint(lists * count) - first, uint(each * count))
+      local held = shader.shared(shader.vec2u, Sorted)
+      for part = 0, Sorted // Sorting - 1 do
+        local at = index + uint(part * Sorting)
+        local entry = shader.var(found[first + shader.min(at, length - uint(1))]).value
+        local empty = nothing()
+        local kept = shader.less(at, length)
+        shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
+      end
+
+      sort(held, index)
+      best(held, index, count, frame.pass.best, run * uint(count))
+      -- A buffer is whole vectors, so one for an odd count has an entry to spare.
+      local spares = shader.less(uint(runs * count), shader.arrayLength(frame.pass.best))
+      local starts = shader.logicalAnd(shader.equal(index, uint(0)), shader.equal(run, uint(0)))
+      shader.when(shader.logicalAnd(starts, spares), function()
+        shader.write(frame.pass.best, uint(runs * count), nothing())
+      end)
+    end,
+    function() return { 1, runs } end
+  )
+end
+
+--- How many entries `topChunks` writes.
+function kernels.topCandidates(total: number, count: number): number
+  return math.ceil(total / Sorted) * count
+end
+
+--- The `lists` of each `topMerge` that finds the best `count` of `total` values, in order: each
+--- takes as many lists as the one before wrote, and the last writes one.
+function kernels.topRounds(total: number, count: number): { number }
+  positive('topRounds', { total = total, count = count })
+  most('topRounds', count)
+  local each = Sorted // count
+  local lists = math.ceil(total / Sorted)
+  local rounds = { lists }
+  while lists > each do
+    lists = math.ceil(lists / each)
+    table.insert(rounds, lists)
+  end
+
+  return rounds
+end
+
+return table.freeze(kernels)

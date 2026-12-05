@@ -630,6 +630,47 @@ declare extern type ShaderVar with
   __tostring: (self: ShaderVar) -> string
 end
 
+--- Halves every invocation of a workgroup reads and writes, from `shader.halves`: `:write` stores a
+--- `Float` at an index, or a `Vec4f` at four, and `:read` gives the one at an index as a `Float`.
+declare extern type ShaderHalves with
+  function write(self, index: ShaderExpr | number, value: ShaderExpr | number): ()
+  function read(self, index: ShaderExpr | number): ShaderExpr
+  __tostring: (self: ShaderHalves) -> string
+end
+
+--- A 16×16 matrix of halves, from `shader.factor`, to take products of: `:load` reads it from shared
+--- halves or a storage buffer of `UInt`s read as halves, a left one's rows `stride` halves apart and
+--- a right one's columns.
+declare extern type ShaderFactor with
+  function load(self, from: ShaderHalves | ShaderExpr, first: ShaderExpr | number, stride: ShaderExpr | number): ()
+  __tostring: (self: ShaderFactor) -> string
+end
+
+--- A 16×16 matrix of sums, from `shader.matrix`. `:add` adds the product of a matrix of shared
+--- halves, its rows `leftStride` apart, and one in a storage buffer of `UInt`s read as halves, its
+--- columns `rightStride` apart; `:write` writes its columns `stride` apart, at least 16: one of float
+--- sums to a storage buffer of `Float`s or to `shader.shared` `Float`s, and one of half sums to shared
+--- halves. `:addProduct` adds the product of a loaded left factor and a loaded right one.
+declare extern type ShaderMatrix with
+  function addProduct(self, left: ShaderFactor, right: ShaderFactor): ()
+  function add(
+    self,
+    left: ShaderHalves,
+    leftFirst: ShaderExpr | number,
+    leftStride: ShaderExpr | number,
+    right: ShaderExpr,
+    rightFirst: ShaderExpr | number,
+    rightStride: ShaderExpr | number
+  ): ()
+  function write(
+    self,
+    to: ShaderExpr | ShaderHalves,
+    first: ShaderExpr | number,
+    stride: ShaderExpr | number
+  ): ()
+  __tostring: (self: ShaderMatrix) -> string
+end
+
 --- A stage function's input. `pass`, `material`, and `draw` are what each frequency binds;
 --- `builtin` the values the pipeline gives the stage; `attributes` and `instance`, in the vertex
 --- function, the declared attributes; in the fragment function every other name is a value the
@@ -696,6 +737,7 @@ declare extern type GpuBuffer with
   size: number
   usage: { GpuBufferUsage }
   function write(self, offset: number, bytes: buffer | string, from: number?, length: number?): ()
+  function writeFile(self, offset: number, path: string, fileOffset: number?, length: number?): GpuLoad
   function read(self, offset: number?, length: number?): buffer
   function readLater(self, offset: number?, length: number?): GpuRead
   __tostring: (self: GpuBuffer) -> string
@@ -710,6 +752,17 @@ declare extern type GpuRead with
   function poll(self): buffer?
   function wait(self): buffer
   __tostring: (self: GpuRead) -> string
+end
+
+--- A file's bytes on their way to the GPU, from `writeFile`: `poll` says whether they are all there
+--- without waiting, `wait` waits until they are, and either raises what went wrong. `loaded` of
+--- `size` bytes have been given to the GPU. `tostring` gives `GpuLoad(4194304 of 8388608 bytes)`.
+declare extern type GpuLoad with
+  size: number
+  loaded: number
+  function poll(self): boolean
+  function wait(self): ()
+  __tostring: (self: GpuLoad) -> string
 end
 
 --- An image on the GPU. `write` replaces every texel of one mip `level` of one `layer` (an array's
@@ -759,6 +812,10 @@ export type GpuSamplerDesc = {
   compare: GpuCompare?,
 }
 
+--- Part of a buffer a storage buffer is bound to, in bytes: from `offset` (0), a multiple of the
+--- device's `storageOffsetAlignment`, for `size`, whole elements (to the end of the buffer).
+export type GpuBufferRange = { buffer: GpuBuffer, offset: number?, size: number? }
+
 --- What one frequency binds for a pipeline: its uniform block, textures, samplers, and storage
 --- buffers, from `GpuPipeline:bind`. `tostring` gives `GpuBindGroup(material)`.
 declare extern type GpuBindGroup with
@@ -775,7 +832,7 @@ declare extern type GpuPipeline with
   function bind(
     self,
     frequency: 'pass' | 'material' | 'draw',
-    bindings: { [number]: GpuBuffer | GpuTexture | GpuSampler }
+    bindings: { [number]: GpuBuffer | GpuBufferRange | GpuTexture | GpuSampler }
   ): GpuBindGroup
   __tostring: (self: GpuPipeline) -> string
 end
@@ -1030,9 +1087,13 @@ export type GpuPlanStorage = string | {
   store: boolean?,
 }
 
---- A group a plan's pass binds: one made already, or bindings by binding number, each a resource or
---- the name of one of the plan's targets or buffers.
-export type GpuPlanGroup = GpuBindGroup | { [number]: GpuBuffer | GpuTexture | GpuSampler | string }
+--- A range of a buffer a plan's pass binds: one of a `GpuBuffer`, or of one of the plan's buffers by
+--- name.
+export type GpuPlanRange = { buffer: GpuBuffer | string, offset: number?, size: number? }
+
+--- A group a plan's pass binds: one made already, or bindings by binding number, each a resource, a
+--- range of a buffer, or the name of one of the plan's targets or buffers.
+export type GpuPlanGroup = GpuBindGroup | { [number]: GpuBuffer | GpuPlanRange | GpuTexture | GpuSampler | string }
 
 --- One pass of a plan and what it does: a `draw` pass draws the device's visible draw sets carrying
 --- any of its `tags` with its `pass` group, a `fullscreen` pass draws one triangle of its
@@ -1069,13 +1130,15 @@ export type GpuCopyRegion = {
   size: (number | { width: number, height: number })?,
 }
 
---- What `GpuDevice:plan` compiles: a render graph's targets, buffers, and passes, for a viewport.
+--- What `GpuDevice:plan` compiles: a render graph's targets, buffers, and passes, for a viewport
+--- if anything in it is sized by one, timing each pass if `timed`.
 export type GpuPlanDesc = {
   name: string?,
-  viewport: { width: number, height: number },
+  viewport: { width: number, height: number }?,
   targets: { GpuPlanTarget }?,
   buffers: { GpuPlanBuffer }?,
   passes: { GpuPlanPass },
+  timed: boolean?,
 }
 
 --- A render graph compiled for its device and a viewport: the passes that run, in `order`, and the
@@ -1083,20 +1146,22 @@ export type GpuPlanDesc = {
 --- every pass once, in one submission, with a texture or buffer for each imported one by name,
 --- drawing from `sets` or the device's own; `resized` is the same plan for another viewport,
 --- `dump` the compiled graph, `stats` what each pass of the last run drew, and `timings` how long
---- each took on the GPU, on a device with `timestamps`. `setEnabled` leaves passes out of later runs or puts them back,
---- and `setRegion` changes what a copy pass copies, in this plan and every plan resized from it.
+--- each took on the GPU, for a plan made `timed` on a device with `timestamps`. `setEnabled` leaves passes out of later runs or puts them back,
+--- `setRegion` changes what a copy pass copies, and `setWorkgroups` how much a compute pass runs, in
+--- this plan and every plan resized from it.
 --- `read` and `readLater` read a kept target or buffer as the last run left it, and `bytes` and
 --- `extent` say how big a buffer or target is at the plan's viewport.
 --- `tostring` gives `GpuPlan(scene, 4 of 5 passes, 640×480)`.
 declare extern type GpuPlan with
   name: string
   order: { string }
-  viewport: { width: number, height: number }
+  viewport: { width: number, height: number }?
   allocations: number
   function run(self, imports: { [string]: GpuTexture | GpuBuffer }?, sets: GpuDrawSets?): ()
   function setEnabled(self, passes: string | { string }, enabled: boolean): ()
   function enabled(self, pass: string): boolean
   function setRegion(self, pass: string, region: GpuCopyRegion): ()
+  function setWorkgroups(self, pass: string, workgroups: number | { number }): ()
   function read(self, name: string, level: number?, layer: number?): buffer
   function readLater(self, name: string, level: number?, layer: number?): GpuRead
   function bytes(self, buffer: string): number
@@ -1298,12 +1363,26 @@ declare extern type GpuDevice with
   backend: string
   kind: string
   power: GpuPower
-  limits: { textureSize: number, textureLayers: number, bufferSize: number, workgroups: number }
+  limits: {
+    textureSize: number,
+    textureLayers: number,
+    bufferSize: number,
+    storageBindingSize: number,
+    storageBuffers: number,
+    storageOffsetAlignment: number,
+    workgroups: number,
+    workgroupMemory: number,
+    leastSubgroup: number,
+    mostSubgroup: number,
+  }
   pipelines: { compiled: number, reused: number }
   timestamps: boolean
   indirectFirstInstance: boolean
   baseVertex: boolean
   depthBiasClamp: boolean
+  packedHalves: boolean
+  matrices: boolean
+  subgroups: boolean
   live: { buffers: number, textures: number, samplers: number, bindGroups: number, pipelines: number }
   made: { buffers: number, textures: number, samplers: number, bindGroups: number, pipelines: number }
   memory: { buffers: number, textures: number }
@@ -1314,7 +1393,7 @@ declare extern type GpuDevice with
   function render(self, pass: GpuPass): ()
   function dispatch(self, work: GpuDispatch): ()
   sets: GpuDrawSets
-  room: { changes: number, bytes: number }
+  room: { changes: number, bytes: number, loads: number }
   function commit(self): boolean
   function drawSet(self, desc: GpuDrawSetDesc): GpuDrawSet
   function drawSets(self): GpuDrawSets
@@ -1545,6 +1624,13 @@ export type ShaderModule = {
   acos: (value: ShaderExpr | number) -> ShaderExpr,
   atan: (value: ShaderExpr | number) -> ShaderExpr,
   atan2: (y: ShaderExpr | number, x: ShaderExpr | number) -> ShaderExpr,
+  --- Hyperbolic functions of a `Float` or float vector, per component.
+  sinh: (value: ShaderExpr | number) -> ShaderExpr,
+  cosh: (value: ShaderExpr | number) -> ShaderExpr,
+  tanh: (value: ShaderExpr | number) -> ShaderExpr,
+  --- `a * b + c` of three `Float`s or float vectors of one type; whether the product is rounded
+  --- before the sum is the device's choice.
+  fma: (a: ShaderExpr | number, b: ShaderExpr | number, c: ShaderExpr | number) -> ShaderExpr,
   radians: (degrees: ShaderExpr | number) -> ShaderExpr,
   degrees: (radians: ShaderExpr | number) -> ShaderExpr,
   --- A `Float` or float vector clamped to `0..1`; 0 below `edge` and 1 from it; and a smooth
@@ -1564,6 +1650,18 @@ export type ShaderModule = {
   loop: (count: ShaderExpr | number, body: (index: ShaderExpr) -> ()) -> (),
   --- Throws the fragment away where it runs: it writes nothing. Fragment function only.
   discard: () -> (),
+  --- Compute only: `length` numbers or vectors of `element` that the workgroup shares, zero at
+  --- first, read by index and written with `shader.write`; and a wait for the whole workgroup, after
+  --- which each invocation sees what the others wrote before it.
+  shared: (element: ShaderType, length: number) -> ShaderExpr,
+  barrier: () -> (),
+  --- Compute only, on a device whose `matrices` is true: halves the workgroup shares, zero at
+  --- first, and a 16×16 matrix of zeros whose sums are floats or, faster and rounder, halves. Every
+  --- invocation of the subgroup makes the same calls on a matrix, with the same numbers.
+  halves: (length: number) -> ShaderHalves,
+  matrix: (sums: ('float' | 'half')?) -> ShaderMatrix,
+  --- A 16×16 matrix of halves to load once and take products of, the `left` or `right` of them.
+  factor: (side: 'left' | 'right') -> ShaderFactor,
   --- Comparisons of two scalars of one type, to a `Bool`: `equal` and `notEqual` any scalars, the
   --- rest `Int`, `UInt`, or `Float`.
   equal: (left: ShaderExpr | number | boolean, right: ShaderExpr | number | boolean) -> ShaderExpr,
@@ -1586,6 +1684,33 @@ export type ShaderModule = {
   --- shifts of an `Int` keep its sign.
   shiftLeft: (value: ShaderExpr, amount: ShaderExpr) -> ShaderExpr,
   shiftRight: (value: ShaderExpr, amount: ShaderExpr) -> ShaderExpr,
+  --- The bits of an `Int`, `UInt`, or `Float`, or a vector of one, read as another of the three.
+  bitcastFloat: (value: ShaderExpr | number) -> ShaderExpr,
+  bitcastInt: (value: ShaderExpr | number) -> ShaderExpr,
+  bitcastUint: (value: ShaderExpr | number) -> ShaderExpr,
+  --- Two halves in a `UInt`, the first in the low bits: a `Vec2f` packed into one, and unpacked.
+  --- Only on a device whose `packedHalves` is true.
+  pack2x16float: (value: ShaderExpr) -> ShaderExpr,
+  unpack2x16float: (word: ShaderExpr) -> ShaderExpr,
+  --- The four bytes in a `UInt`, the low bits first: signed as a `Vec4i`, unsigned as a `Vec4u`,
+  --- and the dot product of two such words' bytes, an `Int` or a `UInt`.
+  unpack4xI8: (word: ShaderExpr) -> ShaderExpr,
+  unpack4xU8: (word: ShaderExpr) -> ShaderExpr,
+  dot4I8Packed: (a: ShaderExpr, b: ShaderExpr) -> ShaderExpr,
+  dot4U8Packed: (a: ShaderExpr, b: ShaderExpr) -> ShaderExpr,
+  --- `count` bits of an integer from `offset`, an `Int`'s keeping its sign; and an integer with
+  --- those bits taken from the low bits of `inserted`. The offset and count are `UInt`s.
+  extractBits: (value: ShaderExpr, offset: ShaderExpr, count: ShaderExpr) -> ShaderExpr,
+  insertBits: (value: ShaderExpr, inserted: ShaderExpr, offset: ShaderExpr, count: ShaderExpr) -> ShaderExpr,
+  --- How many bits of an integer are set, and where its highest bit that isn't its sign is.
+  countOneBits: (value: ShaderExpr) -> ShaderExpr,
+  firstLeadingBit: (value: ShaderExpr) -> ShaderExpr,
+  --- The sum and the largest of a value over the invocations of a subgroup, and the value the
+  --- invocation whose index in it is this one's exclusive-or `mask` holds. Compute only, where the
+  --- whole workgroup is, on a device whose `subgroups` is true.
+  subgroupAdd: (value: ShaderExpr) -> ShaderExpr,
+  subgroupMax: (value: ShaderExpr) -> ShaderExpr,
+  subgroupShuffleXor: (value: ShaderExpr, mask: ShaderExpr) -> ShaderExpr,
   --- `accept` where `condition` holds, else `reject`, two values of one scalar or vector type.
   --- Both are computed.
   select: (condition: ShaderExpr | boolean, accept: ShaderExpr | number, reject: ShaderExpr | number) -> ShaderExpr,
@@ -1775,9 +1900,10 @@ declare jess: {
   gpu: {
     --- The runtime's device, opened on the first call on whatever adapter the machine has, a
     --- software one included: of several, the low-power one, or the high-performance one with
-    --- `power = 'high'`. Needs `gpu.device`; a jess built without the `gpu` feature says it has
+    --- `power = 'high'`. `matrices = true` turns on matrix multiplication where the adapter has
+    --- it, which is experimental. Needs `gpu.device`; a jess built without the `gpu` feature says it has
     --- no GPU.
-    device: (options: { power: GpuPower? }?) -> GpuDevice,
+    device: (options: { power: GpuPower?, matrices: boolean? }?) -> GpuDevice,
     --- A native window with a surface on `device`, which `GpuWindow:show` gives a plan to draw
     --- every frame. Needs `gpu.window`; a jess built without the `window` feature says it has no
     --- windows.
@@ -2385,6 +2511,8 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 
 - **`power`:** which adapter to ask for on a machine with more than one, such as a laptop or desktop with an integrated GPU beside a discrete one. `'low'` (the default) is the one that draws the least power, usually the integrated GPU; `'high'` is the one that draws fastest, usually the discrete GPU. Where there is one adapter, both get it. The device's `power` says which was asked for and its `kind` what it got. Only the first call opens the device, so ask on that one: a later call asking for the other is an error, not a quiet second best. Without options, a later call gets the device as it is.
 
+- **`matrices`:** `true` turns on [matrix multiplication](@/docs/api/shader.md#matrices) where the adapter has it; the device's `matrices` says whether it did. It is off unless asked for, because the library underneath calls it experimental. As with `power`, only the first call can ask.
+
 - **Capability:** `gpu.device`. A script you run holds it, as it holds the input devices in front of you; a package target declares it ([Capabilities](@/docs/reference/capabilities.md) has the rest). Without it: `jess.gpu.device: needs the 'gpu.device' capability, which this runtime does not grant`.
 - **Generations:** in an application, the device is the application's: the first generation to ask opens it, and every later one gets the same device, so a restart reloads code without opening the GPU again. Everything a generation made on it (buffers, textures, pipelines, draw sets, plans, windows) goes with that generation's runtime, and no handle of one generation can reach the next.
 - **Errors:** `jess.gpu.device: no GPU adapter, not even a software one`, and an adapter that opens no device, `jess.gpu.device: the GPU adapter opened no device: …` with the driver's reason; `jess.gpu.device: power is 'low' or 'high', not …`; `unknown jess.gpu.device option '…'`; and, once the device is open, `jess.gpu.device: the device is already open on the low-power adapter (…), so it can't be high-power: ask for power on the first call, before anything opens it`.
@@ -2399,12 +2527,15 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `backend` | The API wgpu reaches it through: `vulkan`, `metal`, `dx12`, or `gl`. |
 | `kind` | `discrete`, `integrated`, `virtual`, `cpu` (a software adapter), or `other`. |
 | `power` | The adapter `jess.gpu.device` asked for: `low` or `high`. |
-| `limits` | The widest or tallest 2D texture, the most layers an array texture has, the largest buffer in bytes, and the most workgroups a dispatch has on one axis. |
+| `limits` | `textureSize`, the widest or tallest 2D texture; `textureLayers`, the most layers an array texture has; `bufferSize`, the largest buffer in bytes; `storageBindingSize`, the most bytes a program binds as one storage buffer; `storageBuffers`, the most storage buffers one stage binds; `storageOffsetAlignment`, what the offset of a bound range is a multiple of; `workgroups`, the most workgroups a dispatch has on one axis; and `workgroupMemory`, the most bytes a workgroup of a compute program shares. `leastSubgroup` and `mostSubgroup` are the fewest and the most invocations the adapter says a subgroup has. The device opens with the adapter's own buffer, storage, and workgroup memory limits, so they vary: a portable script checks `storageBindingSize` before it binds more than 128 MiB, `bufferSize` before it makes a buffer past 256 MiB, and `workgroupMemory` before a program shares more than 16 KiB. A binding or a program over a limit is refused, naming the limit. |
 | `pipelines` | How many pipelines the device compiled, and how many times `GpuDevice:pipeline` gave back one it already had. |
-| `timestamps` | Whether the device times passes, which `GpuPlan:timings` reports. |
+| `timestamps` | Whether the device times passes, which a plan made `timed` reports in `GpuPlan:timings`. |
 | `indirectFirstInstance` | Whether an indirect draw may start at an instance other than 0: nearly every Vulkan, Metal, and Direct3D 12 device can, OpenGL can from 4.2 with `ARB_shader_draw_parameters`, and OpenGL ES can't. Where it can't, a pass refuses a draw whose arguments a script wrote to start past instance 0; arguments the GPU wrote (a storage buffer, or a buffer a plan's pass writes) can't be read first, and such a draw is dropped or starts at instance 0, as the driver likes. Binding the instances from `instancesOffset` does the same job on every device. |
 | `baseVertex` | Whether an indexed draw may give a `baseVertex`: everything but OpenGL ES before 3.2. Where it can't, a draw that gives one is refused. |
 | `depthBiasClamp` | Whether a pipeline's [depth bias](#depth-bias) may have a `clamp`: nearly every Vulkan, Metal, and Direct3D 12 device, and no OpenGL one. Where it can't, a pipeline that gives one is refused. |
+| `packedHalves` | Whether a program may call `shader.pack2x16float` and `shader.unpack2x16float`: every device but a Vulkan one on Mesa without 16-bit floats. Where it can't, making a pipeline of a program that does is refused, naming the function. |
+| `matrices` | Whether a program may call `shader.halves` and `shader.matrix`. Only where `jess.gpu.device` was asked for `matrices`, and the adapter multiplies 16×16 matrices of halves into floats. Where it can't, making a pipeline of a program that does is refused. |
+| `subgroups` | Whether a program may work over [subgroups](@/docs/api/shader.md#subgroups): most Vulkan, Metal, and Direct3D 12 devices, and no OpenGL one. Where it can't, making a pipeline of a program that does is refused. |
 | `live` | How many of each the device has alive: made, and not yet let go of. A count that only grows is a leak. |
 | `memory` | How many bytes its live `buffers` and `textures` hold: what was asked of the GPU (every level, layer, slice, and sample of a texture; `depth24Plus` as the four bytes a texel every device gives it), not what a driver spends on it. A plan's targets and buffers count; a window's own images, the buffer a plan's timings are read from, and the staging a read uses don't. |
 | `made` | How many of each the device ever made, let go of or not. A count that grows every frame of a scene that doesn't change is churn: a run of a plan makes nothing the run before it made. |
@@ -2427,12 +2558,12 @@ Those numbers are one integrated GPU's, reached through Vulkan. `kind` says what
 
 What a script changes about what the GPU draws (a buffer or texture it writes, a draw set's counts, whether it is visible, which collection holds it, which passes a plan leaves out, what a copy pass copies) waits for the device's next commit, and the commit applies all of it at once. Whatever draws a frame on its own, a window, draws a commit's changes whole or none of them, never half a frame.
 
-A commit happens at the end of every frame under an application's host, at `jess.gpu.pump()`, at `device:commit()`, and before anything that uses the GPU and waits for it (`plan:run`, `device:render`, `device:dispatch`, a read), so a script always sees its own changes when it asks the GPU for something. What reads a draw set or a plan back (`set.count`, `set.added`, `sets:has`, `plan:enabled`) says what the last commit left. Mistakes are refused when the change is asked for, not at the commit. A commit is whole in what a frame sees, but it isn't a transaction: a change the GPU itself refuses at the commit is reported, the changes after it still apply, and nothing before it is rolled back.
+A commit happens at the end of every frame under an application's host, at `jess.gpu.pump()`, at `device:commit()`, and before anything that uses the GPU and waits for it (`plan:run`, `device:render`, `device:dispatch`, a read), so a script always sees its own changes when it asks the GPU for something. What reads a draw set or a plan back (`set.count`, `set.added`, `sets:has`, `plan:enabled`) says what the last commit left. Mistakes are refused when the change is asked for, not at the commit. A commit is whole in what a frame sees, but it isn't a transaction: a change the GPU itself refuses at the commit is reported, the changes after it still apply, and nothing before it is rolled back. Its writes are uploaded together, so one the GPU refuses (for want of memory, say) takes the commit's other writes with it.
 
 | Member | Does |
 | --- | --- |
 | `commit()` | Applies everything changed since the last commit, saying whether there was anything. |
-| `room` | How much more fits before the next commit: 65 536 changes carrying 256 MiB of data a frame. A change that doesn't fit is refused, naming what waits; commit, or change less. |
+| `room` | How much more fits before the next commit: 65 536 changes carrying 256 MiB of data a frame. A change that doesn't fit is refused, naming what waits; commit, or change less. `loads` is how many more `writeFile`s may start now, of the 64 that may be going at once. |
 
 ## Resources
 
@@ -2485,6 +2616,7 @@ A name the table doesn't take is an error listing the ones it does, so `layer = 
 | `size` | Its size in bytes. |
 | `usage` | What it is for, in the order `vertex`, `index`, `uniform`, `storage`, `indirect`. |
 | `write` | Copies `bytes` (or `length` of them from `from`) into the buffer at `offset`, at the next [commit](#commits). |
+| `writeFile` | Starts putting `length` bytes of the file at `path` from `fileOffset` (by default the whole file) into the buffer at `offset`, and returns a [load](#gpuload). It needs `filesystem.read`, and reads the path as `@dream/fs` does. The offset and length are multiples of 4; a range past the end of the file or the buffer, a path that can't be opened, and a load while 64 of the device's haven't ended, raise at once. |
 | `read` | Commits pending changes and returns `length` bytes from `offset` as a new `buffer`, waiting for submitted work when the length is nonzero. The offset defaults to zero and the length to the remainder. |
 | `readLater` | Commits pending changes and submits a copy without waiting for GPU completion; the [read](#gpuread) supplies the bytes when ready. |
 
@@ -2555,6 +2687,23 @@ Bytes on their way back from the GPU, from `readLater`. They are what the submit
 | `ready` | Whether the last `poll` or `wait` found them. |
 
 Once there, the same bytes come back every time. `tostring(read)` is `GpuRead(waiting)` or `GpuRead(ready)`.
+
+## GpuLoad
+
+A file's bytes on their way into a buffer, from `GpuBuffer:writeFile`. A thread of the device's reads the file and gives it to the GPU, so the script carries on and its windows keep drawing.
+
+{{ api_symbol(value="GpuLoad") }}
+
+| Member | Does |
+| --- | --- |
+| `poll()` | Whether every byte is there for work submitted from now on. It never waits. A file that couldn't be read, or that ended early, raises. |
+| `wait()` | Waits until every byte is there, or raises as `poll` does. |
+| `size` | How many bytes it loads. |
+| `loaded` | How many of them the GPU has been given. |
+
+- **Memory:** A device loads one file at a time, in the order they were asked for, through two staging buffers of 4 MiB and 4 MiB of the host's memory. Nothing passes through Luau's heap, and `device.room` doesn't change.
+- **Order:** The bytes land as they are read, not at a commit. Work submitted before `poll` gives `true` may see some of them.
+- **Keeping it:** A load nobody holds is abandoned, part of it written. Keep the handle until it finishes.
 
 ## GpuSampler
 
@@ -2641,6 +2790,10 @@ Only triangles are biased, so a pipeline of lines or points with one is refused:
 {{ api_symbol(value="GpuPipeline.bind") }}
 
 `bindings` are keyed by binding number, the numbers [program.layout](@/docs/api/shader.md#layout) reports: the uniform block at 0, if the frequency has members, then each texture, sampler, and storage buffer. Every declaration is bound exactly once, with a resource of its kind: a uniform buffer at least the block's size, a texture of the declared shape and sample kind, a comparison sampler where one is declared, a storage buffer. A number the program doesn't bind is an error listing the ones it does: `the program binds nothing at material binding 5: it binds 0 (the uniform block), 1 (the texture diffuse), 2 (diffuse's sampler)`.
+
+A storage buffer is also bound to part of a buffer: `{ buffer = b, offset = bytes, size = bytes }`. The offset is 0 by default and a multiple of `device.limits.storageOffsetAlignment`; the size is whole elements of the declaration, the rest of the buffer by default, and no more than `device.limits.storageBindingSize`. The program sees the range alone: element 0 is the range's first, and `shader.arrayLength` counts its elements.
+
+In one dispatch a buffer is read or it is written. Ranges that are only read may overlap, and ranges that are written (`'readWrite'` or atomic) have to be apart; a read beside a write of the same buffer is refused even where they are apart, so a program that takes its input and its output from one buffer declares both `'readWrite'`.
 
 Names belong to whatever builds on this: the kernel takes numbers, so a Luau library can bind a material by its declarations' names without the kernel deciding what a name means.
 
@@ -2941,10 +3094,11 @@ Compiles a [render graph](@/docs/contributing/render-graph.md) for the device: t
 | Field | Holds |
 | --- | --- |
 | `name` | The plan's name, `plan` by default, and every pass's owner unless the pass names one. |
-| `viewport` | The pixels relative targets are sized against. |
+| `viewport` | The pixels relative targets are sized against. A plan of nothing sized by it, one that only computes and copies buffers, leaves it out; one that declares a relative target or an `image` buffer without it is refused, naming the target or buffer. |
 | `targets` | `{ name, format, scale \| width and height, mips, layers, samples, imported, kept }`: a color or depth target the viewport's size times `scale` (1 by default), or a fixed size, of `mips` levels and `layers` layers (1 of each by default) and `samples` samples a texel (1, or 4 for a multisampled target of one level and one layer). An `imported` one is given to each run, a window's backbuffer, say; a `kept` one is the plan's from run to run (below). |
 | `buffers` | `{ name, size \| image and scale, imported, kept }`: `size` bytes, a multiple of 4, or room for all of an `image` target of that format at the viewport's size times `scale` (1 by default), each row padded as a copy lays it out, so a copy of a whole target fits it at any viewport. |
 | `passes` | What runs: below. |
+| `timed` | Whether runs time each pass, for `timings`, on a device with `timestamps`. A timed pass is recorded apart, where an untimed plan records the compute passes that run one after another together, which costs the CPU a fraction as much. Off unless asked. |
 
 Every pass has a `name` and a `kind`, and may name an `owner`: whoever declared it, a package or a subsystem, for profilers and graph inspectors to attribute it to. It is the plan's `name` unless the pass says otherwise, and never empty. What a pass reads and writes depends on the kind:
 
@@ -2960,7 +3114,7 @@ Every pass has a `name` and a `kind`, and may name an `owner`: whoever declared 
 - `reads` names what the pass reads: targets as textures, and buffers its shaders read as storage or its draws take vertices, instances, or indirect counts from. A draw set's buffers aren't the graph's, so a draw pass names the imported buffers its sets draw from here, and the passes that write them run first. A target read by name is read whole, bound as a `texture2dArray` where it has layers; `{ target, level, layer }` reads one level of one layer, bound as a `texture2d`. A multisampled target is only drawn into and resolved, never read.
 - Each level of each layer is a target of its own as far as order goes: a pass that reads level 0 and draws into level 1 of the same target is a step of a mip chain, not a conflict, and a read of a whole target waits for the last writer of every level of every layer, all of which some pass has to write.
 - `storage` names the buffers a compute pass writes: a name, or `{ buffer, clear, load, store }`, where `clear = true` zeroes it first, at every run.
-- A group (`pass`, `material`, `draw`) is a `GpuBindGroup`, or bindings by binding number, as `GpuPipeline:bind` takes them, where a binding can also be a target's or a buffer's name. A texture binding names a target the pass `reads`; a storage binding names a buffer the pass reads, for a `'read'` declaration, or writes in `storage`, for a `'readWrite'` one.
+- A group (`pass`, `material`, `draw`) is a `GpuBindGroup`, or bindings by binding number, as `GpuPipeline:bind` takes them, where a binding can also be a target's or a buffer's name, and a range's `buffer` a buffer's name. A texture binding names a target the pass `reads`; a storage binding names a buffer the pass reads, for a `'read'` declaration, or writes in `storage`, for a `'readWrite'` one. Passes are ordered by whole buffers, whatever ranges they bind.
 - A `kept` target or buffer is the plan's own, and it shares no memory. It holds what the last run left (zeros before the first, and after a resize), so a pass can load it, as a frame's history, say. It counts as something the plan produces, like an imported one, and the script reads it with `plan:read` and `plan:readLater`, sized as the plan's viewport makes it: a readback of the whole frame without a buffer to manage.
 - A copy's `from` and `to` are names, `{ target, level, layer, column, row }` for a level of a layer of a target from a texel, or `{ buffer, offset }` for a buffer from a byte, a multiple of 4. It copies everything from where `from` starts, or `size`: `{ width, height }` texels, or a number of bytes between buffers. A depth target is copied a whole level of a layer at a time.
 - A copy between a target and a buffer lays out each row padded to a multiple of 256 bytes, the way the GPU copies, and the buffer has to hold every row from its offset.
@@ -2976,7 +3130,7 @@ Mistakes in the description name the pass: `GpuDevice:plan: pass present uses no
 | --- | --- |
 | `name` | The plan's name. |
 | `order` | The passes that run, in the order they run. |
-| `viewport` | What its relative targets are sized for. |
+| `viewport` | What its relative targets are sized for; `nil` for a plan that has none. |
 | `allocations` | How many textures and buffers it made for its own targets and buffers: one for each group sharing memory. |
 | `run(imports, sets)` | Runs every pass it records once, in one submission, with a texture or buffer for each imported target or buffer by name (a texture of its format and size at the viewport, a buffer of its size), its draw passes drawing from `sets`, or the device's own. |
 | `setEnabled(passes, enabled)` | Leaves passes out of the runs after it, or puts them back, together. A pass left out does nothing, so whatever it stores keeps what it held: a pass still recorded can't read or load it (`pass present uses what pass overlay stores: leave both out, or neither`), and a culled pass is refused, since it never runs. |
@@ -2986,9 +3140,10 @@ Mistakes in the description name the pass: `GpuDevice:plan: pass present uses no
 | `bytes(buffer)` | How many bytes a buffer holds at the plan's viewport: what an imported one sized by it must be given. |
 | `extent(target)` | How big level 0 of a target is at the plan's viewport. |
 | `setRegion(pass, region)` | Changes what a copy pass copies from the next run on: `{ from, to, size }`, where `from` and `to` are `{ column, row }` in a target or `{ offset }` in a buffer, of the level and layer the pass names. It is checked now, and resolved again at each size the plan is resized to. |
-| `resized(width, height)` | The same plan for another viewport, its targets made again at the new size. It shares the passes left out and the regions with the plan it was resized from, both ways, as the plan a window shows does. |
+| `setWorkgroups(pass, workgroups)` | Changes how many workgroups a compute pass runs from the next run on: a count, or one to three of them, from 1 to the device's `workgroups` limit on each axis. It is checked now, and applied at the next commit. |
+| `resized(width, height)` | The same plan for another viewport, its targets made again at the new size. A plan with no viewport has no other size, and refuses. It shares the passes left out, the regions, and the workgroups with the plan it was resized from, both ways, as the plan a window shows does. |
 | `dump()` | The compiled graph: the passes in order, where each was declared (the `device:plan` call: a pass is a table, with no place of its own), what each reads and writes, what was culled, every target's lifetime, and what shares memory. |
-| `timings()` | How long each pass of the last run took on the GPU, in milliseconds, in the order they ran; a copy pass has no `ms`. `nil` on a device without `timestamps`. Asking waits for that run to finish, so ask once in a while, not every frame. |
+| `timings()` | How long each pass of the last run took on the GPU, in milliseconds, in the order they ran; a copy pass has no `ms`. `nil` for a plan not made `timed`, or on a device without `timestamps`. Asking waits for that run to finish, so ask once in a while, not every frame. |
 | `stats()` | What each pass of the last run gave the GPU to draw, in the order they ran: `{ pass, ran, draws, indirect, instances, vertices, primitives }`. `ran` is false for a pass the run left out, whose counts are all zero. `draws` are the draws that drew something; `indirect` ones are counted apart, since their counts are the GPU's; `vertices` is each draw's count (of vertices, or of indices) times its instances, and `primitives` the triangles, lines, or points that makes, which is the most a strip drawn through indices can be. Reading them costs nothing: they are counted as the run records. A run refused before it records anything leaves the counts of the run before it. |
 
 `tostring(plan)` is `GpuPlan(name, 4 of 5 passes, 640×480)`.
@@ -3105,6 +3260,61 @@ local pixels = device:buffer(256 * 2, {})
 plan:run { pixels = pixels }
 print(string.unpack('BBBB', buffer.tostring(pixels:read(0, 4))))
 -- 128  64  0  128  5
+```
+
+A plan that only computes needs no viewport. This one keeps a state from run to run, adds weights to it, and covers more of it on its second run, the way a model's step grows with its input. A graph `dump` of it names no size, its `tostring` leaves the size out, and `resized` refuses it.
+
+```luau
+--!strict
+local shader = require('@jess/shader')
+local device = jess.gpu.device()
+
+-- Adds the weights to the running state, one word each, as a step of a model adds to what it keeps.
+local step = device:pipeline(shader.compute {
+  workgroupSize = { 4 },
+  pass = {
+    weights = shader.storage(shader.float, 'read'),
+    state = shader.storage(shader.float, 'readWrite'),
+  },
+  compute = function(input)
+    local index = input.builtin.globalInvocationId.x
+    local weights, state = input.pass.weights, input.pass.state
+    shader.write(state, index, state[index] + weights[index])
+  end,
+})
+
+local plan = device:plan {
+  name = 'decode',
+  buffers = {
+    { name = 'weights', size = 64, imported = true },
+    { name = 'state', size = 64, kept = true },
+  },
+  passes = {
+    {
+      name = 'step',
+      kind = 'compute',
+      pipeline = step,
+      pass = { [0] = 'state', [1] = 'weights' },
+      reads = { 'weights' },
+      storage = { { buffer = 'state', load = true } },
+      workgroups = 1,
+    },
+  },
+}
+
+local weights = device:buffer(64, 'storage')
+weights:write(0, string.rep(string.pack('<f', 0.5), 16))
+device:commit()
+
+plan:run { weights = weights }
+-- The next step covers the whole state: the same plan, with more workgroups.
+plan:setWorkgroups('step', 4)
+device:commit()
+plan:run { weights = weights }
+
+local state = plan:read('state')
+print(plan, buffer.readf32(state, 0), buffer.readf32(state, 60))
+-- GpuPlan(decode, 1 of 1 passes)  1  0.5
 ```
 
 ## Windows
@@ -3476,6 +3686,8 @@ shader.program {
 | `globalInvocationId` | `compute` | `Vec3u` | The invocation among every one of the dispatch: its workgroup's position times the workgroup size, plus its own within it. |
 | `localInvocationId`, `localInvocationIndex` | `compute` | `Vec3u`, `UInt` | The invocation within its workgroup, and the same as one number, `x` fastest. |
 | `workgroupId`, `numWorkgroups` | `compute` | `Vec3u` | The workgroup among the dispatch's, and how many the dispatch has. |
+| `subgroupSize`, `subgroupInvocationId` | `compute` | `UInt` | How many invocations the [subgroup](#subgroups) has, and which of them this is. |
+| `subgroupId`, `numSubgroups` | `compute` | `UInt` | Which of the workgroup's [subgroups](#subgroups) the invocation is in, counting from 0, and how many there are. |
 
 A program with no attributes at all can still draw: three vertices and `vertexIndex` make a triangle that covers the target, the usual start of a full-screen pass.
 
@@ -3620,7 +3832,7 @@ A storage buffer: as many `element`s, values or structs, as the buffer bound to 
 
 - **Access:** `'read'`, the default, `'readWrite'`, or `'atomic'` (below). The vertex function only reads buffers declared `'read'`, which is WGSL's rule: `storage buffer "sums" is readWrite and used in the vertex function, which may only read storage buffers declared to be read`.
 - **Reading:** index it from 0, by a number or a shader value, and go on into the element: `input.material.particles[i].position`. There's no range to check while the program is built; WGSL keeps a read past the end inside the buffer.
-- **Length:** `shader.arrayLength(buffer)` is a `UInt` value of how many elements are bound. Luau's `#` gives a number, which the length isn't until the GPU runs.
+- **Length:** `shader.arrayLength(buffer)` is a `UInt` value of how many elements are bound, of a range the elements it holds. Luau's `#` gives a number, which the length isn't until the GPU runs.
 - **Writing:** `shader.write(place, key, value)` writes `value` at `place[key]` in a `readWrite` buffer, where `place[key]` is a value: `shader.write(input.pass.counts, i, n)`, `shader.write(particles[i], 'position', p)`. A write is a statement, run where the call is.
 - **Layout:** each element is laid out like a struct, and the layout reports the stride between them, so whatever fills the buffer writes from that.
 - **Atomics:** a buffer declared `'atomic'` holds `shader.int`s or `shader.uint`s that every invocation updates at once. Reading, writing, and `shader.atomicAdd`, `atomicSubtract`, `atomicMin`, `atomicMax`, `atomicAnd`, `atomicOr`, `atomicXor`, and `atomicExchange` are each one atomic operation, and the updates give back what the element held before, so `local slot = shader.atomicAdd(input.pass.counts, 0, 1)` hands every invocation its own slot. Updating anything else is refused: `storage buffer "kept" is updated atomically, but it isn't atomic: declare it shader.storage(shader.uint, 'atomic')`. Another pass reads the same buffer as `shader.storage(shader.uint)`.
@@ -3797,6 +4009,8 @@ Each takes shader values or numbers and returns a new value. They're only usable
 | `shader.pow(base, exponent)` | Two `Float`s or float vectors of one type, or a float vector and a `Float`. | `base` to the power `exponent`, per component. |
 | `shader.sin`, `cos`, `tan`, `asin`, `acos`, `atan` | A `Float` or float vector, in radians. | The function, per component; the inverses give radians. |
 | `shader.atan2(y, x)` | As `pow`. | The angle of the point `(x, y)`, from -π to π. |
+| `shader.sinh`, `cosh`, `tanh` | A `Float` or float vector. | The hyperbolic function, per component. |
+| `shader.fma(a, b, c)` | Three `Float`s or float vectors of one type. | `a * b + c`. Whether the product is rounded before the sum is the device's choice. |
 | `shader.radians(degrees)`, `shader.degrees(radians)` | A `Float` or float vector. | The angle in the other unit. |
 | `shader.saturate(value)` | A `Float` or float vector. | `clamp(value, 0, 1)`. |
 | `shader.step(edge, value)` | As `pow`. | 0 where `value < edge`, else 1, per component. |
@@ -3897,6 +4111,15 @@ The bitwise operators work on `Int` and `UInt` values and their vectors, both si
 | `shader.bitAnd(a, b)`, `shader.bitOr(a, b)`, `shader.bitXor(a, b)` | Two `Int` or `UInt` values of one type. | And, or, and exclusive or, bit by bit. |
 | `shader.bitNot(value)` | An `Int` or `UInt` value. | Every bit flipped. |
 | `shader.shiftLeft(value, amount)`, `shader.shiftRight(value, amount)` | An `Int` or `UInt` value, and a `UInt` amount, or a `UInt` vector of the value's size. | The value shifted; right shifts of an `Int` keep its sign. |
+| `shader.bitcastFloat(value)`, `bitcastInt`, `bitcastUint` | An `Int`, `UInt`, or `Float`, or a vector of one. | The same bits read as `Float`s, `Int`s, or `UInt`s. Bits that are a NaN stay a NaN, though not always the same one. |
+| `shader.unpack2x16float(word)` | A `UInt`. | The two halves in it, the low bits first, as a `Vec2f`. A half that is an infinity or a subnormal gives that float. Needs `device.packedHalves`. |
+| `shader.pack2x16float(value)` | A `Vec2f`. | Its components as halves in a `UInt`. A value past the largest half gives whatever the device likes. Needs `device.packedHalves`. |
+| `shader.unpack4xI8(word)`, `shader.unpack4xU8(word)` | A `UInt`. | Its four bytes, the low bits first, as a `Vec4i` or a `Vec4u`. |
+| `shader.dot4I8Packed(a, b)`, `shader.dot4U8Packed(a, b)` | Two `UInt`s. | The exact dot product of their four signed or unsigned bytes, an `Int` or a `UInt`. |
+| `shader.extractBits(value, offset, count)` | An `Int` or `UInt` value, and two `UInt`s. | `count` bits from `offset`; an `Int`'s keep their sign. What lies past bit 31 is left out. |
+| `shader.insertBits(value, inserted, offset, count)` | Two `Int` or `UInt` values of one type, and two `UInt`s. | `value` with `count` bits from `offset` taken from the low bits of `inserted`. |
+| `shader.countOneBits(value)` | An `Int` or `UInt` value. | How many bits are set, per component. |
+| `shader.firstLeadingBit(value)` | An `Int` or `UInt` value. | Where the highest set bit is (of a negative `Int`, the highest clear one), or every bit set where there is none. |
 
 A constant amount of 32 or more fails where it's written, with `a shift by 40 is too far: shift by less than 32`.
 
@@ -4077,6 +4300,109 @@ shader.program {
 }
 -- ShaderTexture(DepthTexture2D)  ShaderExpr(Float)
 ```
+
+<a id="shared-memory"></a>
+
+## Shared memory
+
+{{ api_symbol(value="jess.shader.shared") }}
+{{ api_symbol(value="jess.shader.barrier") }}
+
+The invocations of one workgroup run together, and can pass each other numbers through memory they share. That is how a workgroup adds up what each of its invocations found:
+
+- **`shader.shared(element, length)`** is `length` numbers or vectors of `element` that the workgroup shares, zero at first: an array, read by index (`held[i]`), measured with `#`, and written with `shader.write(held, i, value)`. Compute only.
+- **`shader.barrier()`** waits for the whole workgroup, after which each invocation sees what the others wrote, to shared memory and to storage buffers, before it.
+
+A program shares up to 64 KiB a workgroup in all, and a device takes what its `workgroupMemory` limit says: 16 KiB on every device, and more on most. It counts a `Vec3` as the 16 bytes it takes in an array and a half as two bytes. Another invocation may have written shared memory since it was last read, so a value read from it varies across the workgroup: a barrier is refused inside a `shader.when` or `shader.loop` it decides, since some of the workgroup may never reach it. An index past the end is refused where it is a constant; where it isn't, it reads and writes the last element.
+
+```luau
+--!strict
+local shader = require '@jess/shader'
+
+-- The total of each workgroup's 64 numbers: each invocation adds the one half its count apart,
+-- with a barrier between halvings, until the first holds them all.
+local total = shader.compute {
+  workgroupSize = 64,
+  pass = {
+    numbers = shader.storage(shader.float),
+    totals = shader.storage(shader.float, 'readWrite'),
+  },
+  compute = function(input)
+    local index = input.builtin.localInvocationIndex
+    local held = shader.shared(shader.float, 64)
+    shader.write(held, index, input.pass.numbers[input.builtin.globalInvocationId.x])
+    local apart = 32
+    while apart >= 1 do
+      shader.barrier()
+      shader.when(shader.less(index, shader.uint(apart)), function()
+        shader.write(held, index, held[index] + held[index + shader.uint(apart)])
+      end)
+
+      apart //= 2
+    end
+
+    shader.when(shader.equal(index, shader.uint(0)), function()
+      shader.write(input.pass.totals, input.builtin.workgroupId.x, held[0])
+    end)
+  end,
+}
+
+print(#total.layout.pass.bindings)
+-- 2
+```
+
+## Subgroups
+
+A workgroup runs as subgroups, invocations the device steps together: 32 on most discrete GPUs, more or fewer elsewhere, between the `leastSubgroup` and `mostSubgroup` of the device's `limits`. Where the device's `subgroups` is true, a compute program may pass numbers inside one without shared memory or a barrier:
+
+- **`shader.subgroupAdd(value)`** and **`shader.subgroupMax(value)`** are the sum and the largest of a value over every invocation of the subgroup, per component.
+- **`shader.subgroupShuffleXor(value, mask)`** is the value the invocation whose `subgroupInvocationId` is this one's exclusive-or `mask`, a `UInt`, holds.
+
+`input.builtin.subgroupSize` and `subgroupInvocationId` say how many there are and which this one is. Which invocations of a workgroup share a subgroup is the device's to say: those with neighbouring `localInvocationIndex`es do on every device jess has met, but nothing promises it. Like a barrier, each is refused inside a `shader.when` or `shader.loop` that a value varying across the workgroup decides, since what it gives depends on which invocations reach it. A program that works over subgroups makes a pipeline only on a device whose `subgroups` is true.
+
+```luau
+--!strict
+local shader = require '@jess/shader'
+
+-- The total of each subgroup's numbers, which its first invocation writes.
+local total = shader.compute {
+  workgroupSize = 64,
+  pass = {
+    numbers = shader.storage(shader.float),
+    totals = shader.storage(shader.float, 'readWrite'),
+  },
+  compute = function(input)
+    local builtin = input.builtin
+    local sum = shader.subgroupAdd(input.pass.numbers[builtin.globalInvocationId.x])
+    shader.when(shader.equal(builtin.subgroupInvocationId, shader.uint(0)), function()
+      local first = builtin.globalInvocationId.x / builtin.subgroupSize
+      shader.write(input.pass.totals, first, sum)
+    end)
+  end,
+}
+
+print(#total.layout.pass.bindings)
+-- 2
+```
+
+<a id="matrices"></a>
+
+## Matrices
+
+{{ api_symbol(value="jess.shader.halves") }}
+{{ api_symbol(value="jess.shader.matrix") }}
+{{ api_symbol(value="jess.shader.factor") }}
+
+Some GPUs multiply small matrices with hardware made for it. A compute program reaches it with these, and [`shader.barrier`](#shared-memory), on a device whose `matrices` is true:
+
+- **`shader.halves(length)`** is [shared memory](#shared-memory) of `length` half-precision floats, zero at first. `:write(index, value)` stores a `Float`, or a `Vec4f` at four indices in a row, rounding to halves, and `:read(index)` gives one back as a `Float`. A matrix reads them and writes them too. They count two bytes each toward the 16 KiB.
+- A barrier runs where every invocation of the workgroup agrees to, and everything about a matrix where every invocation of its subgroup does: one inside a `shader.when` or `shader.loop` decided by an invocation's own place is refused, while `subgroupId` may decide where a matrix is reached.
+- **`shader.matrix(sums)`** is a 16×16 matrix of sums, zero where it is made: floats, or with `'half'` halves. `:add(left, leftFirst, leftStride, right, rightFirst, rightStride)` adds a product to it: `left` is shared halves, whose rows start `leftStride` apart, and `right` a `read` storage buffer of `UInt`s, two halves each, whose columns start `rightStride` apart, all counted in halves. `:write(to, first, stride)` writes it, each column `stride` after the one before: a matrix of floats to a `readWrite` storage buffer of `Float`s, and one of halves to shared halves, which the workgroup reads after a barrier.
+- **`shader.factor(side)`** is a 16×16 matrix of halves, `'left'` or `'right'`, loaded once to be multiplied into any number of matrices. `:load(from, first, stride)` reads it from shared halves or a `read` storage buffer of `UInt`s, a left one's rows `stride` halves apart and a right one's columns. A matrix's `:addProduct(left, right)` adds their product: where several matrices share a row or a column of what they multiply, loading it once is faster than each `:add` reading it again.
+
+A matrix is its subgroup's: every invocation of a subgroup gives it the same numbers, which is checked, and the workgroup has 32 invocations or a multiple. Its place and stride may differ between subgroups, by `subgroupId`, so each can work on its own: how many subgroups a workgroup has is the device's to say, so read `numSubgroups` rather than assume it. Where a matrix begins and its stride are multiples of 8 halves where it is read or written as halves and of 4 floats where it is written as floats, by a stride of at least 16: a constant that isn't is refused, and any other is rounded down to one. A matrix placed past the end of what holds it is moved back inside, and a buffer too small for it is refused. A buffer that is multiplied by can't also be read as `UInt`s: bind it twice.
+
+Halves hold 11 bits of a number and nothing past 65504, so this is for work that can spare the precision. Sums kept as halves are rounded at every product and overflow past 65504 to an infinity; many devices add them twice as fast as floats, which is for work that can spare that too.
 
 ## Statements
 
@@ -4337,6 +4663,7 @@ Related: [jess.gpu](@/docs/api/gpu.md), [@jess/render](@/docs/api/render.md), [S
 | `@jess/http` | HTTP/1.1 clients and servers, including streaming and connection pooling | [@jess/http](@/docs/api/http.md) |
 | `@jess/net` | Tasks on an event loop, sockets, lookups, timers, and buffered connections | [@jess/net](@/docs/api/net.md) |
 | `@jess/sse` | Server-Sent Events read from an HTTP stream | [@jess/sse](@/docs/api/sse.md) |
+| `@jess/tensor` | Tensors on the GPU and the kernels a transformer is made of | [@jess/tensor](@/docs/api/tensor.md) |
 | `@jess/websocket` | WebSocket client connections over `ws://` and `wss://` | [@jess/websocket](@/docs/api/websocket.md) |
 | `@dream/fs` | Files and folders | [Files](@/docs/api/fs.md) |
 | `bytes.regex` | Regular expressions | [Regular expressions](@/docs/api/regex.md) |

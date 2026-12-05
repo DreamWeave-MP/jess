@@ -1,12 +1,13 @@
 //! Type checking and stage checks, in Jess terms, before anything is lowered.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::shader::expression::{
     BinaryOperator, Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, SourceOrigin, Step,
     Swizzle, TextureQuery, UnaryOperator, VaryingId,
 };
-use crate::shader::flow::{self, LocalId, LocalKind, Placements, Stage, Statement};
+use crate::shader::flow::{self, LocalId, LocalKind, MatrixMemory, Placements, SharedId, Side, Stage, Statement, Sums};
 use crate::shader::fold::{Arithmetic, evaluate};
 use crate::shader::interface::{
     Access, Attribute, AttributeId, DataType, Element, Frequency, Rate, ResourceId, ResourceKind, StorageBuffer, StorageId,
@@ -140,6 +141,21 @@ pub enum ValidationErrorKind {
     /// A struct has no fields.
     EmptyStruct {
         /// The struct's name.
+        name: String,
+    },
+    /// A struct holds structs [`MAX_STRUCTS`] deep.
+    DeepStruct {
+        /// The struct's name.
+        name: String,
+    },
+    /// A struct holds more than [`MAX_FIELDS`] fields, those of the structs in it among them.
+    WideStruct {
+        /// The struct's name.
+        name: String,
+    },
+    /// A struct, or what a frequency's uniform members make, takes more bytes than [`MAX_SIZE`].
+    TooLarge {
+        /// The struct's name, or the frequency's.
         name: String,
     },
     /// A struct field or uniform member is an array of no elements.
@@ -282,6 +298,22 @@ pub enum ValidationErrorKind {
         /// The stage.
         stage: Stage,
     },
+    /// A subgroup function used outside the compute stage.
+    SubgroupOutsideCompute {
+        /// The call.
+        expression: ExpressionId,
+        /// `subgroupAdd`, `subgroupMax`, or `subgroupShuffleXor`.
+        function: Function,
+        /// The stage.
+        stage: Stage,
+    },
+    /// A subgroup function used where invocations of a workgroup may take different paths.
+    NonUniformSubgroup {
+        /// The call.
+        expression: ExpressionId,
+        /// `subgroupAdd`, `subgroupMax`, or `subgroupShuffleXor`.
+        function: Function,
+    },
     /// A statement places an expression a second time, or one not in the program.
     Misplaced {
         /// The expression.
@@ -326,6 +358,11 @@ pub enum ValidationErrorKind {
     LocalKindMismatch {
         /// What the statement needs.
         expected: LocalKind,
+    },
+    /// A matrix or a shared write outside a compute program, or one badly made.
+    Matrix {
+        /// What is wrong.
+        problem: MatrixProblem,
     },
     /// A var is stored a value of another type.
     StoreType {
@@ -372,6 +409,8 @@ pub enum ValidationErrorKind {
         /// What to do instead.
         instead: &'static str,
     },
+    /// An `if` or a loop inside [`MAX_BLOCKS`] others.
+    TooDeep,
     /// A builder's statements don't nest: an else, end, or statement where none fits.
     Unbalanced {
         /// What doesn't fit.
@@ -501,6 +540,17 @@ impl fmt::Display for ValidationErrorKind {
                 "{kind} {name:?} names struct {}, which is not declared before it",
                 structure.index()
             ),
+            ValidationErrorKind::DeepStruct { name } => write!(
+                formatter,
+                "struct {name:?} is more than {MAX_STRUCTS} structs deep, itself among them"
+            ),
+            ValidationErrorKind::WideStruct { name } => write!(
+                formatter,
+                "struct {name:?} holds more than {MAX_FIELDS} fields, those of the structs in it among them"
+            ),
+            ValidationErrorKind::TooLarge { name } => {
+                write!(formatter, "{name:?} takes more than {MAX_SIZE} bytes")
+            }
             ValidationErrorKind::EmptyStruct { name } => write!(formatter, "struct {name:?} has no fields"),
             ValidationErrorKind::EmptyArray { kind, name } => {
                 write!(formatter, "{kind} {name:?} is an array of no elements")
@@ -609,6 +659,18 @@ impl fmt::Display for ValidationErrorKind {
                 "{} is used in the {stage} stage: derivatives are taken in the fragment stage",
                 function.name()
             ),
+            ValidationErrorKind::SubgroupOutsideCompute { function, stage, .. } => write!(
+                formatter,
+                "{} is used in the {stage} stage: subgroups work together in the compute stage",
+                function.name()
+            ),
+            ValidationErrorKind::NonUniformSubgroup { function, .. } => write!(
+                formatter,
+                "{} is used where invocations of a workgroup may take different paths, in a shader.when or \
+                 shader.loop decided by a value that varies between them, and a subgroup needs them all: \
+                 call it before the shader.when or shader.loop",
+                function.name()
+            ),
             ValidationErrorKind::Misplaced { expression } => write!(
                 formatter,
                 "expression {} is placed twice, or isn't in the program",
@@ -640,7 +702,13 @@ impl fmt::Display for ValidationErrorKind {
             ValidationErrorKind::LocalKindMismatch { expected } => match expected {
                 LocalKind::Var => formatter.write_str("a loop's index is stored into: only a shader.var is"),
                 LocalKind::LoopIndex => formatter.write_str("a loop counts with a shader.var: it needs an index of its own"),
+                LocalKind::Matrix(_) => formatter.write_str("a matrix is added to or written: only a shader.matrix is"),
+                LocalKind::Factor(Side::Left) => formatter.write_str("a matrix's product takes a left shader.factor first"),
+                LocalKind::Factor(Side::Right) => {
+                    formatter.write_str("a matrix's product takes a right shader.factor second")
+                }
             },
+            ValidationErrorKind::Matrix { problem } => write!(formatter, "{problem}"),
             ValidationErrorKind::StoreType { declared, stored } => {
                 write!(formatter, "a shader.var of {declared} is set to a {stored}")
             }
@@ -678,6 +746,10 @@ impl fmt::Display for ValidationErrorKind {
                  shader.loop decided by a value that varies per fragment, and derivatives need them all: \
                  {instead}"
             ),
+            ValidationErrorKind::TooDeep => write!(
+                formatter,
+                "a shader.when or shader.loop is inside {MAX_BLOCKS} others: expected fewer"
+            ),
             ValidationErrorKind::Unbalanced { problem } => write!(formatter, "the statements don't nest: {problem}"),
             ValidationErrorKind::StorageInVertex { name, access } => write!(
                 formatter,
@@ -696,7 +768,7 @@ impl fmt::Display for ValidationErrorKind {
                  shader.storage(shader.uint, 'atomic')"
             ),
             ValidationErrorKind::AtomicOnPlain { name: None } => {
-                formatter.write_str("a uniform is updated atomically: only an atomic storage buffer is")
+                formatter.write_str("a uniform or shared memory is updated atomically: only an atomic storage buffer is")
             }
             ValidationErrorKind::AtomicResult { element } => write!(
                 formatter,
@@ -787,6 +859,14 @@ pub enum PlaceProblem {
         /// The buffer.
         storage: StorageId,
     },
+    /// Its root is shared memory that is not declared.
+    UndefinedShared {
+        /// The shared memory.
+        shared: SharedId,
+    },
+    /// Its root is shared halves, which are read as floats and written only by their own write or a
+    /// matrix's.
+    Halves,
 }
 
 impl fmt::Display for PlaceProblem {
@@ -815,6 +895,12 @@ impl fmt::Display for PlaceProblem {
             }
             PlaceProblem::UndefinedStorage { storage } => {
                 write!(formatter, "reads storage buffer {}, which is not declared", storage.index())
+            }
+            PlaceProblem::UndefinedShared { shared } => {
+                write!(formatter, "reads shared memory {}, which is not declared", shared.index())
+            }
+            PlaceProblem::Halves => {
+                formatter.write_str("is to shared halves, which only ShaderHalves:write and a matrix write")
             }
         }
     }
@@ -880,6 +966,33 @@ pub fn analyze(program: &Program) -> Result<Analysis, Vec<ValidationError>> {
         types,
         placed: placements.placed,
     })
+}
+
+/// Reports every struct and uniform block of more bytes than [`MAX_SIZE`].
+fn check_sizes(program: &Program, layout: &ProgramLayout, errors: &mut Vec<ValidationError>) {
+    for (declaration, _) in program
+        .structs
+        .iter()
+        .zip(&layout.structs)
+        .filter(|(_, layout)| layout.size > MAX_SIZE)
+    {
+        errors.push(ValidationError {
+            kind: ValidationErrorKind::TooLarge {
+                name: declaration.name.clone(),
+            },
+            origin: declaration.origin.clone(),
+        });
+    }
+    for group in &layout.groups {
+        if group.uniform.as_ref().is_some_and(|block| block.size > MAX_SIZE) {
+            errors.push(ValidationError {
+                kind: ValidationErrorKind::TooLarge {
+                    name: group.frequency.to_string(),
+                },
+                origin: None,
+            });
+        }
+    }
 }
 
 fn check_declarations(program: &Program, errors: &mut Vec<ValidationError>) {
@@ -962,9 +1075,11 @@ fn check_declarations(program: &Program, errors: &mut Vec<ValidationError>) {
     check_named(DeclarationKind::Varying, &program.varyings, errors);
 
     let layout = program.layout();
+    check_sizes(program, &layout, errors);
+    let mut seen = HashSet::new();
     for uniform in &program.uniforms {
         let path = format!("{}.{}", uniform.frequency, uniform.name);
-        uniform_stride_errors(program, &layout, uniform.ty, &path, errors);
+        uniform_stride_errors(program, &layout, uniform.ty, &path, &mut seen, errors);
     }
     let count = layout
         .buffers()
@@ -1015,6 +1130,39 @@ pub fn struct_errors(earlier: &[StructDecl], declaration: &StructDecl) -> Vec<Va
         let names = declaration.fields[..index].iter().map(|earlier| earlier.name.as_str());
         errors.extend(binding_errors(DeclarationKind::Field, names, &field.name));
         errors.extend(data_type_errors(DeclarationKind::Field, &field.name, field.ty, earlier));
+    }
+    // A struct names only those before it, so each one's depth and fields are known by the time they
+    // are asked for.
+    let measure = |declaration: &StructDecl, known: &[(usize, usize)]| {
+        declaration
+            .fields
+            .iter()
+            .map(|field| match field.ty {
+                DataType::Struct(id)
+                | DataType::Array {
+                    element: Element::Struct(id),
+                    ..
+                } => known.get(id.index()).copied().unwrap_or((0, 1)),
+                DataType::Value(_) | DataType::Array { .. } => (0, 1),
+            })
+            .fold((1, 0), |(depth, fields): (usize, usize), (inner, held): (usize, usize)| {
+                (depth.max(inner + 1), fields.saturating_add(held))
+            })
+    };
+    let mut known = Vec::with_capacity(earlier.len());
+    for declaration in earlier {
+        known.push(measure(declaration, &known));
+    }
+    let (depth, fields) = measure(declaration, &known);
+    if depth > MAX_STRUCTS {
+        errors.push(ValidationErrorKind::DeepStruct {
+            name: declaration.name.clone(),
+        });
+    }
+    if fields > MAX_FIELDS {
+        errors.push(ValidationErrorKind::WideStruct {
+            name: declaration.name.clone(),
+        });
     }
     errors
 }
@@ -1088,12 +1236,13 @@ pub fn resource_kind(frequency: Frequency, kind: ResourceKind) -> DeclarationKin
 }
 
 /// Reports every array in a uniform member of `ty`, at `path`, whose elements are not a multiple of
-/// 16 bytes apart, looking through structs.
+/// 16 bytes apart, looking through structs, at each once.
 fn uniform_stride_errors(
     program: &Program,
     layout: &ProgramLayout,
     ty: DataType,
     path: &str,
+    seen: &mut HashSet<StructId>,
     errors: &mut Vec<ValidationError>,
 ) {
     let structure = match ty {
@@ -1120,8 +1269,11 @@ fn uniform_stride_errors(
     let Some(declaration) = structure.and_then(|id| program.structs.get(id.index())) else {
         return;
     };
+    if structure.is_some_and(|id| !seen.insert(id)) {
+        return;
+    }
     for field in &declaration.fields {
-        uniform_stride_errors(program, layout, field.ty, &format!("{path}.{}", field.name), errors);
+        uniform_stride_errors(program, layout, field.ty, &format!("{path}.{}", field.name), seen, errors);
     }
 }
 
@@ -1343,6 +1495,9 @@ fn infer(
     }
     let operands = &operand_types[..operand_ids.len()];
 
+    if let Expression::Call { function, .. } = *expression {
+        call_in_stage(id, function, stage)?;
+    }
     let ty = match *expression {
         Expression::Literal(literal) => literal_type(id, literal)?,
         // Every index was typed: an untyped operand returned above.
@@ -1417,13 +1572,6 @@ fn infer(
                 stage: stage_of(stage & !FRAGMENT),
             });
         }
-        Expression::Call { function, .. } if function.needs_derivatives() && stage & !FRAGMENT != 0 => {
-            return Err(ValidationErrorKind::DerivativeOutsideFragment {
-                expression: id,
-                function,
-                stage: stage_of(stage & !FRAGMENT),
-            });
-        }
         Expression::Sample { .. }
         | Expression::SampleCompare { .. }
         | Expression::TextureLoad { .. }
@@ -1441,25 +1589,37 @@ pub fn place_type(
     index_type: impl Fn(ExpressionId) -> Type,
 ) -> Result<Type, PlaceProblem> {
     let mut steps = place.steps().iter();
-    let first = steps.next().ok_or(PlaceProblem::Empty)?;
-    let mut current = match (place.root, *first) {
-        (PlaceRoot::Uniform(frequency), Step::Field(member)) => program
-            .uniforms_of(frequency)
-            .nth(member as usize)
-            .map(|(_, uniform)| uniform.ty)
-            .ok_or(PlaceProblem::UndefinedMember { frequency, member })?,
-        // A storage buffer is as long as what is bound, so no index is out of range here.
-        (PlaceRoot::Storage(storage), Step::Index(index)) => {
-            let buffer = program.storage.get(storage.index());
-            let buffer = buffer.ok_or(PlaceProblem::UndefinedStorage { storage })?;
-            let found = index_type(index);
-            if !matches!(found, Type::Int | Type::UInt) {
-                return Err(PlaceProblem::IndexType { found });
+    let mut current = match place.root {
+        // An array of a length known here, its steps checked as any other's. Halves read as floats.
+        PlaceRoot::Shared(shared) => {
+            let declared = program.shared.get(shared.index());
+            let declared = declared.ok_or(PlaceProblem::UndefinedShared { shared })?;
+            DataType::Array {
+                element: Element::Value(declared.element.unwrap_or(Type::Float)),
+                length: declared.length,
             }
-            buffer.element.into()
         }
-        (PlaceRoot::Uniform(_), Step::Index(_)) => return Err(PlaceProblem::NotAnArray),
-        (PlaceRoot::Storage(_), Step::Field(_)) => return Err(PlaceProblem::NotAStruct),
+        PlaceRoot::Uniform(frequency) => match *steps.next().ok_or(PlaceProblem::Empty)? {
+            Step::Field(member) => program
+                .uniforms_of(frequency)
+                .nth(member as usize)
+                .map(|(_, uniform)| uniform.ty)
+                .ok_or(PlaceProblem::UndefinedMember { frequency, member })?,
+            Step::Index(_) => return Err(PlaceProblem::NotAnArray),
+        },
+        // A storage buffer is as long as what is bound, so no index is out of range here.
+        PlaceRoot::Storage(storage) => match *steps.next().ok_or(PlaceProblem::Empty)? {
+            Step::Index(index) => {
+                let buffer = program.storage.get(storage.index());
+                let buffer = buffer.ok_or(PlaceProblem::UndefinedStorage { storage })?;
+                let found = index_type(index);
+                if !matches!(found, Type::Int | Type::UInt) {
+                    return Err(PlaceProblem::IndexType { found });
+                }
+                buffer.element.into()
+            }
+            Step::Field(_) => return Err(PlaceProblem::NotAStruct),
+        },
     };
     for step in steps {
         current = match (*step, current) {
@@ -1651,6 +1811,11 @@ fn local_type(program: &Program, local: LocalId, stage: u8) -> Result<Type, Vali
             used: stage_of(foreign),
         });
     }
+    if matches!(declared.kind, LocalKind::Matrix(_) | LocalKind::Factor(_)) {
+        return Err(ValidationErrorKind::LocalKindMismatch {
+            expected: LocalKind::Var,
+        });
+    }
     Ok(declared.ty)
 }
 
@@ -1663,10 +1828,17 @@ pub fn atomic_element_error(buffer: &StorageBuffer) -> Option<ValidationErrorKin
     })
 }
 
-/// The error for a vertex stage (in `stage`'s bits) using a written storage buffer at `root`.
+/// The error for a vertex stage (in `stage`'s bits) using a written storage buffer at `root`, or a
+/// stage other than the compute one using what a workgroup shares.
 fn read_write_in_vertex(program: &Program, root: PlaceRoot, stage: u8) -> Result<(), ValidationErrorKind> {
-    let PlaceRoot::Storage(storage) = root else {
-        return Ok(());
+    let storage = match root {
+        PlaceRoot::Storage(storage) => storage,
+        PlaceRoot::Shared(_) if stage & (VERTEX | FRAGMENT) != 0 => {
+            return Err(ValidationErrorKind::Matrix {
+                problem: MatrixProblem::Stage,
+            });
+        }
+        PlaceRoot::Uniform(_) | PlaceRoot::Shared(_) => return Ok(()),
     };
     match program.storage.get(storage.index()) {
         Some(buffer) if buffer.access.writes() && stage & VERTEX != 0 => Err(ValidationErrorKind::StorageInVertex {
@@ -1809,7 +1981,8 @@ pub fn operation_type(id: ExpressionId, expression: &Expression, operands: &[Typ
                 return Err(invalid(match function.arity() {
                     1 => "one argument",
                     2 => "two arguments",
-                    _ => "three arguments",
+                    3 => "three arguments",
+                    _ => "four arguments",
                 }));
             }
             function_type(function, operands).map_err(invalid)?
@@ -1862,12 +2035,30 @@ pub fn operation_type(id: ExpressionId, expression: &Expression, operands: &[Typ
     Ok(ty)
 }
 
+/// Refuses a call to a function `stage` doesn't have: a derivative outside the fragment stage, and a
+/// subgroup's outside the compute stage.
+fn call_in_stage(id: ExpressionId, function: Function, stage: u8) -> Result<(), ValidationErrorKind> {
+    if function.needs_derivatives() && stage & !FRAGMENT != 0 {
+        return Err(ValidationErrorKind::DerivativeOutsideFragment {
+            expression: id,
+            function,
+            stage: stage_of(stage & !FRAGMENT),
+        });
+    }
+    if function.is_subgroup() && stage & !COMPUTE != 0 {
+        return Err(ValidationErrorKind::SubgroupOutsideCompute {
+            expression: id,
+            function,
+            stage: stage_of(stage & !COMPUTE),
+        });
+    }
+    Ok(())
+}
+
 /// The type of calling `function` with arguments of the types `operands`, as many as it takes,
 /// or what it accepts.
 fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
     let float = |ty: Type| ty.float_components() > 0;
-    // Its type, or a Float where `value` is a float vector: what WGSL is given splatted.
-    let float_beside = |ty: Type, value: Type| ty == value || (ty == Type::Float && value.is_float_vector());
     let ty = match function {
         Function::Min | Function::Max => arithmetic(operands[0], operands[1]).ok_or(ARITHMETIC)?,
         Function::Clamp => {
@@ -1904,6 +2095,9 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         | Function::Sin
         | Function::Cos
         | Function::Tan
+        | Function::Sinh
+        | Function::Cosh
+        | Function::Tanh
         | Function::Asin
         | Function::Acos
         | Function::Atan
@@ -1918,27 +2112,8 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
             }
             operands[0]
         }
-        Function::Pow | Function::Atan2 | Function::Step => {
-            let (left, right) = (operands[0], operands[1]);
-            let value = if left.is_float_vector() { left } else { right };
-            if !float(value) || !float_beside(left, value) || !float_beside(right, value) {
-                return Err("two Floats or float vectors of the same type, or a float vector and a Float");
-            }
-            value
-        }
-        Function::Smoothstep => {
-            let (low, high, value) = (operands[0], operands[1], operands[2]);
-            if !float(value) || !float_beside(low, value) || !float_beside(high, value) {
-                return Err("two edges and a Float or float vector, each edge of its type or a Float");
-            }
-            value
-        }
-        Function::Mix => {
-            let (start, end, amount) = (operands[0], operands[1], operands[2]);
-            if start != end || !float(start) || (amount != start && amount != Type::Float) {
-                return Err("two Floats or float vectors of the same type, and an amount of that type or Float");
-            }
-            start
+        Function::Pow | Function::Atan2 | Function::Step | Function::Smoothstep | Function::Mix | Function::Fma => {
+            return blend_type(function, operands);
         }
         Function::Dot
         | Function::Cross
@@ -1947,6 +2122,22 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         | Function::Normalize
         | Function::Reflect
         | Function::Refract => return geometric_type(function, operands),
+        Function::BitcastFloat
+        | Function::BitcastInt
+        | Function::BitcastUInt
+        | Function::Pack2x16Float
+        | Function::Unpack2x16Float
+        | Function::Unpack4xI8
+        | Function::Unpack4xU8
+        | Function::Dot4I8Packed
+        | Function::Dot4U8Packed
+        | Function::ExtractBits
+        | Function::InsertBits
+        | Function::CountOneBits
+        | Function::FirstLeadingBit => return bit_type(function, operands),
+        Function::SubgroupAdd | Function::SubgroupMax | Function::SubgroupShuffleXor => {
+            return subgroup_type(function, operands);
+        }
         Function::Transpose | Function::Determinant => {
             if !operands[0].is_matrix() {
                 return Err("a matrix");
@@ -1959,6 +2150,107 @@ fn function_type(function: Function, operands: &[Type]) -> Result<Type, &'static
         }
     };
     Ok(ty)
+}
+
+/// The type of calling a subgroup's function, or what it accepts: the value's, a number or a vector
+/// of them, and for a shuffle a `UInt` mask.
+fn subgroup_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
+    let value = operands[0];
+    let shuffled = function == Function::SubgroupShuffleXor;
+    let numeric = value.is_numeric() && !value.is_matrix() && value.scalar() != Scalar::Bool;
+    if shuffled && !(numeric && operands[1] == Type::UInt) {
+        return Err("a numeric scalar or vector, and a UInt mask");
+    }
+    if !numeric {
+        return Err("a numeric scalar or vector");
+    }
+    Ok(value)
+}
+
+/// The type of calling a function of bits, `bitcastFloat` to `firstLeadingBit`, or what it accepts.
+fn bit_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
+    let value = operands[0];
+    let of = |scalar: Scalar| Type::vector(scalar, value.components()).ok_or("a scalar or vector of numbers");
+    let words = operands.iter().all(|operand| *operand == Type::UInt);
+    match function {
+        Function::BitcastFloat | Function::BitcastInt | Function::BitcastUInt => {
+            if value.is_matrix() || !value.is_numeric() {
+                return Err("an Int, UInt, or Float, or a vector of one");
+            }
+            of(match function {
+                Function::BitcastFloat => Scalar::Float,
+                Function::BitcastInt => Scalar::Int,
+                _ => Scalar::UInt,
+            })
+        }
+        Function::Pack2x16Float if value == Type::Vec2f => Ok(Type::UInt),
+        Function::Pack2x16Float => Err("a Vec2f"),
+        Function::Unpack2x16Float if words => Ok(Type::Vec2f),
+        Function::Unpack4xI8 if words => Ok(Type::Vec4i),
+        Function::Unpack4xU8 if words => Ok(Type::Vec4u),
+        Function::Unpack2x16Float | Function::Unpack4xI8 | Function::Unpack4xU8 => Err("a UInt"),
+        Function::Dot4I8Packed if words => Ok(Type::Int),
+        Function::Dot4U8Packed if words => Ok(Type::UInt),
+        Function::Dot4I8Packed | Function::Dot4U8Packed => Err("two UInts, each of four packed bytes"),
+        Function::ExtractBits => {
+            if !value.is_integer() || operands[1..] != [Type::UInt, Type::UInt] {
+                return Err("an Int or UInt value, and an offset and a count, each a UInt");
+            }
+            Ok(value)
+        }
+        Function::InsertBits => {
+            if !value.is_integer() || operands[1..] != [value, Type::UInt, Type::UInt] {
+                return Err("two Int or UInt values of the same type, and an offset and a count, each a UInt");
+            }
+            Ok(value)
+        }
+        Function::CountOneBits | Function::FirstLeadingBit => {
+            if !value.is_integer() {
+                return Err("an Int or UInt value");
+            }
+            Ok(value)
+        }
+        _ => unreachable!("{} is not a function of bits", function.name()),
+    }
+}
+
+/// The type of calling a function of several floats, per component, or what it accepts.
+fn blend_type(function: Function, operands: &[Type]) -> Result<Type, &'static str> {
+    let float = |ty: Type| ty.float_components() > 0;
+    // Its type, or a Float where `value` is a float vector: what WGSL is given splatted.
+    let float_beside = |ty: Type, value: Type| ty == value || (ty == Type::Float && value.is_float_vector());
+    let first = operands[0];
+    match function {
+        Function::Pow | Function::Atan2 | Function::Step => {
+            let right = operands[1];
+            let value = if first.is_float_vector() { first } else { right };
+            if !float(value) || !float_beside(first, value) || !float_beside(right, value) {
+                return Err("two Floats or float vectors of the same type, or a float vector and a Float");
+            }
+            Ok(value)
+        }
+        Function::Smoothstep => {
+            let (high, value) = (operands[1], operands[2]);
+            if !float(value) || !float_beside(first, value) || !float_beside(high, value) {
+                return Err("two edges and a Float or float vector, each edge of its type or a Float");
+            }
+            Ok(value)
+        }
+        Function::Mix => {
+            let (end, amount) = (operands[1], operands[2]);
+            if first != end || !float(first) || (amount != first && amount != Type::Float) {
+                return Err("two Floats or float vectors of the same type, and an amount of that type or Float");
+            }
+            Ok(first)
+        }
+        Function::Fma => {
+            if !float(first) || operands.iter().any(|operand| *operand != first) {
+                return Err("three Floats or float vectors of the same type");
+            }
+            Ok(first)
+        }
+        _ => unreachable!("{} doesn't combine floats", function.name()),
+    }
 }
 
 /// The type of calling a vector function, `dot` to `refract`, or what it accepts.
@@ -2091,6 +2383,8 @@ fn local_noun(kind: LocalKind) -> &'static str {
     match kind {
         LocalKind::Var => "a shader.var",
         LocalKind::LoopIndex => "a loop's index",
+        LocalKind::Matrix(_) => "a shader.matrix",
+        LocalKind::Factor(_) => "a shader.factor",
     }
 }
 
@@ -2158,12 +2452,332 @@ fn check_flow(
         read(expression, stage, block, program.origin(expression).cloned(), errors);
     }
 
+    let shared = program.shared_bytes();
+    if let Some(wrong) = program.shared.iter().find(|each| each.length == 0 || shared > MOST_SHARED) {
+        let length = if wrong.length == 0 { 0 } else { shared };
+        errors.push(ValidationError {
+            kind: ValidationErrorKind::Matrix {
+                problem: MatrixProblem::Length(length),
+            },
+            origin: wrong.origin.clone(),
+        });
+    }
     for stage in Stage::ALL {
         check_statements(program, stage, &program.bodies[stage as usize], types, errors);
     }
     check_uniformity(program, stages, errors);
+    check_together(program, stages, errors);
 }
 
+/// What is wrong with a statement about matrices or what a workgroup shares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatrixProblem {
+    /// Outside the compute stage.
+    Stage,
+    /// Shared halves the program doesn't have.
+    Undefined,
+    /// A place or a stride that isn't a `UInt`.
+    Place(Type),
+    /// Something other than a `Float` or a `Vec4f` written to shared halves.
+    Value(Type),
+    /// A constant place past the end of shared halves.
+    PastEnd {
+        /// The last half touched.
+        last: u32,
+        /// How many there are.
+        length: u32,
+    },
+    /// A buffer to multiply by that isn't `Read` and of `UInt`s.
+    Input(String),
+    /// A buffer to multiply by that is also read another way.
+    InputLoaded(String),
+    /// A buffer to write to that isn't `ReadWrite` and of `Float`s.
+    Output(String),
+    /// Shared halves a matrix doesn't fit in.
+    Short(u32),
+    /// A factor loaded from, or multiplied by, shared memory that isn't halves.
+    NotHalves,
+    /// Shared memory of no length, or more bytes than any device shares in all: the bytes.
+    Length(u32),
+    /// Shared memory of something no workgroup shares.
+    Element(Type),
+    /// A constant place or stride a matrix can't have.
+    Unaligned {
+        /// What it is.
+        found: u32,
+        /// What it must be a multiple of.
+        multiple: u32,
+    },
+    /// A barrier where an invocation may be without the rest of its workgroup, or a matrix without the
+    /// rest of its subgroup.
+    Alone,
+    /// A place or a stride the invocations of a subgroup may not agree on.
+    Apart,
+    /// Under a condition read from a local, which naga takes for one that varies.
+    Local,
+    /// A stride to write by that has columns lie over each other.
+    Overlapping(u32),
+    /// A matrix written to what its sums aren't: floats to a buffer of them or shared floats, halves to
+    /// shared halves.
+    Sums(Sums),
+}
+
+/// What a place and a stride of a matrix are multiples of: sixteen bytes, as Vulkan has it, in halves
+/// where one is read and in floats where one is written.
+pub const READ_MULTIPLE: u32 = 8;
+/// As [`READ_MULTIPLE`], for what is written.
+pub const WRITE_MULTIPLE: u32 = 4;
+/// The floats of a column, and the least stride one is written by: Vulkan has no matrix written over
+/// itself.
+pub const COLUMN: u32 = 16;
+
+/// The most structs inside one another, the outermost among them, as WGSL has it.
+pub const MAX_STRUCTS: usize = 15;
+
+/// The most fields a struct holds, those of the structs in it among them, each as often as it is
+/// there. An array's element is there once. Compiling looks at every one.
+pub const MAX_FIELDS: usize = 16384;
+
+/// The most bytes a struct takes, or a uniform block.
+pub const MAX_SIZE: u32 = i32::MAX as u32;
+
+/// The most `if`s and loops inside one another: what compiles a program goes as deep as they do.
+pub const MAX_BLOCKS: usize = 64;
+
+/// The most bytes a workgroup shares in any program: 64 KiB, what the most generous devices have. A
+/// device takes what its own limit says, 16 KiB on every device and more on most.
+pub const MOST_SHARED: u32 = 65536;
+
+impl fmt::Display for MatrixProblem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MatrixProblem::Stage => {
+                formatter.write_str("shared memory, barriers, and matrices are only in a compute program")
+            }
+            MatrixProblem::Undefined => formatter.write_str("shared halves this program doesn't have"),
+            MatrixProblem::Place(found) => write!(formatter, "a place or a stride is a {found}: expected a UInt"),
+            MatrixProblem::Value(found) => {
+                write!(formatter, "shared halves are written a {found}: expected a Float or a Vec4f")
+            }
+            MatrixProblem::PastEnd { last, length } => {
+                write!(formatter, "half {last} is past the end of {length} shared halves")
+            }
+            MatrixProblem::Input(name) => write!(
+                formatter,
+                "a matrix is multiplied by {name}: expected a read storage buffer of UInts, each two halves"
+            ),
+            MatrixProblem::InputLoaded(name) => write!(
+                formatter,
+                "{name} is multiplied by as halves, so it can't be read as UInts too: bind it twice"
+            ),
+            MatrixProblem::Output(name) => write!(
+                formatter,
+                "a matrix is written to {name}: expected a readWrite storage buffer of Floats"
+            ),
+            MatrixProblem::Short(length) => write!(
+                formatter,
+                "a matrix of 16×16 is in {length} shared numbers: expected at least 256"
+            ),
+            MatrixProblem::Length(length) => write!(
+                formatter,
+                "a workgroup shares {length} bytes: expected 1 to {MOST_SHARED} in all"
+            ),
+            MatrixProblem::Element(found) => {
+                write!(formatter, "a workgroup shares {found}s: expected numbers or vectors of them")
+            }
+            MatrixProblem::Unaligned { found, multiple } => write!(
+                formatter,
+                "a matrix's place or stride is {found}: expected a multiple of {multiple}"
+            ),
+            MatrixProblem::Alone => formatter.write_str(
+                "a barrier is where some of a workgroup may not be, or a matrix where some of a subgroup may not \
+                 be, in a shader.when or shader.loop decided by a value that varies between them, and it takes \
+                 them all: move it out",
+            ),
+            MatrixProblem::Local => formatter.write_str(
+                "a matrix is in a shader.when or shader.loop decided by a shader.var or a loop's index: decide it by \
+                 constants, uniforms, workgroupId, or what is only read",
+            ),
+            MatrixProblem::Overlapping(stride) => write!(
+                formatter,
+                "a matrix is written by a stride of {stride}: expected at least {COLUMN}, the numbers of a column"
+            ),
+            MatrixProblem::NotHalves => {
+                formatter.write_str("a factor is read from shared memory that isn't shader.halves: expected halves")
+            }
+            MatrixProblem::Sums(Sums::Float) => formatter.write_str(
+                "a matrix of float sums is written to shader.halves: expected a read_write storage buffer of Floats, \
+                 or shader.shared Floats",
+            ),
+            MatrixProblem::Sums(Sums::Half) => formatter.write_str(
+                "a matrix of half sums is written to a storage buffer or shared numbers that aren't halves: expected \
+                 shader.halves",
+            ),
+            MatrixProblem::Apart => formatter.write_str(
+                "a matrix's place or stride may differ between the invocations of a subgroup, and it takes one \
+                 from them all: compute it from constants, uniforms, workgroupId, subgroupId, or what is only read",
+            ),
+        }
+    }
+}
+
+/// Whether `shared` holds halves.
+pub fn halves(program: &Program, shared: SharedId) -> bool {
+    program
+        .shared
+        .get(shared.index())
+        .is_some_and(|declared| declared.element.is_none())
+}
+
+/// What a matrix keeps its sums as; floats for what isn't one, which its kind is checked for.
+fn sums_of(program: &Program, matrix: LocalId) -> Sums {
+    match program.locals.get(matrix.index()).map(|local| local.kind) {
+        Some(LocalKind::Matrix(sums)) => sums,
+        _ => Sums::Float,
+    }
+}
+
+/// What is wrong with a shared write, a matrix's addition, or its writing, by the types of what it
+/// is given.
+#[allow(clippy::too_many_lines)] // One arm a statement.
+pub fn matrix_error(
+    program: &Program,
+    stage: Stage,
+    statement: &Statement,
+    types: &[Option<Type>],
+) -> Option<MatrixProblem> {
+    let type_of = |expression: &ExpressionId| types.get(expression.index()).copied().flatten();
+    let place = |places: &[ExpressionId]| {
+        places
+            .iter()
+            .filter_map(type_of)
+            .find(|ty| *ty != Type::UInt)
+            .map(MatrixProblem::Place)
+    };
+    let constant = |id: &ExpressionId| match program.expression(*id) {
+        Some(Expression::Literal(Literal::UInt(value))) => Some(*value),
+        _ => None,
+    };
+    let unaligned = |places: &[ExpressionId], multiple: u32| {
+        places
+            .iter()
+            .filter_map(constant)
+            .find(|place| !place.is_multiple_of(multiple))
+            .map(|found| MatrixProblem::Unaligned { found, multiple })
+    };
+    // A matrix of shared numbers: they fit one, and its last is inside them.
+    let shared = |shared: SharedId, at: &[ExpressionId; 2], multiple: u32| {
+        let Some(declared) = program.shared.get(shared.index()) else {
+            return Some(MatrixProblem::Undefined);
+        };
+        if declared.length < 256 {
+            return Some(MatrixProblem::Short(declared.length));
+        }
+        let last = constant(&at[0])
+            .zip(constant(&at[1]))
+            .map(|(first, stride)| stride.saturating_mul(15).saturating_add(15).saturating_add(first));
+        place(at).or_else(|| unaligned(at, multiple)).or_else(|| {
+            last.filter(|last| *last >= declared.length)
+                .map(|last| MatrixProblem::PastEnd {
+                    last,
+                    length: declared.length,
+                })
+        })
+    };
+    // A factor of shared halves.
+    let halves = |held: SharedId, at: &[ExpressionId; 2]| {
+        if program
+            .shared
+            .get(held.index())
+            .is_some_and(|declared| declared.element.is_some())
+        {
+            return Some(MatrixProblem::NotHalves);
+        }
+        shared(held, at, READ_MULTIPLE)
+    };
+    // A matrix of a buffer read as halves and nothing else.
+    let storage = |storage: StorageId, at: &[ExpressionId; 2]| {
+        let buffer = program.storage.get(storage.index())?;
+        if buffer.access != Access::Read || buffer.element != Element::Value(Type::UInt) {
+            return Some(MatrixProblem::Input(buffer.name.clone()));
+        }
+        let loaded = program.expressions.iter().any(|expression| match expression {
+            Expression::Load(place) => place.root == PlaceRoot::Storage(storage),
+            Expression::StorageLength(length) => *length == storage,
+            _ => false,
+        });
+        if loaded {
+            return Some(MatrixProblem::InputLoaded(buffer.name.clone()));
+        }
+        place(at).or_else(|| unaligned(at, READ_MULTIPLE))
+    };
+    if stage != Stage::Compute {
+        return Some(MatrixProblem::Stage);
+    }
+    match statement {
+        Statement::SharedWrite {
+            shared, index, value, ..
+        } => {
+            let Some(declared) = program.shared.get(shared.index()) else {
+                return Some(MatrixProblem::Undefined);
+            };
+            let size = match type_of(value) {
+                Some(Type::Vec4f) => 4,
+                None | Some(Type::Float) => 1,
+                Some(found) => return Some(MatrixProblem::Value(found)),
+            };
+            let last = constant(index).map(|first| first.saturating_add(size - 1));
+            place(&[*index]).or_else(|| {
+                last.filter(|last| *last >= declared.length)
+                    .map(|last| MatrixProblem::PastEnd {
+                        last,
+                        length: declared.length,
+                    })
+            })
+        }
+        Statement::MatrixAdd {
+            left,
+            left_at,
+            right,
+            right_at,
+            ..
+        } => halves(*left, left_at).or_else(|| storage(*right, right_at)),
+        Statement::FactorLoad { from, at, .. } => match from {
+            MatrixMemory::Shared(shared) => halves(*shared, at),
+            MatrixMemory::Storage(buffer) => storage(*buffer, at),
+        },
+        Statement::MatrixWrite { matrix, to, at, .. } => {
+            let overlapping = || {
+                constant(&at[1])
+                    .filter(|stride| *stride < COLUMN)
+                    .map(MatrixProblem::Overlapping)
+            };
+            match (sums_of(program, *matrix), to) {
+                (Sums::Float, MatrixMemory::Storage(output)) => {
+                    let buffer = program.storage.get(output.index())?;
+                    if buffer.access != Access::ReadWrite || buffer.element != Element::Value(Type::Float) {
+                        return Some(MatrixProblem::Output(buffer.name.clone()));
+                    }
+                    place(at).or_else(|| unaligned(at, WRITE_MULTIPLE)).or_else(overlapping)
+                }
+                (sums, MatrixMemory::Shared(held)) => {
+                    match program.shared.get(held.index()).map(|declared| declared.element) {
+                        None => Some(MatrixProblem::Undefined),
+                        Some(None) if sums == Sums::Half => shared(*held, at, READ_MULTIPLE).or_else(overlapping),
+                        Some(Some(Type::Float)) if sums == Sums::Float => {
+                            shared(*held, at, WRITE_MULTIPLE).or_else(overlapping)
+                        }
+                        Some(_) => Some(MatrixProblem::Sums(sums)),
+                    }
+                }
+                (Sums::Half, MatrixMemory::Storage(_)) => Some(MatrixProblem::Sums(Sums::Half)),
+            }
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // One arm a statement.
 fn check_statements(
     program: &Program,
     stage: Stage,
@@ -2260,6 +2874,40 @@ fn check_statements(
                 }
                 check_statements(program, stage, body, types, errors);
             }
+            Statement::Barrier { origin }
+            | Statement::SharedWrite { origin, .. }
+            | Statement::MatrixClear { origin, .. }
+            | Statement::MatrixAdd { origin, .. }
+            | Statement::MatrixWrite { origin, .. }
+            | Statement::FactorLoad { origin, .. }
+            | Statement::MatrixProduct { origin, .. } => {
+                // The locals it names, and the kind each must be.
+                let named: Vec<(LocalId, LocalKind)> = match statement {
+                    Statement::MatrixClear { matrix, .. }
+                    | Statement::MatrixAdd { matrix, .. }
+                    | Statement::MatrixWrite { matrix, .. } => {
+                        vec![(*matrix, LocalKind::Matrix(sums_of(program, *matrix)))]
+                    }
+                    Statement::FactorLoad { factor, .. } => {
+                        let side = match program.locals.get(factor.index()).map(|local| local.kind) {
+                            Some(LocalKind::Factor(side)) => side,
+                            _ => Side::Left,
+                        };
+                        vec![(*factor, LocalKind::Factor(side))]
+                    }
+                    Statement::MatrixProduct { matrix, left, right, .. } => vec![
+                        (*matrix, LocalKind::Matrix(sums_of(program, *matrix))),
+                        (*left, LocalKind::Factor(Side::Left)),
+                        (*right, LocalKind::Factor(Side::Right)),
+                    ],
+                    _ => Vec::new(),
+                };
+                if let Some(kind) = named.iter().find_map(|(local, kind)| local_of(*local, *kind).err()) {
+                    report(errors, kind, origin);
+                } else if let Some(problem) = matrix_error(program, stage, statement, types) {
+                    report(errors, ValidationErrorKind::Matrix { problem }, origin);
+                }
+            }
             Statement::Discard { origin } => {
                 if stage != Stage::Fragment {
                     report(errors, ValidationErrorKind::DiscardOutsideFragment { stage }, origin);
@@ -2272,7 +2920,7 @@ fn check_statements(
 /// The error for an atomic update of a place outside an atomic storage buffer.
 pub fn atomic_error(program: &Program, place: &Place) -> Option<ValidationErrorKind> {
     match place.root {
-        PlaceRoot::Uniform(_) => Some(ValidationErrorKind::AtomicOnPlain { name: None }),
+        PlaceRoot::Uniform(_) | PlaceRoot::Shared(_) => Some(ValidationErrorKind::AtomicOnPlain { name: None }),
         PlaceRoot::Storage(storage) => program
             .storage
             .get(storage.index())
@@ -2308,6 +2956,17 @@ fn write_error(
             }
             _ => {}
         },
+        PlaceRoot::Shared(_) if stage != Stage::Compute => {
+            return Some(ValidationErrorKind::Matrix {
+                problem: MatrixProblem::Stage,
+            });
+        }
+        PlaceRoot::Shared(shared) if halves(program, shared) => {
+            return Some(ValidationErrorKind::InvalidWrite {
+                problem: PlaceProblem::Halves,
+            });
+        }
+        PlaceRoot::Shared(_) => {}
     }
     // Every index was typed: the statement's uses are roots.
     let index_type = |index: ExpressionId| type_of(index).unwrap_or(Type::Bool);
@@ -2325,7 +2984,7 @@ fn write_error(
 /// Reports every derivative the fragment body takes where fragments may disagree on the path.
 fn check_uniformity(program: &Program, stages: &[u8], errors: &mut Vec<ValidationError>) {
     let reachable: Vec<bool> = stages.iter().map(|stage| stage & FRAGMENT != 0).collect();
-    let (uniform, _) = flow::uniform_locals(program, &reachable);
+    let (uniform, _) = flow::uniform_locals(program, Stage::Fragment, &reachable, flow::Among::All);
     let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
     flow::walk(&program.bodies[Stage::Fragment as usize], &known, &mut |statement, agreed| {
         let Statement::Emit(id) = statement else {
@@ -2344,6 +3003,90 @@ fn check_uniformity(program: &Program, stages: &[u8], errors: &mut Vec<Validatio
                 origin: program.origin(*id).cloned(),
             });
         }
+    });
+}
+
+/// Reports every barrier and subgroup function that an invocation of a workgroup may reach alone,
+/// everything about a matrix that an invocation of a subgroup may, and every matrix a subgroup's
+/// invocations may place apart: they are only defined for all of them together.
+fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationError>) {
+    let reachable: Vec<bool> = stages.iter().map(|stage| stage & COMPUTE != 0).collect();
+    let (uniform, _) = flow::uniform_locals(program, Stage::Compute, &reachable, flow::Among::All);
+    let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
+    // A matrix is its subgroup's: its places need agree only among the subgroup's invocations.
+    let (agreed, _) = flow::uniform_locals(program, Stage::Compute, &reachable, flow::Among::Subgroup);
+    let within = |expression: ExpressionId| agreed.get(expression.index()).copied().unwrap_or(false);
+    let plain = flow::uniformity(program, &reachable, &vec![false; program.locals.len()], flow::Among::Subgroup);
+    let plainly = |expression: ExpressionId| plain.get(expression.index()).copied().unwrap_or(false);
+    // Whether the path to each statement, in the order they are walked, is decided without a local,
+    // and whether every invocation of a subgroup takes it.
+    let (mut direct, mut together) = (Vec::new(), Vec::new());
+    flow::walk(&program.bodies[Stage::Compute as usize], &plainly, &mut |_, agreed| {
+        direct.push(agreed);
+    });
+    flow::walk(&program.bodies[Stage::Compute as usize], &within, &mut |_, agreed| {
+        together.push(agreed);
+    });
+    let (mut direct, mut together) = (direct.into_iter(), together.into_iter());
+    flow::walk(&program.bodies[Stage::Compute as usize], &known, &mut |statement, agreed| {
+        let direct = direct.next().unwrap_or(false);
+        let together = together.next().unwrap_or(false);
+        if let Statement::Emit(id) = statement {
+            if let Expression::Call { function, .. } = program.expressions[id.index()]
+                && function.is_subgroup()
+                && !agreed
+                && reachable.get(id.index()).copied().unwrap_or(false)
+            {
+                errors.push(ValidationError {
+                    kind: ValidationErrorKind::NonUniformSubgroup {
+                        expression: *id,
+                        function,
+                    },
+                    origin: program.origin(*id).cloned(),
+                });
+            }
+            return;
+        }
+        let (places, origin): (&[&[ExpressionId]], _) = match statement {
+            Statement::Barrier { origin }
+            | Statement::MatrixClear { origin, .. }
+            | Statement::MatrixProduct { origin, .. } => (&[], origin),
+            Statement::MatrixAdd {
+                left_at,
+                right_at,
+                origin,
+                ..
+            } => (&[left_at, right_at], origin),
+            Statement::MatrixWrite { at, origin, .. } | Statement::FactorLoad { at, origin, .. } => (&[at], origin),
+            _ => return,
+        };
+        // A barrier takes the whole workgroup, a matrix only its subgroup.
+        let reached = if matches!(statement, Statement::Barrier { .. }) {
+            agreed
+        } else {
+            together
+        };
+        let problem = if !reached {
+            MatrixProblem::Alone
+        } else if !places.iter().copied().flatten().copied().all(within) {
+            MatrixProblem::Apart
+        } else if !direct
+            && matches!(
+                statement,
+                Statement::MatrixAdd { .. }
+                    | Statement::MatrixWrite { .. }
+                    | Statement::FactorLoad { .. }
+                    | Statement::MatrixProduct { .. }
+            )
+        {
+            MatrixProblem::Local
+        } else {
+            return;
+        };
+        errors.push(ValidationError {
+            kind: ValidationErrorKind::Matrix { problem },
+            origin: origin.clone(),
+        });
     });
 }
 

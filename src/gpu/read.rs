@@ -1,13 +1,19 @@
 //! Reads: bytes the GPU copies back for the CPU, asked for now and taken when they are there, so
 //! a frame never waits on the GPU to finish what it is drawing to learn what it drew.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
+use super::contained::Contained;
 use super::plan::Live;
-use super::{Buffer, Gpu, GpuError, Plan, Texture};
+use super::{Buffer, Gpu, GpuError, Plan, Texture, guarded, polled};
 
 /// What a mapping callback reports, once the GPU has copied the bytes and the buffer is mapped.
-type Mapped = Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>;
+type Mapped = Arc<(Mutex<Option<Result<(), wgpu::BufferAsyncError>>>, Condvar)>;
+
+/// How long a wait gives a callback that another thread's poll took to run. Only one that never
+/// does takes it all.
+const TAKEN: Duration = Duration::from_secs(30);
 
 /// Bytes on their way back from the GPU: a buffer's range, or a level of a layer of a texture,
 /// as the copy saw it when it was submitted.
@@ -16,12 +22,14 @@ type Mapped = Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>;
 /// for them. Either gives the same bytes every time once they are.
 #[derive(Debug)]
 pub struct PendingRead {
-    device: wgpu::Device,
-    staging: wgpu::Buffer,
+    device: Contained<wgpu::Device>,
+    staging: Contained<wgpu::Buffer>,
     mapped: Mapped,
     /// A texture's rows: their bytes, and how far apart the copy laid them.
     rows: Option<(usize, usize)>,
     bytes: Option<Vec<u8>>,
+    /// Why there will be no bytes, once that is known.
+    failed: Option<GpuError>,
 }
 
 impl PendingRead {
@@ -32,9 +40,8 @@ impl PendingRead {
     /// The device lost, or the copy failed.
     pub fn poll(&mut self) -> Result<Option<&[u8]>, GpuError> {
         if self.bytes.is_none() {
-            self.device
-                .poll(wgpu::PollType::Poll)
-                .map_err(|error| GpuError::Backend(error.to_string()))?;
+            self.failed.clone().map_or(Ok(()), Err)?;
+            polled(&self.device, wgpu::PollType::Poll)?;
             self.take()?;
         }
         Ok(self.bytes.as_deref())
@@ -47,9 +54,15 @@ impl PendingRead {
     /// The device lost, or the copy failed.
     pub fn wait(&mut self) -> Result<&[u8], GpuError> {
         if self.bytes.is_none() {
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|error| GpuError::Backend(error.to_string()))?;
+            self.failed.clone().map_or(Ok(()), Err)?;
+            polled(&self.device, wgpu::PollType::wait_indefinitely())?;
+            // The GPU has finished, and the loading thread's poll may be what hears of it.
+            let (mapped, reported) = &*self.mapped;
+            drop(
+                reported.wait_timeout_while(mapped.lock().unwrap_or_else(PoisonError::into_inner), TAKEN, |mapped| {
+                    mapped.is_none()
+                }),
+            );
             self.take()?;
         }
         self.bytes
@@ -77,15 +90,18 @@ impl PendingRead {
 
     /// The bytes out of the mapped staging buffer, if the mapping finished.
     fn take(&mut self) -> Result<(), GpuError> {
-        let finished = self.mapped.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let taken = self.copied();
+        self.failed = taken.as_ref().err().cloned();
+        taken
+    }
+
+    fn copied(&mut self) -> Result<(), GpuError> {
+        let finished = self.mapped.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Some(finished) = finished else {
             return Ok(());
         };
         finished.map_err(|error| GpuError::Backend(error.to_string()))?;
-        let mapped = self
-            .staging
-            .slice(..)
-            .get_mapped_range()
+        let mapped = guarded(&self.device, || self.staging.slice(..).get_mapped_range())?
             .map_err(|error| GpuError::Backend(error.to_string()))?;
         // A row at a time, or all at once where rows aren't padded: copied byte by byte, a frame's
         // worth of pixels took longer to come back than to draw.
@@ -99,8 +115,10 @@ impl PendingRead {
             }
             Some(_) | None => mapped.to_vec(),
         };
-        drop(mapped);
-        self.staging.unmap();
+        guarded(&self.device, || {
+            drop(mapped);
+            self.staging.unmap();
+        })?;
         self.bytes = Some(bytes);
         Ok(())
     }
@@ -131,15 +149,19 @@ impl Gpu {
         })?;
         let mapped: Mapped = Arc::default();
         let reported = Arc::clone(&mapped);
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            *reported.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-        });
+        guarded(&self.device, || {
+            staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                *reported.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                reported.1.notify_all();
+            });
+        })?;
         Ok(PendingRead {
-            device: self.device.clone(),
-            staging,
+            device: Contained::new((*self.device).clone()),
+            staging: Contained::new(staging),
             mapped,
             rows,
             bytes: None,
+            failed: None,
         })
     }
 

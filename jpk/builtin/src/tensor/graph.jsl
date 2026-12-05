@@ -1,0 +1,1210 @@
+--!strict
+-- A graph of kernels with static shapes, compiled to plans: a forward pass is one run and one
+-- submission. Weights are device buffers the plan's passes bind; activations are the plan's own
+-- buffers, which share memory; a cache, and what is kept, stays from run to run.
+--
+-- A graph has room for `positions` positions a run and is run over as many or fewer: how many
+-- workgroups a pass runs and the first position are data. A run of one position has plans of its
+-- own, over the same caches, since multiplying several at once is slower for one.
+local formats = require './formats'
+local kernels = require './kernels'
+
+--- A run of rows an operation gives: one for each position, or one alone.
+export type Value = { read name: string, read columns: number, read each: boolean }
+
+export type Limits = { nodes: number?, passes: number?, bytes: number? }
+
+export type Options = {
+  name: string?,
+  --- The most positions a run takes, and that a cache holds.
+  positions: number,
+  capacity: number,
+  --- How many parts a run is cut into, each a plan and a submission of its own: 1 by default. What
+  --- goes from one part to another shares no memory, so more parts hold more.
+  slices: number?,
+  --- How many parts a run of one position is cut into: `slices` by default. Its plans are its own,
+  --- and hold one position, so more of them cost little memory, and the GPU starts on the first
+  --- while the CPU makes the next.
+  stepSlices: number?,
+  --- Whether its plans time each pass, for `GpuPlan:timings`, which costs every run time on the CPU.
+  timed: boolean?,
+  --- Whether a multiply of a run of many positions may keep its sums as halves where that is the
+  --- faster, by a device's own matrices: they round to 11 bits at every product, and past 65504 are an
+  --- infinity.
+  halfSums: boolean?,
+  --- Whether attention keeps its keys and values as halves where the device unpacks them: half the
+  --- memory and half the reading, each rounded to 11 bits, and one past 65504 a NaN.
+  halfCache: boolean?,
+  --- The most the graph may ask for: 4096 nodes, 16384 passes, and 4 GiB by default.
+  limits: Limits?,
+}
+
+--- How a query's heads look back: `heads` of `dimensions`, each `sharing` of them one head of keys
+--- and values; and the base of the angles it and the keys are turned by, if they are.
+export type Looking = {
+  heads: number,
+  sharing: number?,
+  dimensions: number,
+  base: number?,
+  halves: boolean?,
+}
+
+-- What this needs of a tensor and of an engine, which init.jsl makes.
+export type Weights = {
+  read buffer: GpuBuffer,
+  read offset: number,
+  read bytes: number,
+  read format: string,
+  read shape: { number },
+}
+
+export type Window = { first: number, rows: number, range: GpuBufferRange, word: number, phase: number }
+
+export type Tools = {
+  device: GpuDevice,
+  pipeline: (kernel: kernels.Kernel) -> GpuPipeline,
+  numbers: (kernel: kernels.Kernel) -> { [string]: number },
+  windows: (matrix: Weights) -> { Window },
+  turns: (positions: number, dimensions: number, base: number) -> buffer,
+  --- What `tensor.Engine` says of its subgroups.
+  subgroup: number?,
+}
+
+--- A compiled graph. `run` runs it over `indices`, the first of them at `position`. `start` runs only
+--- the first of its slices and `step` the next, saying whether that was the last; a run started ends
+--- before another begins. `plans` are its slices, the one plan of a graph that isn't cut. A run of
+--- one position is `single` instead where the graph has room for more and multiplies several
+--- positions at once, which is slower for one; else the two are the same. `read` and `readLater` read
+--- what `keep` named, as the last run left it.
+export type Model = {
+  plans: { GpuPlan },
+  single: { GpuPlan },
+  run: (self: Model, indices: { number }, position: number) -> (),
+  start: (self: Model, indices: { number }, position: number) -> boolean,
+  step: (self: Model) -> boolean,
+  read: (self: Model, name: string) -> buffer,
+  readLater: (self: Model, name: string) -> GpuRead,
+}
+
+export type Graph = {
+  --- The rows of a matrix the run's indices name.
+  lookup: (self: Graph, name: string, matrix: Weights) -> Value,
+  multiply: (self: Graph, name: string, input: Value, matrix: Weights, added: Value?) -> Value,
+  --- Input 1 is the first of `inputs`.
+  chain: (self: Graph, name: string, inputs: { Value }, steps: { kernels.Step }) -> Value,
+  --- Root mean square normalization, or with a `bias` layer normalization.
+  norm: (
+    self: Graph,
+    name: string,
+    input: Value,
+    weight: Weights,
+    epsilon: number,
+    bias: Weights?
+  ) -> Value,
+  --- The answer of each head, over a cache of its own.
+  attention: (
+    self: Graph,
+    name: string,
+    query: Value,
+    key: Value,
+    value: Value,
+    looking: Looking
+  ) -> Value,
+  --- The row of the run's last position alone.
+  last: (self: Graph, name: string, input: Value) -> Value,
+  --- The `count` largest of one row: an index and the bits of its value each.
+  top: (self: Graph, name: string, input: Value, count: number) -> Value,
+  --- Keeps a value for reading after the run.
+  keep: (self: Graph, value: Value) -> (),
+  compile: (self: Graph) -> Model,
+}
+
+type Binding = GpuBuffer | GpuPlanRange | string
+
+--- What a run is made of: its slices, what each imports, what plan has each buffer, and the passes
+--- whose workgroups follow the run.
+type Assembly = {
+  plans: { GpuPlan },
+  imports: { { [string]: GpuBuffer | GpuTexture } },
+  owner: { [string]: GpuPlan },
+  moving: { { pass: Pass, kernel: kernels.Kernel, plan: GpuPlan, workgroups: { number } } },
+}
+
+type Pass = {
+  name: string,
+  kernel: kernels.Kernel,
+  --- The kernel for a run of one position, if that is another.
+  single: kernels.Kernel?,
+  each: boolean,
+  bindings: { [string]: Binding },
+  writes: { [string]: boolean },
+  at: GpuBuffer?,
+  --- The bytes of weights it reads, for cutting a run into parts that take about as long.
+  cost: number,
+  --- A run of one skips it: another pass does what it does.
+  joined: boolean?,
+  --- Only a run of one makes it: a run of several has another pass for it.
+  alone: boolean?,
+  --- What its kernel for a run of several multiplies, where that is `multiplyHalves`.
+  halves: kernels.HalvesSpec?,
+  --- Its kernel, writing its output as halves to `halves` too, or only there, where it has one.
+  halving: ((floats: boolean) -> kernels.Kernel)?,
+  --- It writes halves, and only them where no other pass of a run of several reads its output.
+  halved: boolean?,
+}
+
+-- The fewest positions a run has room for before a device's own matrices multiply them.
+local LeastHalves = 64
+-- How many positions a workgroup of `attend` takes in a run of several.
+local AttendBlock = 4
+-- The smallest number a float holds in full.
+local Smallest = 2 ^ -126
+local MaximumNodes, MaximumPasses, MaximumBytes = 4096, 16384, 4 * 2 ^ 30
+
+local function whole(value: number): boolean return value >= 1 and value % 1 == 0 end
+
+local function graph(tools: Tools, options: Options): Graph
+  local device, positions, capacity = tools.device, options.positions, options.capacity
+  local title = options.name or 'graph'
+  local slices = options.slices or 1
+  if not whole(slices) or slices > MaximumPasses then
+    error(`@jess/tensor: {title} is cut into 1 to {MaximumPasses} slices, not {slices}`)
+  end
+
+  local stepSlices = options.stepSlices or slices
+  if not whole(stepSlices) or stepSlices > MaximumPasses then
+    error(`@jess/tensor: {title} cuts a run of one position into 1 to {MaximumPasses} slices, not {stepSlices}`)
+  end
+
+  if not whole(positions) or not whole(capacity) or positions > capacity then
+    error(`@jess/tensor: {title} takes 1 to its capacity of positions a run, not {positions} of {capacity}`)
+  end
+
+  local limits: Limits = options.limits or {}
+  local mostNodes = limits.nodes or MaximumNodes
+  local mostPasses = limits.passes or MaximumPasses
+  local mostBytes = limits.bytes or MaximumBytes
+  local values: { [string]: Value } = {}
+  local buffers: { [string]: GpuPlanBuffer } = {}
+  -- How much of a buffer a run of one position needs.
+  local least: { [string]: number } = {}
+  local order: { string } = {}
+  local passes: { Pass } = {}
+  local turns: { [string]: GpuBuffer } = {}
+  local caches: { [string]: boolean } = {}
+  -- The values that are held as halves too.
+  local halved: { [string]: string } = {}
+  local isHalves: { [string]: boolean } = {}
+  local nodes, bytes, largest = 0, 0, 0
+  -- The rows of the smallest matrix an index is looked up in.
+  local rowsLeast = math.huge
+  local compiled = false
+
+  local function fail(name: string, problem: string): never
+    error(`@jess/tensor: {title}'s {name}: {problem}`)
+  end
+
+  --- A buffer of the device's own, counted with the plan's. The plan lets a `transient` one share
+  --- memory with those no pass uses beside it, so only the largest is counted here, and what it
+  --- holds at once when the graph compiles.
+  local function count(name: string, size: number, transient: boolean?)
+    if transient then
+      largest = math.max(largest, size)
+    else
+      bytes += size
+    end
+
+    if bytes + largest > mostBytes then
+      fail(name, `the graph takes more than {mostBytes} bytes`)
+    end
+
+    if size > device.limits.storageBindingSize then
+      fail(name, `{size} bytes is past the device's largest binding, {device.limits.storageBindingSize}`)
+    end
+  end
+
+  --- A buffer of `numbers` floats: of `one` of them in a run of one position.
+  local function plan(name: string, numbers: number, one: number, kept: boolean?, halves: boolean?): string
+    if buffers[name] then
+      fail(name, 'another node has its name, or a buffer named after one')
+    end
+
+    -- A device with matrices holds some values as halves too, named after them: a name that would
+    -- be one is refused on every device, so a graph that compiles on one compiles on all.
+    local of = if string.sub(name, -7) == ' halves' then string.sub(name, 1, -8) else nil
+    if not halves and (buffers[`{name} halves`] or (of and buffers[of] and not isHalves[of])) then
+      fail(name, 'a value\'s halves may have its name')
+    end
+
+    isHalves[name] = halves or nil
+
+    local size = math.ceil(numbers / 4) * 16
+    least[name] = math.ceil(one / 4) * 16
+    count(name, size, not kept)
+    buffers[name] = { name = name, size = size, kept = kept or nil }
+    table.insert(order, name)
+    return name
+  end
+
+  -- What a run says: its first position, and the row of its last.
+  local step = device:buffer(16, 'uniform')
+  local final = device:buffer(16, 'uniform')
+  local indices = device:buffer(math.ceil(positions / 4) * 16, 'storage')
+  -- How many positions it has.
+  local runCount = device:buffer(16, 'storage')
+
+  local function begin(name: string)
+    if values[name] then
+      fail(name, 'another node has its name')
+    end
+
+    nodes += 1
+    if nodes > mostNodes then
+      fail(name, `the graph has more than {mostNodes} nodes`)
+    end
+  end
+
+  local function made(name: string, columns: number, each: boolean): Value
+    local value: Value = table.freeze { name = name, columns = columns, each = each }
+    values[name] = value
+    return value
+  end
+
+  local function check(name: string, value: Value)
+    if values[value.name] ~= value then
+      fail(name, `{value.name} isn't a value of this graph`)
+    end
+  end
+
+  local function add(
+    name: string,
+    kernel: kernels.Kernel,
+    each: boolean,
+    bindings: { [string]: Binding },
+    at: GpuBuffer?,
+    single: kernels.Kernel?
+  )
+    if #passes >= mostPasses then
+      fail(name, `the graph has more than {mostPasses} passes`)
+    end
+
+    local cost = 0
+    local weights = bindings.weights
+    if type(weights) == 'table' then
+      cost = weights.size or 0
+    end
+
+    local writes: { [string]: boolean } = {}
+    for _, written in kernel.writes do
+      writes[written] = true
+    end
+
+    table.insert(
+      passes,
+      {
+        name = name,
+        kernel = kernel,
+        single = single,
+        each = each,
+        bindings = bindings,
+        writes = writes,
+        at = at,
+        cost = cost,
+      }
+    )
+  end
+
+  --- A uniform that says the same every run.
+  local function place(word: number, first: number, third: number?, fourth: number?): GpuBuffer
+    local numbers = buffer.create(16)
+    buffer.writeu32(numbers, 0, word)
+    buffer.writeu32(numbers, 4, first)
+    buffer.writeu32(numbers, 8, third or 0)
+    buffer.writeu32(numbers, 12, fourth or 0)
+    local where = device:buffer(16, 'uniform')
+    where:write(0, numbers)
+    return where
+  end
+
+  --- The range of a vector of `columns` floats.
+  local function vector(name: string, weights: Weights, columns: number): GpuPlanRange
+    if weights.format ~= 'f32' or #weights.shape ~= 1 or weights.shape[1] ~= columns then
+      local shape = table.concat(weights.shape, '×')
+      fail(name, `takes f32 weights of {columns}, not {weights.format} of {shape}`)
+    end
+
+    local alignment = device.limits.storageOffsetAlignment
+    if weights.offset % alignment ~= 0 then
+      fail(name, `its weights start at {weights.offset}, which isn't a multiple of {alignment}`)
+    end
+
+    local size = math.min(math.ceil(weights.bytes / 16) * 16, weights.buffer.size - weights.offset)
+    return { buffer = weights.buffer, offset = weights.offset, size = size }
+  end
+
+  local function shape(name: string, matrix: Weights): (number, number)
+    if #matrix.shape ~= 2 then
+      fail(name, `takes a matrix, not a tensor of {table.concat(matrix.shape, '×')}`)
+    end
+
+    if matrix.format == 'u32' then
+      fail(name, 'takes weights that are floats, not u32')
+    end
+
+    return matrix.shape[1], matrix.shape[2]
+  end
+
+  --- The rows a value has room for.
+  local function room(value: Value): number return if value.each then positions else 1 end
+
+  --- The name `input` has as halves.
+  local function asHalves(input: Value): string
+    local known = halved[input.name]
+    if known then
+      return known
+    end
+
+    local called = `{input.name} halves`
+    plan(called, room(input) * input.columns / 2, input.columns / 2, nil, true)
+    halved[input.name] = called
+    -- The pass that made the input writes its halves too, in a run of several, where it can.
+    local last = passes[#passes]
+    local halving = last.halving
+    if halving and last.bindings.output == input.name and not last.single then
+      last.single, last.kernel = last.kernel, halving(true)
+      last.bindings.halves, last.writes.halves, last.halved = called, true, true
+      return called
+    end
+
+    add(called, kernels.halves { columns = input.columns }, true, { input = input.name, output = called })
+    return called
+  end
+
+  --- The multiplies of one input, one after another, that a run of one makes in a single pass: the
+  --- pass that makes them all, the last of them, the matrices, and where each one's words start.
+  local joining: { input: string, leader: Pass, final: Pass, parts: { kernels.Joined }, words: { number } }? =
+    nil
+
+  --- Joins the pass a multiply just added, of all of a matrix's rows from `word` of its window, to
+  --- those of the same input before it, where a run of one can make them all in one pass.
+  --- Splits `wide` between subgroups, and keeps its sums as halves, where those are the faster.
+  local function widen(wide: kernels.HalvesSpec)
+    wide.split, wide.halfSums, wide.widest = 1, nil, nil
+    -- Subgroups split a bigger workgroup where every subgroup is 32 wide, which holds more
+    -- positions where its sums are halves.
+    if device.limits.leastSubgroup ~= 32 or device.limits.mostSubgroup ~= 32 then
+      return
+    end
+
+    local widest = if options.halfSums then kernels.widestHalves(wide) else nil
+    if widest then
+      wide.split, wide.halfSums, wide.widest = 4, true, widest
+      return
+    end
+
+    wide.split = kernels.splitHalves(wide)
+  end
+
+  local function join(input: Value, matrix: Weights, word: number, phase: number)
+    local pass = passes[#passes]
+    local part: kernels.Joined = { format = matrix.format, rows = matrix.shape[1], phase = phase }
+    local last = joining
+    if last and last.input == input.name and passes[#passes - 1] == last.final then
+      local parts = table.clone(last.parts)
+      table.insert(parts, part)
+      local spec = { parts = parts, columns = input.columns, packed = device.packedHalves, subgroup = tools.subgroup }
+      if kernels.joins(spec) then
+        local number, leader = #parts, last.leader
+        local words = table.clone(last.words)
+        words[number] = word
+        local names = kernels.joining(number)
+        leader.bindings[names.weights] = pass.bindings.weights
+        leader.bindings[names.output] = pass.bindings.output
+        leader.writes[names.output] = true
+        leader.at = place(words[1], 0, words[2], words[3])
+        leader.single = kernels.multiplies(spec)
+        pass.joined = true
+        joining = { input = input.name, leader = leader, final = pass, parts = parts, words = words }
+        -- A run of several multiplies them in one pass too, where it multiplies each by halves.
+        local leading, joined = leader.halves, pass.halves
+        if leading and joined and #(leading.joined or {}) == number - 2 then
+          local wide = table.clone(leading)
+          local matrices = table.clone(leading.joined or {})
+          table.insert(matrices, { format = joined.format, rows = joined.rows, phase = joined.phase })
+          wide.joined = matrices
+          widen(wide)
+          if kernels.multipliesHalves(wide) then
+            leader.kernel, leader.halves = kernels.multiplyHalves(wide), wide
+            pass.alone = true
+          end
+        end
+
+        return
+      end
+    end
+
+    joining = { input = input.name, leader = pass, final = pass, parts = { part }, words = { word } }
+  end
+
+  --- A pass for each window of a matrix.
+  local function through(
+    name: string,
+    matrix: Weights,
+    each: boolean,
+    make: (window: Window) -> (kernels.Kernel, { [string]: Binding }, kernels.Kernel?)
+  )
+    local windows = tools.windows(matrix)
+    for number, window in windows do
+      local kernel, bindings, single = make(window)
+      local range: GpuPlanRange = {
+        buffer = window.range.buffer,
+        offset = window.range.offset,
+        size = window.range.size,
+      }
+
+      bindings.weights = range
+      local passName = if #windows == 1 then name else `{name} {number}`
+      add(passName, kernel, each, bindings, place(window.word, window.first), single)
+    end
+  end
+
+  return {
+    lookup = function(_: Graph, name: string, matrix: Weights): Value
+      begin(name)
+      local rows, columns = shape(name, matrix)
+      rowsLeast = math.min(rowsLeast, rows)
+      plan(name, positions * columns, columns)
+      through(name, matrix, true, function(window)
+        local kernel = kernels.lookup {
+          format = matrix.format,
+          rows = window.rows,
+          columns = columns,
+          phase = window.phase,
+          packed = device.packedHalves,
+        }
+
+        return kernel, { indices = indices, output = name }, nil
+      end)
+
+      return made(name, columns, true)
+    end,
+    multiply = function(_: Graph, name: string, input: Value, matrix: Weights, added: Value?): Value
+      begin(name)
+      check(name, input)
+      local rows, columns = shape(name, matrix)
+      if columns ~= input.columns then
+        fail(name, `a matrix of {rows}×{columns} can't multiply {input.name}, {input.columns} a row`)
+      end
+
+      if added then
+        check(name, added)
+        if added.columns ~= rows or added.each ~= input.each then
+          fail(name, `{added.name} isn't a value of {rows} a row for each row of {input.name}`)
+        end
+      end
+
+      plan(name, room(input) * rows, rows)
+      -- What holds less than that at once would only ever leave positions over.
+      local together = math.min(formats.of(matrix.format).together, room(input))
+      local windows: { Window } = {}
+      local chosen: kernels.HalvesSpec? = nil
+      through(name, matrix, input.each, function(window)
+        table.insert(windows, window)
+        local function kernel(size: number): kernels.Kernel
+          return kernels.multiply {
+            format = matrix.format,
+            rows = window.rows,
+            columns = columns,
+            total = rows,
+            phase = window.phase,
+            together = size,
+            packed = device.packedHalves,
+            added = added ~= nil,
+            subgroup = tools.subgroup,
+          }
+        end
+
+        local bindings: { [string]: Binding } = { input = input.name, output = name }
+        if added then
+          bindings.added = added.name
+        end
+
+        local wide: kernels.HalvesSpec = {
+          format = matrix.format,
+          rows = window.rows,
+          columns = columns,
+          total = rows,
+          phase = window.phase,
+          positions = room(input),
+          packed = device.packedHalves,
+          added = if added then true else nil,
+        }
+
+        widen(wide)
+
+        if
+          device.matrices
+          and device.packedHalves
+          and room(input) >= LeastHalves
+          -- A matrix is written to a whole number of sixteen bytes.
+          and window.first % 4 == 0
+          and kernels.multipliesHalves(wide)
+        then
+          bindings.halves = asHalves(input)
+          bindings.count = runCount
+          chosen = wide
+          return kernels.multiplyHalves(wide), bindings, kernel(1)
+        end
+
+        if together == 1 then
+          return kernel(1), bindings, nil
+        end
+
+        bindings.count = runCount
+        return kernel(together), bindings, kernel(1)
+      end)
+
+      -- Only a whole matrix, of a run of one whose kernel is its own, joins others.
+      local window = windows[1]
+      if #windows == 1 and window.first == 0 and not added and input.each and passes[#passes].single then
+        passes[#passes].halves = chosen
+        join(input, matrix, window.word, window.phase)
+      end
+
+      return made(name, rows, input.each)
+    end,
+    chain = function(_: Graph, name: string, inputs: { Value }, steps: { kernels.Step }): Value
+      begin(name)
+      local first = inputs[1]
+      if not first then
+        fail(name, 'a chain takes at least one input')
+      end
+
+      local bindings: { [string]: Binding } = { output = name }
+      for index, input in inputs do
+        check(name, input)
+        if input.columns ~= first.columns or input.each ~= first.each then
+          fail(name, `{input.name} is {input.columns} a row, and {first.name} {first.columns}`)
+        end
+
+        bindings[`input{index}`] = input.name
+      end
+
+      for _, part in steps do
+        local operand = part[2]
+        local takesInput = part[1] == 'add' or part[1] == 'subtract' or part[1] == 'multiply'
+        if takesInput and (type(operand) ~= 'number' or not inputs[operand]) then
+          fail(name, `its {part[1]} takes input {operand}, and there are {#inputs}`)
+        end
+      end
+
+      plan(name, room(first) * first.columns, first.columns)
+      local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps }
+      add(name, kernel, first.each, bindings)
+      if first.each and first.columns % 4 == 0 then
+        passes[#passes].halving = function(floats)
+          return kernels.chain {
+            columns = first.columns,
+            inputs = #inputs,
+            steps = steps,
+            halves = true,
+            floats = floats,
+          }
+        end
+      end
+      return made(name, first.columns, first.each)
+    end,
+    norm = function(
+      _: Graph,
+      name: string,
+      input: Value,
+      weight: Weights,
+      epsilon: number,
+      bias: Weights?
+    ): Value
+      begin(name)
+      check(name, input)
+      if not (epsilon >= Smallest and epsilon <= 1) then
+        fail(name, `its epsilon is above 0 and at most 1, not {epsilon}`)
+      end
+
+      local bindings: { [string]: Binding } = {
+        input = input.name,
+        weight = vector(name, weight, input.columns),
+        output = name,
+      }
+
+      if bias then
+        bindings.bias = vector(name, bias, input.columns)
+      end
+
+      plan(name, room(input) * input.columns, input.columns)
+      local kernel = kernels.norm {
+        columns = input.columns,
+        epsilon = epsilon,
+        center = bias ~= nil,
+        subgroup = tools.subgroup,
+      }
+      add(name, kernel, input.each, bindings)
+      if input.each and input.columns % 4 == 0 then
+        passes[#passes].halving = function(floats)
+          return kernels.norm {
+            columns = input.columns,
+            epsilon = epsilon,
+            center = bias ~= nil,
+            subgroup = tools.subgroup,
+            halves = true,
+            floats = floats,
+          }
+        end
+      end
+
+      return made(name, input.columns, input.each)
+    end,
+    attention = function(
+      _: Graph,
+      name: string,
+      query: Value,
+      key: Value,
+      value: Value,
+      looking: Looking
+    ): Value
+      begin(name)
+      local heads, dimensions, sharing = looking.heads, looking.dimensions, looking.sharing or 1
+      local held = heads / sharing * dimensions
+      if not whole(heads) or not whole(heads / sharing) or not whole(dimensions / 4) then
+        fail(name, `{heads} heads of {dimensions}, {sharing} to a key, isn't whole heads of whole fours`)
+      end
+
+      for _, part in { { query, heads * dimensions }, { key, held }, { value, held } } do
+        local given, columns = part[1] :: Value, part[2] :: number
+        check(name, given)
+        if given.columns ~= columns or not given.each then
+          fail(name, `{given.name} is {given.columns} a row, and it takes {columns} a position`)
+        end
+      end
+
+      local asked = query.name
+      local base = looking.base
+      local halves = looking.halves == true
+      local angles: GpuBuffer? = nil
+      if base then
+        if not (base >= 1 and base < 2 ^ 64) then
+          fail(name, `its base is at least 1, not {base}`)
+        end
+
+        local turnKey = `{base} {dimensions}`
+        local made = turns[turnKey]
+        if not made then
+          count(name, capacity * dimensions * 4)
+          local numbers = tools.turns(capacity, dimensions, base)
+          made = device:buffer(buffer.len(numbers), 'storage')
+          made:write(0, numbers)
+          turns[turnKey] = made
+        end
+
+        angles = made
+        asked = plan(`{name} query`, positions * heads * dimensions, heads * dimensions)
+        add(
+          `{name} turn query`,
+          kernels.rotate { heads = heads, dimensions = dimensions, halves = halves },
+          true,
+          { input = query.name, turns = made, output = asked },
+          step
+        )
+      end
+
+      -- Halves of whole fours, which a head turned by halves keeps in one half of it.
+      local halfCache = options.halfCache == true
+        and device.packedHalves
+        and (not halves or dimensions % 8 == 0)
+      local words = if halfCache then capacity * held // 2 else capacity * held
+      local keys = plan(`{name} keys`, words, words, true)
+      local answers = plan(`{name} values`, words, words, true)
+      caches[keys], caches[answers] = true, true
+      -- The keys are turned as they are stored, beside the values.
+      local remembering: { [string]: Binding } = { key = key.name, value = value.name, keys = keys, values = answers }
+      if angles then
+        remembering.turns = angles
+      end
+
+      local remember = kernels.remember {
+        heads = heads // sharing,
+        dimensions = dimensions,
+        halves = halves,
+        turned = angles ~= nil,
+        halfCache = halfCache,
+      }
+
+      add(`{name} store`, remember, true, remembering, step)
+      local spec: kernels.Attention = {
+        heads = heads,
+        sharing = sharing,
+        dimensions = dimensions,
+        capacity = capacity,
+        subgroup = tools.subgroup,
+        halfCache = halfCache,
+      }
+      local each = heads * kernels.spans(capacity) * (dimensions + 4)
+      local spans = plan(`{name} spans`, positions * each, each)
+      -- A run of several positions attends a block of them at a time, where its room holds whole blocks.
+      local blocked = if positions > 1 and positions % AttendBlock == 0 then table.clone(spec) else nil
+      if blocked then
+        blocked.block = AttendBlock
+      end
+
+      plan(name, positions * heads * dimensions, heads * dimensions)
+      -- A run of several goes over every span in one pass, and a run of one splits the spans between
+      -- workgroups, then gathers what they found.
+      local flashing = blocked and kernels.flashes(blocked)
+      -- A device with matrices of its own, and subgroups of 32, takes sixteen positions at a time by them.
+      local halving = device.matrices
+        and device.limits.leastSubgroup == 32
+        and device.limits.mostSubgroup == 32
+        and positions % 16 == 0
+        and kernels.flashesHalves(spec)
+      if blocked and (flashing or halving) then
+        flashing = true
+        local kernel = if halving then kernels.flashHalves(spec) else kernels.flash(blocked)
+        add(`{name} flash`, kernel, true, { query = asked, keys = keys, values = answers, output = name }, step)
+        passes[#passes].joined = true
+      end
+
+      add(
+        `{name} attend`,
+        kernels.attend(if flashing then spec else blocked or spec),
+        true,
+        { query = asked, keys = keys, values = answers, spans = spans },
+        step,
+        if blocked and not flashing then kernels.attend(spec) else nil
+      )
+      passes[#passes].alone = flashing
+      add(`{name} gather`, kernels.gather(spec), true, { spans = spans, output = name }, step)
+      passes[#passes].alone = flashing
+      return made(name, heads * dimensions, true)
+    end,
+    last = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      if not input.each then
+        fail(name, `{input.name} is one row already`)
+      end
+
+      plan(name, input.columns, input.columns)
+      local kernel = kernels.store { columns = input.columns }
+      add(name, kernel, false, { input = input.name, cache = name }, final)
+      return made(name, input.columns, false)
+    end,
+    top = function(_: Graph, name: string, input: Value, most: number): Value
+      begin(name)
+      check(name, input)
+      if input.each then
+        fail(name, `takes one row, and {input.name} is one for each position`)
+      end
+
+      local candidates = kernels.topCandidates(input.columns, most) * 2
+      local found = plan(`{name} found`, candidates, candidates)
+      plan(name, most * 2, most * 2)
+      local spec = { total = input.columns, count = most }
+      add(`{name} chunks`, kernels.topChunks(spec), false, { input = input.name, found = found })
+      local rounds = kernels.topRounds(input.columns, most)
+      for round, lists in rounds do
+        local last = round == #rounds
+        local size = if last then 0 else rounds[round + 1] * most * 2
+        local merged = if last then name else plan(`{name} merged {round}`, size, size)
+        local called = if #rounds == 1 then `{name} merge` else `{name} merge {round}`
+        add(called, kernels.topMerge { lists = lists, count = most }, false, { found = found, best = merged })
+        found = merged
+      end
+
+      return made(name, most * 2, false)
+    end,
+    keep = function(_: Graph, value: Value)
+      check('keep', value)
+      local described = buffers[value.name]
+      if not described.kept then
+        -- Counted as transient when it was made: kept, it is held all the while.
+        described.kept = true
+        count(value.name, assert(described.size))
+      end
+    end,
+    compile = function(_: Graph): Model
+      -- A run's numbers are in buffers of the graph's, so two models of it would share them.
+      if compiled then
+        error(`@jess/tensor: {title} is compiled already: one graph makes one model`)
+      end
+
+      -- A pass that writes halves beside a value that no other pass of a run of several reads, and
+      -- the graph doesn't keep, writes only the halves there. How many of those passes bind each
+      -- value is counted once, so that this looks at each pass's bindings once.
+      local binding: { [string]: number } = {}
+      for _, pass in passes do
+        if pass.alone then
+          continue
+        end
+
+        local numbers, named = tools.numbers(pass.kernel), {}
+        for name, given in pass.bindings do
+          if type(given) == 'string' and numbers[name] ~= nil and not named[given] then
+            named[given] = true
+            binding[given] = (binding[given] or 0) + 1
+          end
+        end
+      end
+
+      for _, pass in passes do
+        local halving, output = pass.halving, pass.bindings.output
+        if not pass.halved or not halving or type(output) ~= 'string' or buffers[output].kept then
+          continue
+        end
+
+        -- The pass binds what it writes itself, where it runs in a run of several.
+        if (binding[output] or 0) == (if pass.alone then 0 else 1) then
+          pass.kernel = halving(false)
+        end
+      end
+
+      -- A pass is in the slice its place among the bytes of weights read says. A pass that reads
+      -- none costs as much as a small matrix.
+      local total, smallest = 0, 2 ^ 16
+      local several = false
+      for _, pass in passes do
+        total += math.max(pass.cost, smallest)
+        several = several or pass.single ~= nil or pass.alone == true
+      end
+
+      -- What goes from one slice to another, in either cut, is in a buffer the plans share.
+      local crossing: { [string]: GpuBuffer } = {}
+      local user: { [string]: number } = {}
+      local function cut(count: number): { { Pass } }
+        local parts: { { Pass } } = {}
+        for index = 1, count do
+          parts[index] = {}
+        end
+
+        local using: { [string]: number } = {}
+        local passed = 0
+        for _, pass in passes do
+          local cost = math.max(pass.cost, smallest)
+          local slice = math.min(count, (passed + cost / 2) * count // total + 1)
+          passed += cost
+          table.insert(parts[slice], pass)
+          for _, given in pass.bindings do
+            if type(given) ~= 'string' then
+              continue
+            end
+
+            if using[given] and using[given] ~= slice then
+              crossing[given] = crossing[given] or device:buffer(assert(buffers[given].size), 'storage')
+            end
+
+            using[given] = slice
+            user[given] = slice
+          end
+        end
+
+        return parts
+      end
+
+      local sliced = cut(slices)
+      local steps = if several then cut(stepSlices) else sliced
+
+      -- What outlives a run is the same whichever plans ran.
+      if several then
+        for name, described in buffers do
+          if described.kept and user[name] then
+            crossing[name] = crossing[name] or device:buffer(assert(described.size), 'storage')
+          end
+        end
+      end
+
+      -- What the plans hold at once: what is kept or crosses slices, all the while, and in each plan,
+      -- each other buffer from the first pass that uses it to the last, which the plan lets share
+      -- memory with those no pass uses beside it.
+      local held = bytes
+      for name, made in crossing do
+        if not buffers[name].kept then
+          held += made.size
+        end
+      end
+
+      for _, alone in if several then { false, true } else { false } do
+        for _, part in if alone then steps else sliced do
+          local first, last = {}, {}
+          for index, pass in part do
+            if if alone then pass.joined else pass.alone then
+              continue
+            end
+
+            for _, given in pass.bindings do
+              if type(given) ~= 'string' then
+                continue
+              end
+
+              local described = buffers[given]
+              if described and not described.kept and not crossing[given] then
+                first[given] = first[given] or index
+                last[given] = index
+              end
+            end
+          end
+
+          local starting: { [number]: { string } }, ending: { [number]: { string } } = {}, {}
+          for name, index in first do
+            starting[index] = starting[index] or {}
+            table.insert(starting[index], name)
+            ending[last[name]] = ending[last[name]] or {}
+            table.insert(ending[last[name]], name)
+          end
+
+          local now, most = 0, 0
+          for index in part do
+            for _, name in starting[index] or {} do
+              now += if alone then least[name] else assert(buffers[name].size)
+              most = math.max(most, now)
+              if held + most > mostBytes then
+                fail(name, `the graph takes more than {mostBytes} bytes`)
+              end
+            end
+
+            for _, name in ending[index] or {} do
+              now -= if alone then least[name] else assert(buffers[name].size)
+            end
+          end
+
+          held += most
+        end
+      end
+
+      local function kernelOf(pass: Pass, alone: boolean): kernels.Kernel
+        return (alone and pass.single) or pass.kernel
+      end
+
+      local function describe(pass: Pass, alone: boolean, written: { [string]: boolean }): GpuPlanPass
+        local kernel = kernelOf(pass, alone)
+        local numbers = tools.numbers(kernel)
+        local bound: { [number]: GpuBuffer | GpuPlanRange | string | GpuTexture | GpuSampler } = {}
+        local reads: { GpuPlanLevel }, storage: { GpuPlanStorage } = {}, {}
+        local reading: { [string]: boolean } = {}
+        for binding, given in pass.bindings do
+          local number = numbers[binding]
+          if not number then
+            continue
+          end
+
+          bound[number] = given
+          if type(given) ~= 'string' then
+            continue
+          end
+
+          if pass.writes[binding] then
+            -- A cache keeps its other rows, a softmax reads what it writes, and the windows of a
+            -- matrix each write their own rows.
+            local load = caches[given] == true or written[given] == true
+            table.insert(storage, { buffer = given, load = load })
+            written[given] = true
+          elseif not reading[given] then
+            reading[given] = true
+            table.insert(reads, given)
+          end
+        end
+
+        local at = pass.at
+        if at then
+          bound[0] = at
+        end
+
+        return {
+          name = pass.name,
+          kind = 'compute',
+          pipeline = tools.pipeline(kernel),
+          pass = bound,
+          reads = reads,
+          storage = storage,
+          workgroups = kernel.workgroups(if pass.each and not alone then positions else 1, capacity),
+        }
+      end
+
+      --- The plans of a run of `most` positions: all the graph has room for, or one.
+      local function assemble(alone: boolean): Assembly
+        local most = if alone then 1 else positions
+        local written: { [string]: boolean } = {}
+        local made: Assembly = { plans = {}, imports = {}, owner = {}, moving = {} }
+        for _, part in if alone then steps else sliced do
+          local described: { GpuPlanPass } = {}
+          local used: { [string]: boolean } = {}
+          for _, pass in part do
+            if if alone then pass.joined else pass.alone then
+              continue
+            end
+
+            table.insert(described, describe(pass, alone, written))
+            -- What its kernel binds: a pass may name a buffer only its other kernel does.
+            local numbers = tools.numbers(kernelOf(pass, alone))
+            for binding, given in pass.bindings do
+              if type(given) == 'string' and numbers[binding] then
+                used[given] = true
+              end
+            end
+          end
+
+          if #described == 0 then
+            continue
+          end
+
+          local declared: { GpuPlanBuffer } = {}
+          local given: { [string]: GpuBuffer | GpuTexture } = {}
+          for _, name in order do
+            if not used[name] then
+              continue
+            end
+
+            local shared = crossing[name]
+            if shared then
+              given[name] = shared
+              table.insert(declared, { name = name, size = buffers[name].size, imported = true })
+            elseif alone then
+              table.insert(declared, { name = name, size = least[name], kept = buffers[name].kept })
+            else
+              table.insert(declared, buffers[name])
+            end
+          end
+
+          local number = #made.plans + 1
+          local named = if (if alone then stepSlices else slices) == 1 then title else `{title} {number}`
+          local plan = device:plan {
+            name = if alone then `{named} alone` else named,
+            buffers = declared,
+            passes = described,
+            timed = options.timed,
+          }
+
+          made.plans[number], made.imports[number] = plan, given
+          for name in used do
+            made.owner[name] = plan
+          end
+
+          for _, pass in part do
+            if pass.each and table.find(plan.order, pass.name) then
+              local kernel = kernelOf(pass, alone)
+              table.insert(made.moving, {
+                pass = pass,
+                kernel = kernel,
+                plan = plan,
+                workgroups = kernel.workgroups(most, capacity),
+              })
+            end
+          end
+        end
+
+        return made
+      end
+
+      local full = assemble(false)
+      local single = if several then assemble(true) else full
+      local running = full
+      local stepNumbers, finalNumbers = buffer.create(16), buffer.create(16)
+      local countNumbers = buffer.create(16)
+      local indexNumbers = buffer.create(positions * 4)
+      -- The slice a run has reached, 0 between runs.
+      local reached = 0
+
+      local function part()
+        local now = reached + 1
+        -- A slice that can't run ends the run.
+        reached = 0
+        device:commit()
+        running.plans[now]:run(running.imports[now])
+        reached = now
+      end
+
+      local function start(given: { number }, position: number): boolean
+        if reached ~= 0 then
+          error(`@jess/tensor: {title} is in the middle of a run`)
+        end
+
+        local now = #given
+        local counted = now >= 1 and now <= positions
+        if not counted or position < 0 or position % 1 ~= 0 or position + now > capacity then
+          local allowed = `1 to {positions} positions inside {capacity}`
+          error(`@jess/tensor: {title} runs {allowed}, not {now} from {position}`)
+        end
+
+        for number = 1, now do
+          local index: unknown = given[number]
+          if type(index) ~= 'number' or not (index >= 0 and index < rowsLeast and index % 1 == 0) then
+            local allowed = `whole numbers from 0 to {rowsLeast - 1}`
+            error(`@jess/tensor: {title} looks up {allowed}, not {tostring(index)}`)
+          end
+
+          buffer.writeu32(indexNumbers, (number - 1) * 4, index)
+        end
+
+        buffer.writeu32(stepNumbers, 0, position)
+        buffer.writeu32(finalNumbers, 4, now - 1)
+        step:write(0, stepNumbers)
+        final:write(0, finalNumbers)
+        buffer.writeu32(countNumbers, 0, now)
+        runCount:write(0, countNumbers)
+        indices:write(0, indexNumbers, 0, now * 4)
+        running = if now == 1 then single else full
+        for _, one in running.moving do
+          local workgroups = one.kernel.workgroups(now, position + now)
+          local before = one.workgroups
+          if workgroups[1] ~= before[1] or workgroups[2] ~= before[2] or workgroups[3] ~= before[3] then
+            one.plan:setWorkgroups(one.pass.name, workgroups)
+            one.workgroups = workgroups
+          end
+        end
+
+        part()
+        if #running.plans == 1 then
+          reached = 0
+        end
+
+        return reached == 0
+      end
+
+      local function follow(): boolean
+        if reached == 0 then
+          error(`@jess/tensor: {title} isn't in the middle of a run`)
+        end
+
+        part()
+        if reached == #running.plans then
+          reached = 0
+        end
+
+        return reached == 0
+      end
+
+      compiled = true
+      local model: Model = {
+        plans = full.plans,
+        single = single.plans,
+        start = function(_, given, position) return start(given, position) end,
+        step = function(_) return follow() end,
+        run = function(_, given, position)
+          if start(given, position) then
+            return
+          end
+
+          while not follow() do
+          end
+        end,
+        read = function(_, name)
+          local shared = crossing[name]
+          return if shared then shared:read() else (running.owner[name] or running.plans[1]):read(name)
+        end,
+        readLater = function(_, name)
+          local shared = crossing[name]
+          return if shared then shared:readLater() else (running.owner[name] or running.plans[1]):readLater(name)
+        end,
+      }
+
+      return model
+    end,
+  }
+end
+
+return graph

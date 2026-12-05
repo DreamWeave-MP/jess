@@ -1,6 +1,7 @@
 //! The `jess::gpu` integration tests, behind the `gpu` feature. Each runs on whatever adapter the
 //! machine has, a software one included, and skips, saying so, on a machine with none.
 
+mod builtins;
 mod cache;
 mod commit;
 mod compute;
@@ -11,6 +12,7 @@ mod kept;
 mod levels;
 mod plans;
 mod resources;
+mod subgroups;
 
 use jess::gpu::{Gpu, GpuError};
 

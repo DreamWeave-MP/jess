@@ -2,6 +2,9 @@
 //! string without a copy on the way in, and read back as a new `buffer`.
 
 use std::cell::RefCell;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use l3i::bind::{Call, StackResults};
@@ -13,10 +16,10 @@ use l3i::userdata::{Owned, Userdata};
 use super::device::LuaGpuDevice;
 use super::pipeline::{committed, gpu_error};
 use crate::gpu::{
-    AddressMode, Buffer, BufferUsage, Compare, Filter, Gpu, PendingRead, Sampler, SamplerDesc, Texture, TextureDesc,
-    TextureShape, TextureUsage,
+    AddressMode, Buffer, BufferUsage, Compare, FileLoad, Filter, Gpu, PendingRead, Sampler, SamplerDesc, Texture,
+    TextureDesc, TextureShape, TextureUsage,
 };
-use crate::lua::{check_options, error, kind};
+use crate::lua::{check_options, error, guard_granted, kind};
 use crate::render::TextureFormat;
 
 /// Bytes on the GPU.
@@ -24,6 +27,7 @@ use crate::render::TextureFormat;
 pub struct LuaGpuBuffer {
     pub(crate) gpu: Arc<Gpu>,
     pub(crate) buffer: Arc<Buffer>,
+    reads: bool,
 }
 
 // SAFETY: plain Rust state; the destructor never touches the Lua API.
@@ -88,6 +92,118 @@ fn describe_read(d: &mut ExtensionDescriptor) {
         let state = if this.read.borrow().is_ready() { "ready" } else { "waiting" };
         format!("GpuRead({state})")
     });
+}
+
+/// A file's bytes on their way to the GPU, from `writeFile`.
+#[derive(Debug)]
+pub struct LuaGpuLoad {
+    load: FileLoad,
+}
+
+// SAFETY: plain Rust state; the destructor never touches the Lua API.
+unsafe impl Userdata for LuaGpuLoad {
+    const NAME: &'static str = "jess.gpu.Load";
+}
+
+/// Declares the load type.
+fn describe_load(d: &mut ExtensionDescriptor) {
+    let mut load = d.userdata::<LuaGpuLoad>(LuaGpuLoad::NAME);
+    load.tag(TagPolicy::Never)
+        .doc("A file's bytes on their way to the GPU: polled without waiting, or waited for.");
+    load.method("poll", |this: &LuaGpuLoad| -> l3i::Result<bool> {
+        this.load.poll().map_err(|problem| gpu_error("GpuLoad:poll", &problem))
+    })
+    .untyped();
+    load.method("wait", |this: &LuaGpuLoad| -> l3i::Result<()> {
+        this.load.wait().map_err(|problem| gpu_error("GpuLoad:wait", &problem))
+    })
+    .untyped();
+    // Files are far below 2^53 bytes: a Luau number holds their sizes exactly.
+    #[allow(clippy::cast_precision_loss)]
+    load.getter("size", |this: &LuaGpuLoad| this.load.size() as f64).untyped();
+    #[allow(clippy::cast_precision_loss)]
+    load.getter("loaded", |this: &LuaGpuLoad| this.load.loaded() as f64).untyped();
+    crate::lua::plan::metamethod(&mut load, "__tostring", |this: &LuaGpuLoad| {
+        format!("GpuLoad({} of {} bytes)", this.load.loaded(), this.load.size())
+    });
+}
+
+/// A byte position or length in a file, which may be past 4 GiB.
+fn file_bytes(function: &str, what: &str, view: ValueView<'_>) -> l3i::Result<u64> {
+    const LARGEST: f64 = 9_007_199_254_740_991.0;
+    let number = view
+        .is_number()
+        .then(|| view.read::<f64>().ok())
+        .flatten()
+        .filter(|number| number.fract() == 0.0 && (0.0..=LARGEST).contains(number));
+    // Whole and in range, checked above.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    number
+        .map(|number| number as u64)
+        .ok_or_else(|| error(format!("{function}: {what} is a whole number of bytes, not {}", shown(view))))
+}
+
+/// The path `bytes` name, as `@dream/fs` reads one: the bytes themselves on Unix, UTF-8 elsewhere.
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn host_path(function: &str, bytes: &[u8]) -> l3i::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = function;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    std::str::from_utf8(bytes)
+        .map(PathBuf::from)
+        .map_err(|_| error(format!("{function}: {} is not UTF-8", String::from_utf8_lossy(bytes))))
+}
+
+/// The regular file at `path`, opened to read.
+fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    // Opening a pipe nobody writes would wait for a writer.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        return Ok(file);
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"))
+}
+
+/// `buffer:writeFile(offset, path, fileOffset, length)`.
+fn write_file(
+    this: &LuaGpuBuffer,
+    offset: ValueView<'_>,
+    path: ValueView<'_>,
+    from: Option<ValueView<'_>>,
+    length: Option<ValueView<'_>>,
+) -> l3i::Result<Owned<LuaGpuLoad>> {
+    const FUNCTION: &str = "GpuBuffer:writeFile";
+    guard_granted(this.reads, FUNCTION, l3i::fs::READ_CAPABILITY)?;
+    let offset = whole(FUNCTION, "the offset", Some(offset), None)?;
+    if !path.is_string() {
+        return Err(error(format!("{FUNCTION}: the path is a string, not {}", shown(path))));
+    }
+    let path = path.read::<&[u8]>()?;
+    let given = |view: Option<ValueView<'_>>, what: &str| {
+        view.filter(|view| !view.is_nil())
+            .map(|view| file_bytes(FUNCTION, what, view))
+            .transpose()
+    };
+    let from = given(from, "the file offset")?.unwrap_or(0);
+    let length = given(length, "the length")?;
+    let refused =
+        |problem: &dyn std::fmt::Display| error(format!("{FUNCTION}: {}: {problem}", String::from_utf8_lossy(path)));
+    let file = open_regular(&host_path(FUNCTION, path)?).map_err(|problem| refused(&problem))?;
+    let held = file.metadata().map_err(|problem| refused(&problem))?.len();
+    let length = length.unwrap_or_else(|| held.saturating_sub(from));
+    let load = this
+        .gpu
+        .load_file(&this.buffer, u64::from(offset), file, from, length)
+        .map_err(|problem| refused(&problem))?;
+    Ok(Owned(LuaGpuLoad { load }))
 }
 
 const BUFFER_USAGES: [(&str, BufferUsage); 5] = [
@@ -246,6 +362,7 @@ fn buffer(
     Ok(Owned(LuaGpuBuffer {
         gpu: this.gpu.clone(),
         buffer: Arc::new(buffer),
+        reads: this.reads,
     }))
 }
 
@@ -399,6 +516,7 @@ pub fn device_methods(device: &mut UserdataBuilder<'_, LuaGpuDevice>) {
 #[allow(clippy::too_many_lines)] // one registration per method
 pub fn describe(d: &mut ExtensionDescriptor) {
     describe_read(d);
+    describe_load(d);
     let mut buffer = d.userdata::<LuaGpuBuffer>(LuaGpuBuffer::NAME);
     buffer
         .tag(TagPolicy::Never)
@@ -438,6 +556,7 @@ pub fn describe(d: &mut ExtensionDescriptor) {
             },
         )
         .untyped();
+    buffer.method("writeFile", write_file).untyped();
     buffer
         .method(
             "read",
