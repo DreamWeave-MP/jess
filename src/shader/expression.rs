@@ -388,7 +388,9 @@ impl BinaryOperator {
         }
     }
 
-    /// The operator as WGSL writes it.
+    /// The operator as WGSL writes it. `And` and `Or` are `&` and `|`, which don't short-circuit:
+    /// nothing an expression does has an effect, and naga takes `&&` and `||` for a branch through a
+    /// local, which it holds to vary wherever a matrix is.
     #[must_use]
     pub fn symbol(self) -> &'static str {
         match self {
@@ -402,11 +404,9 @@ impl BinaryOperator {
             BinaryOperator::LessEqual => "<=",
             BinaryOperator::Greater => ">",
             BinaryOperator::GreaterEqual => ">=",
-            BinaryOperator::And => "&&",
-            BinaryOperator::Or => "||",
             BinaryOperator::Remainder => "%",
-            BinaryOperator::BitAnd => "&",
-            BinaryOperator::BitOr => "|",
+            BinaryOperator::And | BinaryOperator::BitAnd => "&",
+            BinaryOperator::Or | BinaryOperator::BitOr => "|",
             BinaryOperator::BitXor => "^",
             BinaryOperator::ShiftLeft => "<<",
             BinaryOperator::ShiftRight => ">>",

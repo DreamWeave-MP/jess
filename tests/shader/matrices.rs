@@ -558,3 +558,37 @@ fn float_sums_are_written_to_shared_floats() {
         assert!(source.contains(line), "{line}\n{source}");
     }
 }
+
+/// Bools a workgroup holds alike, combined, decide alike: logic lowers to what doesn't short-circuit,
+/// which naga would otherwise take through a local that varies.
+#[test]
+fn combined_conditions_keep_a_matrix_together_for_naga() {
+    let mut builder = ProgramBuilder::compute([32, 1, 1]);
+    let mut site = builder.site();
+    let [_, output] = buffers(&mut site);
+    site.enter(Stage::Compute).unwrap();
+    let group = site.builtin(Builtin::WorkgroupId);
+    let group = site.swizzle(group, Swizzle::parse("x").unwrap()).unwrap();
+    let matrix = site.matrix(Sums::Float).unwrap();
+    let (one, three) = (site.uint(1), site.uint(3));
+    let below = site.binary(BinaryOperator::Less, group, three).unwrap();
+    let above = site.binary(BinaryOperator::Greater, group, one).unwrap();
+    let both = site.binary(BinaryOperator::And, below, above).unwrap();
+    let either = site.binary(BinaryOperator::Or, both, below).unwrap();
+    let halves = site.halves(256).unwrap();
+    let (zero, stride) = (site.uint(0), site.uint(16));
+    site.begin_if(either).unwrap();
+    site.barrier().unwrap();
+    let (left, right) = (site.factor(Side::Left).unwrap(), site.factor(Side::Right).unwrap());
+    site.load_factor(left, MatrixMemory::Shared(halves), [zero, stride]).unwrap();
+    site.load_factor(right, MatrixMemory::Shared(halves), [zero, stride]).unwrap();
+    site.add_product(matrix, left, right).unwrap();
+    site.write_matrix(matrix, MatrixMemory::Storage(output), [zero, stride])
+        .unwrap();
+    site.end_if().unwrap();
+    let source = wgsl::lower(&builder.finish().unwrap()).unwrap().source;
+    let parsed = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| panic!("{error}\n{source}"));
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&parsed)
+        .unwrap_or_else(|error| panic!("naga rejects it: {error:?}\n{source}"));
+}

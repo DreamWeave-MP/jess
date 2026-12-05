@@ -713,9 +713,10 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
           break
         end
 
-        -- One comparison, which wraps below the first: naga takes `&&` for a branch, which varies.
         local from = opening
-        local inside = shader.less(frame.group.x - uint(from), uint(workgroups))
+        local group = frame.group.x
+        local inside =
+          shader.logicalAnd(shader.greaterEqual(group, uint(from)), shader.less(group, uint(from + workgroups)))
         shader.when(inside, function() multiply(matrix, from) end)
         opening += workgroups
       end
