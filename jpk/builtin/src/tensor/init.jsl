@@ -443,11 +443,11 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
 | `subgroups` | | | `places` | |
-| `remember` | `heads`, `dimensions`, `halves`, `turned` | `key`, `value`, `turns` | `keys`, `values` | first position |
-| `attend` | `heads`, `sharing`, `dimensions`, `capacity`, `block` | `query`, `keys`, `values` | `spans` | first position |
+| `remember` | `heads`, `dimensions`, `halves`, `turned`, `halfCache` | `key`, `value`, `turns` | `keys`, `values` | first position |
+| `attend` | `heads`, `sharing`, `dimensions`, `capacity`, `block`, `halfCache` | `query`, `keys`, `values` | `spans` | first position |
 | `gather` | `heads`, `sharing`, `dimensions`, `capacity`, `subgroup` | `spans` | `output` | first position |
-| `flash` | `heads`, `sharing`, `dimensions`, `capacity`, `block` | `query`, `keys`, `values` | `output` | first position |
-| `flashHalves` | `heads`, `sharing`, `dimensions`, `capacity` | `query`, `keys`, `values` | `output` | first position |
+| `flash` | `heads`, `sharing`, `dimensions`, `capacity`, `block`, `halfCache` | `query`, `keys`, `values` | `output` | first position |
+| `flashHalves` | `heads`, `sharing`, `dimensions`, `capacity`, `halfCache` | `query`, `keys`, `values` | `output` | first position |
 | `topChunks` | `total`, `count` | `input` | `found` | |
 | `topMerge` | `lists`, `count` | `found` | `best` | |
 
@@ -491,6 +491,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   no other pass of a run of several reads the floats and the graph doesn't keep them.
 - `rotate` reads the cosines and sines of `tensor.turns`. `remember` stores keys and values in their
   caches, with `turned` turning the keys as `rotate` would on the way, by the same `turns`.
+  With `halfCache` it stores them as halves, four numbers to two words, as `halves` would, each a
+  device may round either way; `attend`, `flash`, and `flashHalves` given `halfCache` read them so.
 - Attention is `rotate` for the queries, `remember`, `attend`, and `gather`. A position sees
   itself and those before it. `attend` takes the cache 16 rows a workgroup, and writes what each
   span gives each head to `spans`, which holds `tensor.kernels.spans(capacity)` × (`dimensions` + 4)
@@ -551,6 +553,8 @@ cost it little memory, and a run that waits for its answer has the GPU start on 
 the CPU makes the next.
 `halfSums` lets a run of many positions keep the sums of its largest multiplies as halves where
 that is the faster, on a device whose `matrices` is true: rounder answers, sooner.
+`halfCache` keeps each attention's keys and values as halves where the device's `packedHalves` is
+true: half the memory, and half the reading.
 
 A model of one layer, with random weights, decoding a few positions:
 
