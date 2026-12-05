@@ -552,8 +552,15 @@ suite.describe('matrices', function()
     expect(buffer.readf32(found, 76 * 4)).toBe(2080)
   end)
 
-  -- A graph of two multiplies of one input, so both read the same halves.
-  local function graphOf(positions: number, slices: number, rows: buffer, given: buffer?): (tensor.Model, buffer, buffer)
+  -- A graph of two multiplies of one input, so both read the same halves: what it looks up, or with
+  -- `chained` that times one, which the chain writes as halves too.
+  local function graphOf(
+    positions: number,
+    slices: number,
+    rows: buffer,
+    given: buffer?,
+    chained: boolean?
+  ): (tensor.Model, buffer, buffer)
     local columns = 256
     local embedding = device:buffer(buffer.len(rows), 'storage')
     embedding:write(0, rows)
@@ -569,6 +576,10 @@ suite.describe('matrices', function()
     local graph = engine:graph { positions = positions, capacity = positions, slices = slices }
     local count = buffer.len(rows) // (columns * 4)
     local state = graph:lookup('embedding', tensor.view(embedding, 0, 'f32', { count, columns }))
+    if chained then
+      state = graph:chain('scaled', { state }, { { 'scale', 1 } })
+    end
+
     graph:keep(graph:multiply('left', state, leftTensor))
     graph:keep(graph:multiply('right', state, rightTensor))
     return graph:compile(), left, right
@@ -596,7 +607,14 @@ suite.describe('matrices', function()
 
     for _, positions in { 64, 80 } do
       for _, slices in { 1, 3 } do
-        local model, left, right = graphOf(positions, slices, rows)
+        -- A chain before them writes their halves itself, and no pass of their own makes them.
+        local chained = positions == 80 and slices == 1
+        local model, left, right = graphOf(positions, slices, rows, nil, chained)
+        if chained then
+          expect(table.find(model.plans[1].order, 'scaled') ~= nil).toBe(true)
+          expect(table.find(model.plans[1].order, 'scaled halves')).toBe(nil)
+        end
+
         for _, now in { 2, 1, 17, positions } do
           local indices: { number } = {}
           for position = 1, now do

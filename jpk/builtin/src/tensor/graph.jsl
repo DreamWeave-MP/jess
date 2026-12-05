@@ -144,6 +144,8 @@ type Pass = {
   alone: boolean?,
   --- What its kernel for a run of several multiplies, where that is `multiplyHalves`.
   halves: kernels.HalvesSpec?,
+  --- Its kernel, writing its output as halves to `halves` too, where it has one.
+  halving: (() -> kernels.Kernel)?,
 }
 
 -- The fewest positions a run has room for before a device's own matrices multiply them.
@@ -359,9 +361,17 @@ local function graph(tools: Tools, options: Options): Graph
 
     local called = `{input.name} halves`
     plan(called, room(input) * input.columns / 2, input.columns / 2, nil, true)
-    local kernel = kernels.halves { columns = input.columns }
-    add(called, kernel, true, { input = input.name, output = called })
     halved[input.name] = called
+    -- The pass that made the input writes its halves too, in a run of several, where it can.
+    local last = passes[#passes]
+    local halving = last.halving
+    if halving and last.bindings.output == input.name and not last.single then
+      last.single, last.kernel = last.kernel, halving()
+      last.bindings.halves, last.writes.halves = called, true
+      return called
+    end
+
+    add(called, kernels.halves { columns = input.columns }, true, { input = input.name, output = called })
     return called
   end
 
@@ -585,6 +595,11 @@ local function graph(tools: Tools, options: Options): Graph
       plan(name, room(first) * first.columns, first.columns)
       local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps }
       add(name, kernel, first.each, bindings)
+      if first.each and first.columns % 4 == 0 then
+        passes[#passes].halving = function()
+          return kernels.chain { columns = first.columns, inputs = #inputs, steps = steps, halves = true }
+        end
+      end
       return made(name, first.columns, first.each)
     end,
     norm = function(
@@ -619,6 +634,18 @@ local function graph(tools: Tools, options: Options): Graph
         subgroup = tools.subgroup,
       }
       add(name, kernel, input.each, bindings)
+      if input.each and input.columns % 4 == 0 then
+        passes[#passes].halving = function()
+          return kernels.norm {
+            columns = input.columns,
+            epsilon = epsilon,
+            center = bias ~= nil,
+            subgroup = tools.subgroup,
+            halves = true,
+          }
+        end
+      end
+
       return made(name, input.columns, input.each)
     end,
     attention = function(
@@ -962,8 +989,10 @@ local function graph(tools: Tools, options: Options): Graph
             end
 
             table.insert(described, describe(pass, alone, written))
-            for _, given in pass.bindings do
-              if type(given) == 'string' then
+            -- What its kernel binds: a pass may name a buffer only its other kernel does.
+            local numbers = tools.numbers(kernelOf(pass, alone))
+            for binding, given in pass.bindings do
+              if type(given) == 'string' and numbers[binding] then
                 used[given] = true
               end
             end

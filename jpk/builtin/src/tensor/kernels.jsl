@@ -254,6 +254,32 @@ end
 -- And of a float.
 local LargestHalf, HalfNaN, FloatNaN = 65520, 0x7e00, 0x7fc00000
 
+--- Writes the four numbers of `value` as halves to the two words from `place` times two of `output`:
+--- each past 65504 as a NaN, as `halves` has it.
+local function writeHalves(output: ShaderExpr, place: ShaderExpr, value: ShaderExpr)
+  local function pack(pair: ShaderExpr): ShaderExpr
+    local low = shader.less(shader.abs(pair.x), LargestHalf)
+    local high = shader.less(shader.abs(pair.y), LargestHalf)
+    local held = shader.vec2(shader.select(low, pair.x, 0), shader.select(high, pair.y, 0))
+    local lost = shader.bitOr(
+      shader.select(low, uint(0), uint(HalfNaN)),
+      shader.select(high, uint(0), uint(HalfNaN * 2 ^ 16))
+    )
+
+    return shader.bitOr(shader.pack2x16float(held), lost)
+  end
+
+  shader.write(output, place * uint(2), pack(value.xy))
+  shader.write(output, place * uint(2) + uint(1), pack(value.zw))
+end
+
+--- Refuses halves of rows that aren't whole fours.
+local function halving(kernel: string, columns: number)
+  if columns % 4 ~= 0 then
+    error(`@jess/tensor: {kernel} writes halves of whole fours, not {columns} a row`)
+  end
+end
+
 --- Activations as halves, two to a word, for `multiplyHalves`. One that is past 65504 doesn't fit, and
 --- WGSL says nothing of what it would become: it is written as a NaN, which what it is multiplied by
 --- becomes too, so that an answer it spoils is not mistaken for one.
@@ -275,22 +301,7 @@ function kernels.halves(spec: { columns: number }): Kernel
       local at = frame.id.x
       shader.when(shader.less(at, uint(fours)), function()
         local place = frame.id.y * uint(fours) + at
-        local value = shader.var(frame.pass.input[place]).value
-        local output = frame.pass.output
-        local function pack(pair: ShaderExpr): ShaderExpr
-          local low = shader.less(shader.abs(pair.x), LargestHalf)
-          local high = shader.less(shader.abs(pair.y), LargestHalf)
-          local held = shader.vec2(shader.select(low, pair.x, 0), shader.select(high, pair.y, 0))
-          local lost = shader.bitOr(
-            shader.select(low, uint(0), uint(HalfNaN)),
-            shader.select(high, uint(0), uint(HalfNaN * 2 ^ 16))
-          )
-
-          return shader.bitOr(shader.pack2x16float(held), lost)
-        end
-
-        shader.write(output, place * uint(2), pack(value.xy))
-        shader.write(output, place * uint(2) + uint(1), pack(value.zw))
+        writeHalves(frame.pass.output, place, shader.var(frame.pass.input[place]).value)
       end)
     end,
     function(positions) return { groups(fours), positions } end
@@ -1404,11 +1415,18 @@ local Activations: { [string | number]: (value: ShaderExpr, vectors: boolean) ->
 
 --- `steps` over every element, in one program: each takes the result so far, which is `input1` at
 --- first, and for `add`, `subtract`, and `multiply` another input by number, or for `scale` a
---- number.
-function kernels.chain(spec: { columns: number, inputs: number, steps: { Step } }): Kernel
+--- number. With `halves`, it writes the result as halves to `halves` too, as `halves` would: only of
+--- rows of whole fours.
+function kernels.chain(spec: { columns: number, inputs: number, steps: { Step }, halves: boolean? }): Kernel
   local columns = spec.columns
   positive('chain', { columns = columns, inputs = spec.inputs })
   local vectors = columns % 4 == 0
+  local writes: { [string]: ShaderType } = { output = elementOf(columns) }
+  if spec.halves then
+    halving('chain', columns)
+    writes.halves = shader.uint
+  end
+
   local count = if vectors then columns // 4 else columns
   local reads: { [string]: ShaderType }, names: { string } = {}, {}
   for index = 1, spec.inputs do
@@ -1425,11 +1443,11 @@ function kernels.chain(spec: { columns: number, inputs: number, steps: { Step } 
   end
 
   return compute(
-    `chain {columns} of {spec.inputs}: {table.concat(names, ' ')}`,
+    `chain {columns} of {spec.inputs}: {table.concat(names, ' ')}{if spec.halves then ' halves' else ''}`,
     { WorkgroupSize },
     false,
     reads,
-    { output = elementOf(columns) },
+    writes,
     function(frame)
       shader.when(shader.less(frame.id.x, uint(count)), function()
         local place = frame.id.y * uint(count) + frame.id.x
@@ -1453,7 +1471,14 @@ function kernels.chain(spec: { columns: number, inputs: number, steps: { Step } 
           end
         end
 
-        shader.write(frame.pass.output, place, result)
+        if not spec.halves then
+          shader.write(frame.pass.output, place, result)
+          return
+        end
+
+        local held = shader.var(result).value
+        shader.write(frame.pass.output, place, held)
+        writeHalves(frame.pass.halves, place, held)
       end)
     end,
     function(positions) return { groups(count), positions } end
@@ -1540,10 +1565,16 @@ local function strided(count: number, index: ShaderExpr, body: (place: ShaderExp
 end
 
 --- Each row over the root of its mean square, times `weight`; with `center`, each row less its mean
---- first, times `weight` plus `bias`. A workgroup takes a row.
-function kernels.norm(spec: { columns: number, epsilon: number, center: boolean, subgroup: number? }): Kernel
+--- first, times `weight` plus `bias`. A workgroup takes a row. With `halves`, as `chain`.
+function kernels.norm(spec: { columns: number, epsilon: number, center: boolean, subgroup: number?, halves: boolean? }): Kernel
   local columns = spec.columns
   positive('norm', { columns = columns })
+  local writes: { [string]: ShaderType } = { output = elementOf(columns) }
+  if spec.halves then
+    halving('norm', columns)
+    writes.halves = shader.uint
+  end
+
   local vectors = columns % 4 == 0
   local count = if vectors then columns // 4 else columns
   local element = elementOf(columns)
@@ -1553,11 +1584,11 @@ function kernels.norm(spec: { columns: number, epsilon: number, center: boolean,
   end
 
   return compute(
-    `norm {columns} {spec.epsilon} {spec.center} by {spec.subgroup or 1}`,
+    `norm {columns} {spec.epsilon} {spec.center} by {spec.subgroup or 1}{if spec.halves then ' halves' else ''}`,
     { Wide },
     false,
     reads,
-    { output = element },
+    writes,
     function(frame)
       local input, index = frame.pass.input, frame.index
       local first = frame.group.y * uint(count)
@@ -1587,7 +1618,14 @@ function kernels.norm(spec: { columns: number, epsilon: number, center: boolean,
           result += frame.pass.bias[place]
         end
 
-        shader.write(frame.pass.output, first + place, result)
+        if not spec.halves then
+          shader.write(frame.pass.output, first + place, result)
+          return
+        end
+
+        local held = shader.var(result).value
+        shader.write(frame.pass.output, first + place, held)
+        writeHalves(frame.pass.halves, first + place, held)
       end)
     end,
     function(positions) return { 1, positions } end

@@ -544,6 +544,31 @@ suite.describe('@jess/tensor on a GPU', function()
       end
     end)
 
+    -- Halves beside the floats are what `halves` makes of them, a NaN of what is past 65504.
+    if columns % 4 == 0 then
+      suite.it(`writes halves of {columns} beside its floats`, function()
+        local input, weight = random(columns * 2, 3), random(columns, 2)
+        local function check(kernel: tensor.Kernel, buffers: { [string]: tensor.Bindable })
+          local output, halves = held(nil, columns * 2), arena:tensor('u32', { columns })
+          buffers.output, buffers.halves = output, halves
+          engine:bind(kernel, buffers):run(2)
+          local converted = arena:tensor('u32', { columns })
+          engine:bind(tensor.kernels.halves { columns = columns }, { input = output, output = converted }):run(2)
+          local found = buffer.tostring(halves.buffer:read(halves.offset, columns * 4))
+          expect(found == buffer.tostring(converted.buffer:read(converted.offset, columns * 4))).toBe(true)
+        end
+
+        check(
+          tensor.kernels.chain { columns = columns, inputs = 1, steps = { { 'scale', 30000 } }, halves = true },
+          { input1 = held(input) }
+        )
+        check(
+          tensor.kernels.norm { columns = columns, epsilon = 1e-2, center = false, halves = true },
+          { input = held(input), weight = held(weight) }
+        )
+      end)
+    end
+
     suite.it(`makes probabilities of {columns}`, function()
       local input = random(columns * 2, 5)
       -- A row whose exponentials a float can't hold.
