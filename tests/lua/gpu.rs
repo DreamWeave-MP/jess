@@ -2353,11 +2353,11 @@ fn a_script_sums_a_workgroup_through_shared_memory() {
         ),
         (
             "shader.shared(shader.float, 0)",
-            "shader.shared takes a whole number of elements from 1 to 16384, not 0",
+            "shader.shared takes a whole number of elements from 1 to 65536, not 0",
         ),
         (
-            "shader.shared(shader.vec4, 1025)",
-            "a workgroup shares 16400 bytes: expected 1 to 16384 in all",
+            "shader.shared(shader.vec4, 4097)",
+            "a workgroup shares 65552 bytes: expected 1 to 65536 in all",
         ),
     ] {
         let script = format!(

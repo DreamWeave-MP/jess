@@ -176,6 +176,8 @@ pub struct GpuInfo {
     pub storage_offset_alignment: u32,
     /// The most workgroups a dispatch may have on one axis.
     pub max_workgroups: u32,
+    /// The most bytes a workgroup of a compute program shares.
+    pub workgroup_memory: u32,
     /// Whether it times passes: a plan's [`Gpu::timings`] say how long each took.
     pub timestamps: bool,
     /// Whether an indirect draw may start at an instance other than 0. Where it can't (OpenGL
@@ -414,8 +416,9 @@ impl Gpu {
             wanted
         };
         let features = adapter.features() & wanted;
-        // Named limits rather than everything the adapter offers: only what holds a large tensor
-        // grows, and nothing about drawing changes from one machine to the next.
+        // Named limits rather than everything the adapter offers: only what holds a large tensor, and
+        // what a workgroup shares, grows, and nothing about drawing changes from one machine to the
+        // next.
         let mut required_limits = wgpu::Limits::default();
         if !plain {
             let offered = adapter.limits();
@@ -427,6 +430,9 @@ impl Gpu {
             wanted.max_storage_buffers_per_shader_stage = wanted
                 .max_storage_buffers_per_shader_stage
                 .max(offered.max_storage_buffers_per_shader_stage);
+            wanted.max_compute_workgroup_storage_size = wanted
+                .max_compute_workgroup_storage_size
+                .max(offered.max_compute_workgroup_storage_size);
             // wgpu counts a stage's buffers of every kind against this too.
             wanted.max_buffers_and_acceleration_structures_per_shader_stage = wanted
                 .max_buffers_and_acceleration_structures_per_shader_stage
@@ -478,6 +484,7 @@ impl Gpu {
                 .min(limits.max_bindings_per_bind_group.saturating_sub(1)),
             storage_offset_alignment: limits.min_storage_buffer_offset_alignment,
             max_workgroups: limits.max_compute_workgroups_per_dimension,
+            workgroup_memory: limits.max_compute_workgroup_storage_size,
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             indirect_first_instance: features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
             base_vertex: !plain

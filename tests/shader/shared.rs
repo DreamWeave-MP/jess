@@ -72,7 +72,7 @@ fn a_badly_made_shared_array_is_refused() {
     );
     assert_eq!(matrix(problem(site.shared(Type::Float, 0))), MatrixProblem::Length(0));
     // A Vec3f takes the sixteen bytes of a Vec4f in an array.
-    assert_eq!(matrix(problem(site.shared(Type::Vec3f, 1025))), MatrixProblem::Length(16400));
+    assert_eq!(matrix(problem(site.shared(Type::Vec3f, 4097))), MatrixProblem::Length(65552));
     let floats = site.shared(Type::Float, 4).unwrap();
     let halves = site.halves(16).unwrap();
     let four = site.uint(4);
@@ -111,21 +111,21 @@ fn a_badly_made_shared_array_is_refused() {
     ));
 }
 
-/// Shared memory takes 16 KiB in all, whatever it holds: here 8 KiB of vectors and a half more than
-/// 8 KiB of halves.
+/// Shared memory takes 64 KiB in all, whatever it holds: here 32 KiB of vectors and a half more than
+/// 32 KiB of halves.
 #[test]
-fn what_a_workgroup_shares_fits_in_sixteen_kilobytes() {
+fn what_a_workgroup_shares_fits_in_sixty_four_kilobytes() {
     let mut builder = ProgramBuilder::compute([64, 1, 1]);
     let mut site = builder.site();
     site.enter(Stage::Compute).unwrap();
-    site.shared(Type::Vec4f, 512).unwrap();
-    site.halves(4097).unwrap();
+    site.shared(Type::Vec4f, 2048).unwrap();
+    site.halves(16385).unwrap();
     let errors = builder.finish().unwrap_err();
     assert!(
         errors.iter().any(|error| matches!(
             error.kind,
             ValidationErrorKind::Matrix {
-                problem: MatrixProblem::Length(16386)
+                problem: MatrixProblem::Length(65538)
             }
         )),
         "{errors:?}"

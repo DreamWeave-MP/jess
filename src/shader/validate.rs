@@ -2452,7 +2452,7 @@ fn check_flow(
         read(expression, stage, block, program.origin(expression).cloned(), errors);
     }
 
-    let shared = program.shared.iter().fold(0u32, |sum, each| sum.saturating_add(each.bytes()));
+    let shared = program.shared_bytes();
     if let Some(wrong) = program.shared.iter().find(|each| each.length == 0 || shared > MOST_SHARED) {
         let length = if wrong.length == 0 { 0 } else { shared };
         errors.push(ValidationError {
@@ -2544,8 +2544,9 @@ pub const MAX_SIZE: u32 = i32::MAX as u32;
 /// The most `if`s and loops inside one another: what compiles a program goes as deep as they do.
 pub const MAX_BLOCKS: usize = 64;
 
-/// The most bytes a workgroup shares: 16 KiB, what every device has.
-pub const MOST_SHARED: u32 = 16384;
+/// The most bytes a workgroup shares in any program: 64 KiB, what the most generous devices have. A
+/// device takes what its own limit says, 16 KiB on every device and more on most.
+pub const MOST_SHARED: u32 = 65536;
 
 impl fmt::Display for MatrixProblem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

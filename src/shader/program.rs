@@ -76,6 +76,12 @@ impl Program {
         })
     }
 
+    /// The bytes a workgroup of it shares, in all.
+    #[must_use]
+    pub fn shared_bytes(&self) -> u32 {
+        self.shared.iter().fold(0u32, |sum, each| sum.saturating_add(each.bytes()))
+    }
+
     /// Whether it multiplies matrices or shares halves, which not every device can.
     pub(crate) fn multiplies_matrices(&self) -> bool {
         self.shared.iter().any(|shared| shared.element.is_none())

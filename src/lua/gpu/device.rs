@@ -181,7 +181,7 @@ fn memory(this: &LuaGpuDevice, call: &Call<'_>) -> l3i::Result<StackResults> {
 /// `device.limits`: the largest textures, buffers, and dispatches the device takes.
 fn limits(this: &LuaGpuDevice, call: &Call<'_>) -> l3i::Result<StackResults> {
     let info = this.gpu.info();
-    push_table(call, 0, 9, |frame, table| {
+    push_table(call, 0, 10, |frame, table| {
         table.raw_set_value(frame, "leastSubgroup", &f64::from(info.subgroup_sizes[0]))?;
         table.raw_set_value(frame, "mostSubgroup", &f64::from(info.subgroup_sizes[1]))?;
         table.raw_set_value(frame, "textureSize", &f64::from(info.max_texture_size))?;
@@ -194,6 +194,7 @@ fn limits(this: &LuaGpuDevice, call: &Call<'_>) -> l3i::Result<StackResults> {
         }
         table.raw_set_value(frame, "storageBuffers", &f64::from(info.max_storage_buffers))?;
         table.raw_set_value(frame, "storageOffsetAlignment", &f64::from(info.storage_offset_alignment))?;
+        table.raw_set_value(frame, "workgroupMemory", &f64::from(info.workgroup_memory))?;
         table.raw_set_value(frame, "workgroups", &f64::from(info.max_workgroups))
     })?;
     Ok(StackResults)

@@ -1371,6 +1371,7 @@ declare extern type GpuDevice with
     storageBuffers: number,
     storageOffsetAlignment: number,
     workgroups: number,
+    workgroupMemory: number,
     leastSubgroup: number,
     mostSubgroup: number,
   }
@@ -2526,7 +2527,7 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `backend` | The API wgpu reaches it through: `vulkan`, `metal`, `dx12`, or `gl`. |
 | `kind` | `discrete`, `integrated`, `virtual`, `cpu` (a software adapter), or `other`. |
 | `power` | The adapter `jess.gpu.device` asked for: `low` or `high`. |
-| `limits` | `textureSize`, the widest or tallest 2D texture; `textureLayers`, the most layers an array texture has; `bufferSize`, the largest buffer in bytes; `storageBindingSize`, the most bytes a program binds as one storage buffer; `storageBuffers`, the most storage buffers one stage binds; `storageOffsetAlignment`, what the offset of a bound range is a multiple of; and `workgroups`, the most workgroups a dispatch has on one axis. `leastSubgroup` and `mostSubgroup` are the fewest and the most invocations the adapter says a subgroup has. The device opens with the adapter's own buffer and storage limits, so they vary: a portable script checks `storageBindingSize` before it binds more than 128 MiB and `bufferSize` before it makes a buffer past 256 MiB. A binding or a program over a limit is refused, naming the limit. |
+| `limits` | `textureSize`, the widest or tallest 2D texture; `textureLayers`, the most layers an array texture has; `bufferSize`, the largest buffer in bytes; `storageBindingSize`, the most bytes a program binds as one storage buffer; `storageBuffers`, the most storage buffers one stage binds; `storageOffsetAlignment`, what the offset of a bound range is a multiple of; `workgroups`, the most workgroups a dispatch has on one axis; and `workgroupMemory`, the most bytes a workgroup of a compute program shares. `leastSubgroup` and `mostSubgroup` are the fewest and the most invocations the adapter says a subgroup has. The device opens with the adapter's own buffer, storage, and workgroup memory limits, so they vary: a portable script checks `storageBindingSize` before it binds more than 128 MiB, `bufferSize` before it makes a buffer past 256 MiB, and `workgroupMemory` before a program shares more than 16 KiB. A binding or a program over a limit is refused, naming the limit. |
 | `pipelines` | How many pipelines the device compiled, and how many times `GpuDevice:pipeline` gave back one it already had. |
 | `timestamps` | Whether the device times passes, which a plan made `timed` reports in `GpuPlan:timings`. |
 | `indirectFirstInstance` | Whether an indirect draw may start at an instance other than 0: nearly every Vulkan, Metal, and Direct3D 12 device can, OpenGL can from 4.2 with `ARB_shader_draw_parameters`, and OpenGL ES can't. Where it can't, a pass refuses a draw whose arguments a script wrote to start past instance 0; arguments the GPU wrote (a storage buffer, or a buffer a plan's pass writes) can't be read first, and such a draw is dropped or starts at instance 0, as the driver likes. Binding the instances from `instancesOffset` does the same job on every device. |
@@ -4312,7 +4313,7 @@ The invocations of one workgroup run together, and can pass each other numbers t
 - **`shader.shared(element, length)`** is `length` numbers or vectors of `element` that the workgroup shares, zero at first: an array, read by index (`held[i]`), measured with `#`, and written with `shader.write(held, i, value)`. Compute only.
 - **`shader.barrier()`** waits for the whole workgroup, after which each invocation sees what the others wrote, to shared memory and to storage buffers, before it.
 
-A workgroup shares 16 KiB in all, what every device has, counting a `Vec3` as the 16 bytes it takes in an array and a half as two bytes. Another invocation may have written shared memory since it was last read, so a value read from it varies across the workgroup: a barrier is refused inside a `shader.when` or `shader.loop` it decides, since some of the workgroup may never reach it. An index past the end is refused where it is a constant; where it isn't, it reads and writes the last element.
+A program shares up to 64 KiB a workgroup in all, and a device takes what its `workgroupMemory` limit says: 16 KiB on every device, and more on most. It counts a `Vec3` as the 16 bytes it takes in an array and a half as two bytes. Another invocation may have written shared memory since it was last read, so a value read from it varies across the workgroup: a barrier is refused inside a `shader.when` or `shader.loop` it decides, since some of the workgroup may never reach it. An index past the end is refused where it is a constant; where it isn't, it reads and writes the last element.
 
 ```luau
 --!strict

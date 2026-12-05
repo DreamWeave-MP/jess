@@ -371,6 +371,13 @@ impl Gpu {
                 size.iter().product::<u32>()
             )));
         }
+        let shared = program.shared_bytes();
+        let limit = self.info.workgroup_memory;
+        if shared > limit {
+            return Err(GpuError::Invalid(format!(
+                "the program shares {shared} bytes a workgroup: the device takes at most {limit}, its workgroupMemory limit"
+            )));
+        }
         let storage: usize = layouts.iter().map(|layout| layout.storage.len()).sum();
         let limit = self.info.max_storage_buffers;
         if storage > limit as usize {

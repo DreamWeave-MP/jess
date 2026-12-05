@@ -150,6 +150,42 @@ fn a_plain_device_refuses_a_binding_over_its_limit() {
     );
 }
 
+/// A program that shares `bytes` a workgroup, as floats, each invocation writing its own.
+fn sharing(bytes: u32) -> Program {
+    let mut builder = ProgramBuilder::compute([64, 1, 1]);
+    let mut site = builder.site();
+    site.enter(Stage::Compute).unwrap();
+    let shared = site.shared(Type::Float, bytes / 4).unwrap();
+    let index = site.builtin(Builtin::LocalInvocationIndex);
+    let value = site.float(1.0).unwrap();
+    let place = Place::new(PlaceRoot::Shared(shared), &[Step::Index(index.expression())]).unwrap();
+    site.write(place, value, &[index]).unwrap();
+    builder.finish().unwrap()
+}
+
+/// A plain device shares WebGPU's 16 KiB a workgroup, and refuses a program past it by name; a
+/// device of jess's own shares what the adapter does, never less.
+#[test]
+fn a_device_shares_what_its_adapter_does_a_workgroup() {
+    let Some(gpu) = gpu("a_device_shares_what_its_adapter_does_a_workgroup") else {
+        return;
+    };
+    assert!(gpu.info().workgroup_memory >= 16384, "{}", gpu.info().workgroup_memory);
+    let plain = Gpu::headless_plain().unwrap();
+    assert_eq!(plain.info().workgroup_memory, 16384);
+    plain.compute_pipeline(&sharing(16384)).expect("a program at the limit");
+    let error = plain.compute_pipeline(&sharing(16384 + 4)).unwrap_err();
+    assert!(matches!(error, GpuError::Invalid(_)), "{error:?}");
+    assert!(
+        error.to_string().contains(
+            "the program shares 16388 bytes a workgroup: the device takes at most 16384, its workgroupMemory limit"
+        ),
+        "{error}"
+    );
+    let most = gpu.info().workgroup_memory.min(jess::shader::MOST_SHARED);
+    gpu.compute_pipeline(&sharing(most)).expect("a program at its own limit");
+}
+
 /// A device whose adapter allows it binds a buffer larger than 256 MiB whole and writes its end.
 #[test]
 fn a_storage_binding_larger_than_the_default_limits_is_written() {
