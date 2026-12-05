@@ -423,7 +423,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 |---|---|---|---|---|
 | `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
 | `halves` | `columns` | `input` | `output` | |
-| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
+| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split`, `halfSums`, `widest` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `multiplies` | `parts`, `columns`, `packed`, `subgroup` | `input`, `weights`, `weights2`, `weights3` | `output`, `output2`, `output3` | first words of parts 1, 2 (`z`), and 3 (`w`) |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps` | `input1` and on | `output` | |
@@ -457,6 +457,11 @@ has four whole numbers a run can change without a pipeline or a bind group being
   positions in whole sixteens for each subgroup, and only where every subgroup is 32 wide, which
   `leastSubgroup` and `mostSubgroup` say. A graph splits as `tensor.kernels.splitHalves` says is
   the fastest: more for matrices of more rows.
+  With `halfSums`, it keeps its sums as halves, which round at every addition, and an infinity past
+  65504 that makes NaNs of its position's sixteen rows; with `widest` 256, a workgroup holds up to
+  256 positions instead of 128. A graph made with `halfSums` does both, split four ways, where
+  `tensor.kernels.widensHalves` says that is the faster: matrices of many rows. Elsewhere halves
+  were no faster.
 - `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and
   `{ 'multiply', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
   `tanh`, and `gelu` (its `tanh` approximation) nothing.
@@ -516,6 +521,8 @@ is the whole of it.
 `stepSlices` cuts a run of one position on its own. Its plans hold one position, so more slices
 cost it little memory, and a run that waits for its answer has the GPU start on the first slice while
 the CPU makes the next.
+`halfSums` lets a run of many positions keep the sums of its largest multiplies as halves where
+that is the faster, on a device whose `matrices` is true: rounder answers, sooner.
 
 A model of one layer, with random weights, decoding a few positions:
 

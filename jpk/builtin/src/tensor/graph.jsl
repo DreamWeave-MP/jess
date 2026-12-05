@@ -28,6 +28,10 @@ export type Options = {
   stepSlices: number?,
   --- Whether its plans time each pass, for `GpuPlan:timings`, which costs every run time on the CPU.
   timed: boolean?,
+  --- Whether a multiply of a run of many positions may keep its sums as halves where that is the
+  --- faster, by a device's own matrices: they round to 11 bits at every product, and past 65504 are an
+  --- infinity.
+  halfSums: boolean?,
   --- The most the graph may ask for: 4096 nodes, 16384 passes, and 4 GiB by default.
   limits: Limits?,
 }
@@ -484,11 +488,17 @@ local function graph(tools: Tools, options: Options): Graph
           packed = device.packedHalves,
           added = if added then true else nil,
           split = 1 :: number?,
+          halfSums = nil :: boolean?,
+          widest = nil :: number?,
         }
 
-        -- Subgroups split a bigger workgroup where every subgroup is 32 wide.
+        -- Subgroups split a bigger workgroup where every subgroup is 32 wide, which holds more
+        -- positions where its sums are halves.
         if device.limits.leastSubgroup == 32 and device.limits.mostSubgroup == 32 then
           wide.split = kernels.splitHalves(wide)
+          if options.halfSums and kernels.widensHalves(wide) then
+            wide.split, wide.halfSums, wide.widest = 4, true, 256
+          end
         end
 
         if

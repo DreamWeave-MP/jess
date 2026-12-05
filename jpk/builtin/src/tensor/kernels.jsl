@@ -310,6 +310,10 @@ local Tall, Chunk, Stride = 32, 32, 40
 --- The subgroups of 32 that may split a workgroup of `multiplyHalves`, most first.
 local Splits = { 4, 2 }
 
+--- The most positions a workgroup of `multiplyHalves` holds where its sums are halves, which take half
+--- the room floats do.
+local WideHalves = 256
+
 --- Whether `multiplyHalves` can multiply this much: whole matrices of a format of 256-element blocks.
 function kernels.multipliesHalves(spec: {
   format: string,
@@ -319,11 +323,13 @@ function kernels.multipliesHalves(spec: {
   phase: number,
   positions: number,
   split: number?,
+  widest: number?,
 }): boolean
   local split = spec.split or 1
   return (spec.format == 'q4_K' or spec.format == 'q6_K')
     and spec.phase == 0
     and table.find({ 1, 2, 4 }, split) ~= nil
+    and table.find({ Wide, WideHalves }, spec.widest or Wide) ~= nil
     and spec.rows % (Tall * split) == 0
     -- A split workgroup gives each subgroup whole matrices of positions.
     and spec.positions % (Side * split) == 0
@@ -363,10 +369,36 @@ function kernels.splitHalves(spec: {
   return 1
 end
 
+--- Whether `multiplyHalves` is the faster for this much with its sums kept as halves, split between
+--- four subgroups and holding `WideHalves` positions: where its workgroups still make `Crowd` of them.
+--- Elsewhere halves were no faster than floats. Measured, not derived.
+function kernels.widensHalves(spec: {
+  format: string,
+  rows: number,
+  columns: number,
+  total: number,
+  phase: number,
+  positions: number,
+}): boolean
+  local fits = kernels.multipliesHalves {
+    format = spec.format,
+    rows = spec.rows,
+    columns = spec.columns,
+    total = spec.total,
+    phase = spec.phase,
+    positions = spec.positions,
+    split = 4,
+    widest = WideHalves,
+  }
+
+  return fits and spec.rows // (Tall * 4) * math.ceil(spec.positions / WideHalves) >= Crowd
+end
+
 --- `multiply` over halves, by a device's own matrices: `positions` is all a run has room for, and
 --- the rows past a shorter run's last hold nothing. With `split` above 1, a workgroup of that many
 --- subgroups of 32 takes as many times the rows, each subgroup a share of its positions: only on a
---- device whose subgroups are always 32 wide.
+--- device whose subgroups are always 32 wide. With `halfSums`, the sums are halves, which are rounder
+--- and an infinity past 65504, and a workgroup holds up to `widest` positions, 128 by default.
 function kernels.multiplyHalves(spec: {
   format: string,
   rows: number,
@@ -377,6 +409,8 @@ function kernels.multiplyHalves(spec: {
   packed: boolean,
   added: boolean?,
   split: number?,
+  halfSums: boolean?,
+  widest: number?,
 }): Kernel
   if not kernels.multipliesHalves(spec) then
     error(`@jess/tensor: multiplyHalves can't multiply {spec.format} {spec.rows}x{spec.columns}`)
@@ -388,7 +422,7 @@ function kernels.multiplyHalves(spec: {
   -- Each subgroup takes a whole matrix of positions at least.
   local unit = Side * split
   local narrow = math.max(Narrow, unit)
-  local together = math.min(Wide, spec.positions)
+  local together = math.min(spec.widest or Wide, spec.positions)
   while together > narrow and rows // tall * math.ceil(spec.positions / together) < Crowd do
     together = math.max(narrow, math.ceil(together / 2 / unit) * unit)
   end
@@ -400,8 +434,9 @@ function kernels.multiplyHalves(spec: {
   -- Each subgroup takes every row and its share of the positions.
   local tiles, parts = tall // Side, together // split // Side
   local splitName = if split > 1 then ` split {split}` else ''
+  local sumsName = if spec.halfSums then ' half sums' else ''
   return compute(
-    `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}{if spec.added then ' added' else ''}{splitName}`,
+    `multiply halves {format.name} {rows}x{columns} of {total} {spec.packed} by {together}{if spec.added then ' added' else ''}{splitName}{sumsName}`,
     { tall },
     true,
     if spec.added
@@ -421,7 +456,7 @@ function kernels.multiplyHalves(spec: {
       for tile = 1, tiles do
         sums[tile], lefts[tile] = {}, shader.factor 'left'
         for part = 1, parts do
-          sums[tile][part] = shader.matrix()
+          sums[tile][part] = shader.matrix(if spec.halfSums then 'half' else nil)
         end
       end
 
@@ -491,12 +526,67 @@ function kernels.multiplyHalves(spec: {
 
       for tile = 1, tiles do
         for part, sum in sums[tile] do
+          if spec.halfSums then
+            continue
+          end
+
           local skipped = down + uint((part - 1) * Side)
           shader.when(shader.less(skipped, left), function()
             local from = position + skipped
             local row = first + uint((tile - 1) * Side)
             sum:write(pass.output, from * uint(total) + frame.at.y + row, uint(total))
           end)
+        end
+      end
+
+      -- Sums kept as halves go to the output through the memory the weights were unpacked in: the
+      -- identity first, then a few matrices at a time in each subgroup's share of the rest, each
+      -- multiplied by the identity into floats that are written as a matrix of floats is. A sum past
+      -- 65504 is an infinity, which the identity's zeros make NaNs of its column.
+      if spec.halfSums then
+        local matrix = Side * Side
+        local share = (tall * Stride - matrix) // split // matrix * matrix
+        local batch = share // matrix
+        local region = uint(matrix) + (if split > 1 then frame.builtin.subgroupId * uint(share) else uint(0))
+        each(math.ceil(matrix / tall), function(round)
+          local element = round * uint(tall) + index
+          shader.when(shader.less(element, uint(matrix)), function()
+            weighed:write(element, shader.select(shader.equal(element / uint(Side), element % uint(Side)), 1, 0))
+          end)
+        end)
+
+        local identity = shader.factor 'left'
+        local written: { { number } } = {}
+        for tile = 1, tiles do
+          for part = 1, parts do
+            table.insert(written, { tile, part })
+          end
+        end
+
+        shader.barrier()
+        identity:load(weighed, 0, Side)
+        for opening = 1, #written, batch do
+          local closing = math.min(opening + batch - 1, #written)
+          for number = opening, closing do
+            local tile, part = written[number][1], written[number][2]
+            sums[tile][part]:write(weighed, region + uint((number - opening) * matrix), uint(Side))
+          end
+
+          shader.barrier()
+          for number = opening, closing do
+            local tile, part = written[number][1], written[number][2]
+            local floats = shader.matrix()
+            right:load(weighed, region + uint((number - opening) * matrix), uint(Side))
+            floats:addProduct(identity, right)
+            local skipped = down + uint((part - 1) * Side)
+            shader.when(shader.less(skipped, left), function()
+              local from = position + skipped
+              local row = first + uint((tile - 1) * Side)
+              floats:write(pass.output, from * uint(total) + frame.at.y + row, uint(total))
+            end)
+          end
+
+          shader.barrier()
         end
       end
 
