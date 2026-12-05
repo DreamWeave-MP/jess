@@ -544,28 +544,40 @@ suite.describe('@jess/tensor on a GPU', function()
       end
     end)
 
-    -- Halves beside the floats are what `halves` makes of them, a NaN of what is past 65504.
+    -- Halves beside the floats are what `halves` makes of them, a NaN of what is past 65504, and
+    -- halves alone the same.
     if columns % 4 == 0 then
-      suite.it(`writes halves of {columns} beside its floats`, function()
+      suite.it(`writes halves of {columns} beside its floats, or alone`, function()
         local input, weight = random(columns * 2, 3), random(columns, 2)
-        local function check(kernel: tensor.Kernel, buffers: { [string]: tensor.Bindable })
+        local function halvesOf(kernel: tensor.Kernel, buffers: { [string]: tensor.Bindable }): (string, tensor.Tensor)
           local output, halves = held(nil, columns * 2), arena:tensor('u32', { columns })
-          buffers.output, buffers.halves = output, halves
+          buffers.halves = halves
+          buffers.output = if table.find(kernel.writes, 'output') then output else nil
           engine:bind(kernel, buffers):run(2)
-          local converted = arena:tensor('u32', { columns })
-          engine:bind(tensor.kernels.halves { columns = columns }, { input = output, output = converted }):run(2)
-          local found = buffer.tostring(halves.buffer:read(halves.offset, columns * 4))
-          expect(found == buffer.tostring(converted.buffer:read(converted.offset, columns * 4))).toBe(true)
+          return buffer.tostring(halves.buffer:read(halves.offset, columns * 4)), output
         end
 
-        check(
-          tensor.kernels.chain { columns = columns, inputs = 1, steps = { { 'scale', 30000 } }, halves = true },
-          { input1 = held(input) }
-        )
-        check(
-          tensor.kernels.norm { columns = columns, epsilon = 1e-2, center = false, halves = true },
-          { input = held(input), weight = held(weight) }
-        )
+        local function check(make: (floats: boolean) -> tensor.Kernel, buffers: () -> { [string]: tensor.Bindable })
+          local found, output = halvesOf(make(true), buffers())
+          local converted = arena:tensor('u32', { columns })
+          engine:bind(tensor.kernels.halves { columns = columns }, { input = output, output = converted }):run(2)
+          expect(found == buffer.tostring(converted.buffer:read(converted.offset, columns * 4))).toBe(true)
+          expect(halvesOf(make(false), buffers()) == found).toBe(true)
+        end
+
+        check(function(floats)
+          return tensor.kernels.chain {
+            columns = columns,
+            inputs = 1,
+            steps = { { 'scale', 30000 } },
+            halves = true,
+            floats = floats,
+          }
+        end, function() return { input1 = held(input) } end)
+
+        check(function(floats)
+          return tensor.kernels.norm { columns = columns, epsilon = 1e-2, center = false, halves = true, floats = floats }
+        end, function() return { input = held(input), weight = held(weight) } end)
       end)
     end
 

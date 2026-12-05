@@ -427,8 +427,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split`, `halfSums`, `widest`, `joined` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `multiplies` | `parts`, `columns`, `packed`, `subgroup` | `input`, `weights`, `weights2`, `weights3` | `output`, `output2`, `output3` | first words of parts 1, 2 (`z`), and 3 (`w`) |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
-| `chain` | `columns`, `inputs`, `steps`, `halves` | `input1` and on | `output`, `halves` | |
-| `norm` | `columns`, `epsilon`, `center`, `subgroup`, `halves` | `input`, `weight`, `bias` | `output`, `halves` | |
+| `chain` | `columns`, `inputs`, `steps`, `halves`, `floats` | `input1` and on | `output`, `halves` | |
+| `norm` | `columns`, `epsilon`, `center`, `subgroup`, `halves`, `floats` | `input`, `weight`, `bias` | `output`, `halves` | |
 | `softmax` | `columns`, `heads`, `causal`, `subgroup` | | `values` | first position |
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
@@ -474,8 +474,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it
   takes the row's mean away first, and adds `bias`.
 - With `halves`, `chain` and `norm` write their results to `halves` too, as `halves` would, for rows
-  of whole fours: a graph that multiplies by halves what one makes has its pass for a run of several
-  write them, and no pass of their own.
+  of whole fours, and with `floats` false only there. A graph that multiplies by halves what one
+  makes has its pass for a run of several write them, and no pass of their own; and only them, where
+  no other pass of a run of several reads the floats and the graph doesn't keep them.
 - `rotate` reads the cosines and sines of `tensor.turns`. `remember` stores keys and values in their
   caches, with `turned` turning the keys as `rotate` would on the way, by the same `turns`.
 - Attention is `rotate` for the queries, `remember`, `attend`, and `gather`. A position sees

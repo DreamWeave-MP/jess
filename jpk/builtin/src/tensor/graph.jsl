@@ -144,8 +144,10 @@ type Pass = {
   alone: boolean?,
   --- What its kernel for a run of several multiplies, where that is `multiplyHalves`.
   halves: kernels.HalvesSpec?,
-  --- Its kernel, writing its output as halves to `halves` too, where it has one.
-  halving: (() -> kernels.Kernel)?,
+  --- Its kernel, writing its output as halves to `halves` too, or only there, where it has one.
+  halving: ((floats: boolean) -> kernels.Kernel)?,
+  --- It writes halves, and only them where no other pass of a run of several reads its output.
+  halved: boolean?,
 }
 
 -- The fewest positions a run has room for before a device's own matrices multiply them.
@@ -366,8 +368,8 @@ local function graph(tools: Tools, options: Options): Graph
     local last = passes[#passes]
     local halving = last.halving
     if halving and last.bindings.output == input.name and not last.single then
-      last.single, last.kernel = last.kernel, halving()
-      last.bindings.halves, last.writes.halves = called, true
+      last.single, last.kernel = last.kernel, halving(true)
+      last.bindings.halves, last.writes.halves, last.halved = called, true, true
       return called
     end
 
@@ -596,8 +598,14 @@ local function graph(tools: Tools, options: Options): Graph
       local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps }
       add(name, kernel, first.each, bindings)
       if first.each and first.columns % 4 == 0 then
-        passes[#passes].halving = function()
-          return kernels.chain { columns = first.columns, inputs = #inputs, steps = steps, halves = true }
+        passes[#passes].halving = function(floats)
+          return kernels.chain {
+            columns = first.columns,
+            inputs = #inputs,
+            steps = steps,
+            halves = true,
+            floats = floats,
+          }
         end
       end
       return made(name, first.columns, first.each)
@@ -635,13 +643,14 @@ local function graph(tools: Tools, options: Options): Graph
       }
       add(name, kernel, input.each, bindings)
       if input.each and input.columns % 4 == 0 then
-        passes[#passes].halving = function()
+        passes[#passes].halving = function(floats)
           return kernels.norm {
             columns = input.columns,
             epsilon = epsilon,
             center = bias ~= nil,
             subgroup = tools.subgroup,
             halves = true,
+            floats = floats,
           }
         end
       end
@@ -812,6 +821,31 @@ local function graph(tools: Tools, options: Options): Graph
       -- A run's numbers are in buffers of the graph's, so two models of it would share them.
       if compiled then
         error(`@jess/tensor: {title} is compiled already: one graph makes one model`)
+      end
+
+      -- A pass that writes halves beside a value that no other pass of a run of several reads, and
+      -- the graph doesn't keep, writes only the halves there.
+      for _, pass in passes do
+        local halving, output = pass.halving, pass.bindings.output
+        if not pass.halved or not halving or type(output) ~= 'string' or buffers[output].kept then
+          continue
+        end
+
+        local read = false
+        for _, other in passes do
+          if other == pass or other.alone then
+            continue
+          end
+
+          local numbers = tools.numbers(other.kernel)
+          for binding, given in other.bindings do
+            read = read or (given == output and numbers[binding] ~= nil)
+          end
+        end
+
+        if not read then
+          pass.kernel = halving(false)
+        end
       end
 
       -- A pass is in the slice its place among the bytes of weights read says. A pass that reads

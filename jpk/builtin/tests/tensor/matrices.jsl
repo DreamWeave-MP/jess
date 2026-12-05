@@ -613,6 +613,8 @@ suite.describe('matrices', function()
         if chained then
           expect(table.find(model.plans[1].order, 'scaled') ~= nil).toBe(true)
           expect(table.find(model.plans[1].order, 'scaled halves')).toBe(nil)
+          -- Nothing else reads the chain's floats in a run of several, so it doesn't write them there.
+          expect(function() model.plans[1]:bytes 'scaled' end).toThrow('scaled')
         end
 
         for _, now in { 2, 1, 17, positions } do
