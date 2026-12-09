@@ -1114,7 +1114,8 @@ end
 --- and whether asking it to close closes it (`closes`, the default) or only says so in its events.
 --- A window opened with a `key` is kept: it outlives the code that opened it, and opening the
 --- key again, in the next generation of the application, say, hands it back. A `maximized` window
---- asks to open as large as the window system lets a window be.
+--- asks, once, as it opens, to be as large as the window system lets a window be; a `fullscreen`
+--- one asks for its display instead, and a key handed back asks nothing again.
 export type GpuWindowDesc = {
   title: string?,
   width: number?,
@@ -3126,7 +3127,7 @@ Opens a native window with a surface on `device`. The window is what a person se
 | `format` | The format its surface draws in; by default the first of `bgra8Unorm`, `rgba8Unorm`, `bgra8UnormSrgb`, and `rgba8UnormSrgb` it offers. |
 | `key` | What the application calls it, to keep it: a window opened with a key stays open when every handle to it is gone, still showing what it showed, and opening the key again hands it back instead of opening another. |
 | `closes` | Whether the person asking it to close (its close button, say) closes it; `true` by default. With `false`, the request is only an event, and the application decides: asks to save, say, then calls `close`. |
-| `maximized` | Whether it asks to open maximized, as large as the window system lets a window be; `false` by default. A window system may not. `width` and `height` are the size it asks for otherwise. |
+| `maximized` | Whether it asks to open maximized, as large as the window system lets a window be; `false` by default. It is a request made once, as the window opens, not a state the window keeps: a window system may decline it (one may not maximize a window that isn't `resizable`), the person may restore the window to `width` by `height`, which is the size it asks for otherwise, and the window's `width` and `height` say what it got. Only a `'windowed'` window asks: with `fullscreen` set to `'borderless'` or `'exclusive'`, the fullscreen wins and nothing is maximized. A `key` that hands back a kept window doesn't ask again, so a window kept across generations keeps the size it has. |
 
 - **Capability:** `gpu.window`. A script you run holds it, as it holds the GPU; a package target declares it.
 - **Errors:** `jess.gpu.window: no window system: …` on a machine without a display (over SSH, say, or in a container), which a later call tries again, as the display may have come back; `windows belong to the thread that opened the first one`, since a process has one window system loop; on macOS, `jess.gpu.window: on macOS, windows open on the process's main thread`, so a worker can't open one there; and a jess built without the `window` feature says so: `jess.gpu.window: this jess has no windows: it was built without the window feature`.
