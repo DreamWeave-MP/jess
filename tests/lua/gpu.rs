@@ -66,6 +66,7 @@ fn the_device_opens_on_the_adapter_asked_for() {
         r"
         local device = jess.gpu.device()
         assert(device.power == 'low', device.power)
+        assert(device.display == false, 'a runtime that may open no window asks no display')
         assert(jess.gpu.device { power = 'low' }.name == device.name)
         local ok, problem = pcall(jess.gpu.device, { power = 'high' })
         assert(not ok and string.find(problem, 'already open on the low-power adapter', 1, true), problem)
@@ -80,12 +81,69 @@ fn the_device_opens_on_the_adapter_asked_for() {
         r"
         local device = jess.gpu.device { power = 'high' }
         assert(device.power == 'high', device.power)
+        assert(device.display == false)
         assert(jess.gpu.device().power == device.power)
         local ok, problem = pcall(jess.gpu.device, { power = 'low' })
         assert(not ok and string.find(problem, 'already open on the high-power adapter', 1, true), problem)
         ",
     )
     .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// A runtime holding `gpu.device` and `gpu.window`, as a script that may open windows does.
+#[cfg(feature = "gpu")]
+fn window_runtime() -> l3i::Runtime {
+    let capabilities = ["gpu.device".to_owned(), "gpu.window".to_owned()];
+    jess::lua::runtime_with_capabilities(jess::lua::Options::default(), &capabilities).unwrap()
+}
+
+/// A device a script that may open windows opens unasked answers to exactly the power it reports,
+/// wherever the display put it: asking for that power gets it, and asking for another is refused,
+/// one that reports none refusing both.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_device_beside_windows_answers_to_the_power_it_reports() {
+    if crate::gpu::gpu("a_device_beside_windows_answers_to_the_power_it_reports").is_none() {
+        return;
+    }
+    let runtime = window_runtime();
+    runtime
+        .exec("local device = jess.gpu.device()\nassert(type(device.display) == 'boolean')")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let unmoved = runtime.exec("assert(jess.gpu.device().display == false)").is_ok();
+    for power in ["low", "high"] {
+        let reports = runtime.exec(&format!("assert(jess.gpu.device().power == '{power}')")).is_ok();
+        let asked = runtime.exec(&format!("jess.gpu.device {{ power = '{power}' }}"));
+        assert_eq!(asked.is_ok(), reports, "{power}: {asked:?}");
+        if !reports && runtime.exec("assert(jess.gpu.device().power == nil)").is_ok() {
+            let problem = asked.unwrap_err().to_string();
+            assert!(problem.contains("the GPU the X server renders on"), "{problem}");
+        }
+    }
+    if unmoved {
+        runtime
+            .exec("assert(jess.gpu.device().power == 'low', 'unmoved, it is the low-power adapter')")
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
+/// A script that may open windows and asks for a power gets that adapter, as one that may not does:
+/// the display decides only for a device asked for none.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_device_asked_for_a_power_beside_windows_opens_on_it() {
+    if crate::gpu::gpu("a_device_asked_for_a_power_beside_windows_opens_on_it").is_none() {
+        return;
+    }
+    window_runtime()
+        .exec(
+            r"
+            local device = jess.gpu.device { power = 'low' }
+            assert(device.power == 'low', device.power)
+            assert(device.display == false)
+            ",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// `jess.gpu.device`'s options are checked before anything opens: a power it doesn't know and a
