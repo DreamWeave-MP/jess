@@ -833,7 +833,16 @@ end
 --- A matrix times one position's row, the workgroup sharing each row: what a decode step does. Its
 --- `lanes` invocations of a row each read their own units, neighbours reading neighbouring ones, and
 --- add what they find among themselves. `group` is the workgroup's place among the part's.
-local function multiplyRows(part: EachPart, layout: EachLayout, frame: Frame, group: ShaderExpr)
+---
+--- With `selected`, only a workgroup it holds for multiplies, and every workgroup still passes the
+--- barriers: they stay outside any branch, which WARP, D3D12's software device, crashes on.
+local function multiplyRows(
+  part: EachPart,
+  layout: EachLayout,
+  frame: Frame,
+  group: ShaderExpr,
+  selected: ShaderExpr?
+)
   local format, rows, columns, total = part.format, part.rows, part.columns, part.total
   local phase, packed, added, subgroup = part.phase, part.packed, part.added, part.subgroup
   local lanes, count, size = layout.lanes, layout.count, layout.size
@@ -846,180 +855,30 @@ local function multiplyRows(part: EachPart, layout: EachLayout, frame: Frame, gr
   local input, weights, index = frame.pass.input, frame.pass[part.weights], frame.index
   local lane, line = index % uint(lanes), index / uint(lanes)
   local first = frame.group.y * uint(quarters)
-  local held: { Held } = {}
-  for number = 0, count - 1 do
-    local row = group * uint(each * count) + uint(number * each) + line
-    -- A row past the last reads the last, and writes nothing: every invocation reaches the
-    -- barriers.
-    local start, parity, odd = aligned(part.word(frame), phase, stride, shader.min(row, uint(rows - 1)))
-    -- The word at a half of the row; where that may be a second half, the two words it straddles.
-    local even = not odd and parity % 2 == 0 and format.halves % 2 == 0
-    local opening = start * uint(2) + uint(parity)
-    local function at(half: ShaderExpr): ShaderExpr
-      local word = shader.shiftRight(half, uint(1))
-      if even then
-        return weights[word]
-      end
-
-      local following = shader.shiftLeft(weights[word + uint(1)], uint(16))
-      local straddled = shader.bitOr(shader.shiftRight(weights[word], uint(16)), following)
-      return shader.select(shader.equal(shader.bitAnd(half, uint(1)), uint(1)), straddled, weights[word])
-    end
-
-    held[number + 1] = {
-      row = row,
-      start = start,
-      parity = parity,
-      odd = odd,
-      at = at,
-      opening = if odd then opening + shader.select(odd, uint(1), uint(0)) else opening,
-      sum = shader.var(0),
-    }
-  end
-
-  local start, parity, odd, sum = held[1].start, held[1].parity, held[1].odd, held[1].sum
-
-  local function addSlices(unit: ShaderExpr, sliced: number)
-    local block, slice = unit / uint(sliced), unit % uint(sliced)
-    local place = block * uint(format.elements // 4)
-    local read: { { formats.Slice } } = {}
-    for number, mine in held do
-      read[number] = formats.slice(format, mine.at, mine.opening + block * uint(format.halves), slice, packed)
-    end
-
-    for number, part in read[1] do
-      local activations: { ShaderExpr } = {}
-      local plain: ShaderExpr? = nil
-      for vector = 1, #part.values do
-        local activation = four(input, columns, first, place + part.place + uint(vector - 1))
-        activations[vector] = activation
-        if part.offset then
-          local whole = shader.dot(activation, shader.vec4(1, 1, 1, 1))
-          plain = if plain then plain + whole else whole
-        end
-      end
-
-      for row, mine in held do
-        local slicePart = read[row][number]
-        local products: ShaderExpr? = nil
-        for vector, values in slicePart.values do
-          local product = shader.dot(activations[vector], values)
-          products = if products then products + product else product
-        end
-
-        local scaled = slicePart.scale * assert(products)
-        local offset = slicePart.offset
-        mine.sum:set(mine.sum.value + (if offset and plain then scaled - offset * plain else scaled))
-      end
-    end
-  end
-
-  local function addBlock(block: ShaderExpr, reading: formats.Reader)
-    local place = block * uint(format.elements // 4)
-    local vectors = 0
-    for _, group in formats.decode(format, reading, packed) do
-      local products: ShaderExpr?, plain: ShaderExpr? = nil, nil
-      for number, values in group.values do
-        local activations = four(input, columns, first, place + uint(vectors + number - 1))
-        local product = shader.dot(activations, values)
-        products = if products then products + product else product
-        if group.offset then
-          local whole = shader.dot(activations, shader.vec4(1, 1, 1, 1))
-          plain = if plain then plain + whole else whole
-        end
-      end
-
-      vectors += #group.values
-      local scaled = assert(group.scale) * assert(products)
-      sum:set(sum.value + (if group.offset and plain then scaled - group.offset * plain else scaled))
-    end
-  end
-
-  local function addUnit(unit: ShaderExpr)
-    if slices then
-      addSlices(unit, slices)
+  local function guarded(body: () -> ())
+    if selected then
+      shader.when(selected, body)
       return
     end
 
-    if not blocked then
-      local width = format.halves * 2
-      local reading = reader(weights, start + unit * uint(width), parity, odd)
-      local function weight(element: number): ShaderExpr
-        if format.whole then
-          return shader.bitcastFloat(reading.word(element * 2))
-        end
-
-        return formats.half(reading.half(element), packed)
-      end
-
-      local values = shader.vec4(weight(0), weight(1), weight(2), weight(3))
-      sum:set(sum.value + shader.dot(four(input, columns, first, unit), values))
-      return
-    end
-
-    local word = start + unit * uint(format.halves * together // 2)
-    for part = 0, together - 1 do
-      local block = if together == 1 then unit else unit * uint(2) + uint(part)
-      addBlock(block, reader(weights, word, parity + part * format.halves, odd))
-    end
-  end
-
-  local rounds = math.ceil(units / lanes)
-  shader.loop(rounds, function(round)
-    local unit = lane + round * uint(lanes)
-    if units % lanes == 0 then
-      addUnit(unit)
-      return
-    end
-
-    shader.when(shader.less(unit, uint(units)), function() addUnit(unit) end)
-  end)
-
-  -- What no unit holds: a block left from the pairs, or elements left from the fours.
-  local leftBlocks = if blocked and not slices then columns // format.elements % together else 0
-  local leftElements = if blocked then 0 else columns % 4
-  if leftBlocks + leftElements > 0 then
-    shader.when(shader.equal(lane, uint(0)), function()
-      if leftBlocks > 0 then
-        local word = start + uint(units * format.halves * together // 2)
-        addBlock(uint(units * together), reader(weights, word, parity, odd))
-        return
-      end
-
-      local width = format.halves * 2
-      local reading = reader(weights, start + uint(units * width), parity, odd)
-      for element = 0, leftElements - 1 do
-        local value = if format.whole
-          then shader.bitcastFloat(reading.word(element * 2))
-          else formats.half(reading.half(element), packed)
-        sum:set(sum.value + value * input[first + uint(units * 4 + element)])
-      end
-    end)
+    body()
   end
 
   -- Each run of `width` lanes, inside a subgroup, adds its sums by shuffling them: every lane of
-  -- it then holds them all.
+  -- it then holds them all. What each run found, a row's in a run of its partials, is shared.
   local width = if subgroup then math.min(lanes, subgroup) else 1
-  local sums: { ShaderExpr } = {}
-  for number, mine in held do
-    sums[number] = mine.sum.value
-  end
-
-  local mask = width // 2
-  while mask >= 1 do
-    for number, sum in sums do
-      sums[number] = sum + shader.subgroupShuffleXor(sum, uint(mask))
-    end
-
-    mask //= 2
+  local partials = lanes // width
+  local rowsHeld: { ShaderExpr } = {}
+  for number = 0, count - 1 do
+    rowsHeld[number + 1] = group * uint(each * count) + uint(number * each) + line
   end
 
   -- The first lane writes each row's sum.
   local function write(sum: (number: number) -> ShaderExpr)
     shader.when(shader.equal(lane, uint(0)), function()
-      for number, mine in held do
-        shader.when(shader.less(mine.row, uint(rows)), function()
-          local place = frame.group.y * uint(total) + part.first(frame) + mine.row
+      for number, row in rowsHeld do
+        shader.when(shader.less(row, uint(rows)), function()
+          local place = frame.group.y * uint(total) + part.first(frame) + row
           local found = sum(number)
           shader.write(frame.pass[part.output], place, if added then found + frame.pass.added[place] else found)
         end)
@@ -1027,25 +886,194 @@ local function multiplyRows(part: EachPart, layout: EachLayout, frame: Frame, gr
     end)
   end
 
-  -- What each run found, a row's in a run of its partials, for each row number in turn.
-  local partials = lanes // width
-  if partials == 1 then
-    write(function(number) return sums[number] end)
-    return
-  end
+  local row, partial = line * uint(partials), lane / uint(width)
+  local shared = if partials > 1 then shader.shared(shader.float, each * partials * count) else nil
+  guarded(function()
+    local held: { Held } = {}
+    for number = 0, count - 1 do
+      local row = rowsHeld[number + 1]
+      -- A row past the last reads the last, and writes nothing: every invocation reaches the
+      -- barriers.
+      local start, parity, odd = aligned(part.word(frame), phase, stride, shader.min(row, uint(rows - 1)))
+      -- The word at a half of the row; where that may be a second half, the two words it straddles.
+      local even = not odd and parity % 2 == 0 and format.halves % 2 == 0
+      local opening = start * uint(2) + uint(parity)
+      local function at(half: ShaderExpr): ShaderExpr
+        local word = shader.shiftRight(half, uint(1))
+        if even then
+          return weights[word]
+        end
 
-  local row, part = line * uint(partials), lane / uint(width)
-  local shared = shader.shared(shader.float, each * partials * count)
-  local function share()
-    for number, sum in sums do
-      shader.write(shared, uint((number - 1) * each * partials) + row + part, sum)
+        local following = shader.shiftLeft(weights[word + uint(1)], uint(16))
+        local straddled = shader.bitOr(shader.shiftRight(weights[word], uint(16)), following)
+        return shader.select(shader.equal(shader.bitAnd(half, uint(1)), uint(1)), straddled, weights[word])
+      end
+
+      held[number + 1] = {
+        row = row,
+        start = start,
+        parity = parity,
+        odd = odd,
+        at = at,
+        opening = if odd then opening + shader.select(odd, uint(1), uint(0)) else opening,
+        sum = shader.var(0),
+      }
     end
-  end
 
-  if width == 1 then
-    share()
-  else
-    shader.when(shader.equal(lane % uint(width), uint(0)), share)
+    local start, parity, odd, sum = held[1].start, held[1].parity, held[1].odd, held[1].sum
+
+    local function addSlices(unit: ShaderExpr, sliced: number)
+      local block, slice = unit / uint(sliced), unit % uint(sliced)
+      local place = block * uint(format.elements // 4)
+      local read: { { formats.Slice } } = {}
+      for number, mine in held do
+        read[number] = formats.slice(format, mine.at, mine.opening + block * uint(format.halves), slice, packed)
+      end
+
+      for number, part in read[1] do
+        local activations: { ShaderExpr } = {}
+        local plain: ShaderExpr? = nil
+        for vector = 1, #part.values do
+          local activation = four(input, columns, first, place + part.place + uint(vector - 1))
+          activations[vector] = activation
+          if part.offset then
+            local whole = shader.dot(activation, shader.vec4(1, 1, 1, 1))
+            plain = if plain then plain + whole else whole
+          end
+        end
+
+        for row, mine in held do
+          local slicePart = read[row][number]
+          local products: ShaderExpr? = nil
+          for vector, values in slicePart.values do
+            local product = shader.dot(activations[vector], values)
+            products = if products then products + product else product
+          end
+
+          local scaled = slicePart.scale * assert(products)
+          local offset = slicePart.offset
+          mine.sum:set(mine.sum.value + (if offset and plain then scaled - offset * plain else scaled))
+        end
+      end
+    end
+
+    local function addBlock(block: ShaderExpr, reading: formats.Reader)
+      local place = block * uint(format.elements // 4)
+      local vectors = 0
+      for _, group in formats.decode(format, reading, packed) do
+        local products: ShaderExpr?, plain: ShaderExpr? = nil, nil
+        for number, values in group.values do
+          local activations = four(input, columns, first, place + uint(vectors + number - 1))
+          local product = shader.dot(activations, values)
+          products = if products then products + product else product
+          if group.offset then
+            local whole = shader.dot(activations, shader.vec4(1, 1, 1, 1))
+            plain = if plain then plain + whole else whole
+          end
+        end
+
+        vectors += #group.values
+        local scaled = assert(group.scale) * assert(products)
+        sum:set(sum.value + (if group.offset and plain then scaled - group.offset * plain else scaled))
+      end
+    end
+
+    local function addUnit(unit: ShaderExpr)
+      if slices then
+        addSlices(unit, slices)
+        return
+      end
+
+      if not blocked then
+        local width = format.halves * 2
+        local reading = reader(weights, start + unit * uint(width), parity, odd)
+        local function weight(element: number): ShaderExpr
+          if format.whole then
+            return shader.bitcastFloat(reading.word(element * 2))
+          end
+
+          return formats.half(reading.half(element), packed)
+        end
+
+        local values = shader.vec4(weight(0), weight(1), weight(2), weight(3))
+        sum:set(sum.value + shader.dot(four(input, columns, first, unit), values))
+        return
+      end
+
+      local word = start + unit * uint(format.halves * together // 2)
+      for part = 0, together - 1 do
+        local block = if together == 1 then unit else unit * uint(2) + uint(part)
+        addBlock(block, reader(weights, word, parity + part * format.halves, odd))
+      end
+    end
+
+    local rounds = math.ceil(units / lanes)
+    shader.loop(rounds, function(round)
+      local unit = lane + round * uint(lanes)
+      if units % lanes == 0 then
+        addUnit(unit)
+        return
+      end
+
+      shader.when(shader.less(unit, uint(units)), function() addUnit(unit) end)
+    end)
+
+    -- What no unit holds: a block left from the pairs, or elements left from the fours.
+    local leftBlocks = if blocked and not slices then columns // format.elements % together else 0
+    local leftElements = if blocked then 0 else columns % 4
+    if leftBlocks + leftElements > 0 then
+      shader.when(shader.equal(lane, uint(0)), function()
+        if leftBlocks > 0 then
+          local word = start + uint(units * format.halves * together // 2)
+          addBlock(uint(units * together), reader(weights, word, parity, odd))
+          return
+        end
+
+        local width = format.halves * 2
+        local reading = reader(weights, start + uint(units * width), parity, odd)
+        for element = 0, leftElements - 1 do
+          local value = if format.whole
+            then shader.bitcastFloat(reading.word(element * 2))
+            else formats.half(reading.half(element), packed)
+          sum:set(sum.value + value * input[first + uint(units * 4 + element)])
+        end
+      end)
+    end
+
+    local sums: { ShaderExpr } = {}
+    for number, mine in held do
+      sums[number] = mine.sum.value
+    end
+
+    local mask = width // 2
+    while mask >= 1 do
+      for number, sum in sums do
+        sums[number] = sum + shader.subgroupShuffleXor(sum, uint(mask))
+      end
+
+      mask //= 2
+    end
+
+    if partials == 1 then
+      write(function(number) return sums[number] end)
+      return
+    end
+
+    local function share()
+      for number, sum in sums do
+        shader.write(assert(shared), uint((number - 1) * each * partials) + row + partial, sum)
+      end
+    end
+
+    if width == 1 then
+      share()
+    else
+      shader.when(shader.equal(lane % uint(width), uint(0)), share)
+    end
+  end)
+
+  if not shared then
+    return
   end
 
   -- A round folds up to `Fold` partials into one, so that few barriers are passed.
@@ -1053,23 +1081,25 @@ local function multiplyRows(part: EachPart, layout: EachLayout, frame: Frame, gr
   while remaining > 1 do
     local kept = remaining // math.min(Fold, remaining)
     shader.barrier()
-    shader.when(shader.less(lane, uint(kept)), function()
-      for number = 0, count - 1 do
-        local place = uint(number * each * partials) + row + lane
-        local folded = shared[place]
-        for other = 1, remaining // kept - 1 do
-          folded += shared[place + uint(other * kept)]
-        end
+    guarded(function()
+      shader.when(shader.less(lane, uint(kept)), function()
+        for number = 0, count - 1 do
+          local place = uint(number * each * partials) + row + lane
+          local folded = shared[place]
+          for other = 1, remaining // kept - 1 do
+            folded += shared[place + uint(other * kept)]
+          end
 
-        shader.write(shared, place, folded)
-      end
+          shader.write(shared, place, folded)
+        end
+      end)
     end)
 
     remaining = kept
   end
 
   shader.barrier()
-  write(function(number) return shared[uint((number - 1) * each * partials) + row] end)
+  guarded(function() write(function(number) return shared[uint((number - 1) * each * partials) + row] end) end)
 end
 
 local function atX(frame: Frame): ShaderExpr return frame.at.x end
@@ -1197,7 +1227,8 @@ function kernels.multiplies(spec: { parts: { Joined }, columns: number, packed: 
       for number, part in made do
         local group = frame.group.x - uint(first)
         local taken = eachGroups(part.rows, layouts[number])
-        shader.when(shader.less(group, uint(taken)), function() multiplyRows(part, layouts[number], frame, group) end)
+        -- A workgroup before the part's wraps past every one of it.
+        multiplyRows(part, layouts[number], frame, group, shader.less(group, uint(taken)))
         first += taken
       end
     end,
