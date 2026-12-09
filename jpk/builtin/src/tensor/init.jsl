@@ -333,7 +333,8 @@ return table.freeze(tensor)
 Tensors on the GPU, and the kernels a transformer is made of, over [`jess.gpu`](@/docs/api/gpu.md)
 and [`jess.shader`](@/docs/api/shader.md) alone. A tensor is a range of a buffer, a shape, and a
 format: none of its elements is ever in Luau. A kernel is a compute program written for one shape,
-and a device's engine makes each one once.
+and a device's engine makes each one once. It runs models forward and only forward: there are no
+gradients and no optimizers, so nothing here trains a model.
 
 Activations are 32-bit floats, a row for each position. Weights are any of these, and packed ones
 are read where they lie, in the layout their file has:
@@ -424,8 +425,8 @@ nothing.
 > and what the tuning functions (`widestHalves`, `flashesHalves`, `multipliesHalves`, `joins`, and
 > the rest) answer change between releases without notice, as the numbers they were measured by
 > do. A kernel refuses a spec it can't run; one it runs may still be slow, round badly, or make
-> NaNs where a graph wouldn't have asked for it. Graphs are the stable surface. If you use these
-> directly, pin the Jess you built against, and debug it yourself.
+> NaNs where a graph wouldn't have asked for it. Graphs change less, but aren't settled either (see
+> below). If you use these directly, pin the Jess you built against, and debug it yourself.
 
 `tensor.kernels` holds them. Each takes a spec and binds buffers by name. One that takes `at`
 has four whole numbers a run can change without a pipeline or a bind group being made.
@@ -517,6 +518,10 @@ has four whole numbers a run can change without a pipeline or a bind group being
 {{ api_symbol(value="@jess/tensor.turns") }}
 
 ## Graphs
+
+> **Unstable, for now.** `Graph`, `Model`, and `GraphOptions` may change shape between releases:
+> what a graph takes in, and how a run counts its rows, aren't settled. Pin the Jess you built
+> against.
 
 {{ api_symbol(value="@jess/tensor.GraphOptions") }}
 
