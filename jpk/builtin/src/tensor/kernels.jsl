@@ -1916,6 +1916,43 @@ function kernels.norm(spec: {
   )
 end
 
+--- One number for each row of `columns`: by `reduce`, `'sum'` its sum, `'mean'` its mean, or `'max'`
+--- its largest, a NaN where it has one and +0 of -0 and +0. A workgroup takes a row.
+function kernels.rows(spec: { columns: number, reduce: string, subgroup: number? }): Kernel
+  local columns, reduce = spec.columns, spec.reduce
+  positive('rows', { columns = columns })
+  if reduce ~= 'sum' and reduce ~= 'mean' and reduce ~= 'max' then
+    error(`@jess/tensor: rows reduces by sum, mean, or max, not {reduce}`)
+  end
+
+  local largest = reduce == 'max'
+  local function combine(left: ShaderExpr, right: ShaderExpr): ShaderExpr
+    return if largest then extreme(left, right, true) else left + right
+  end
+
+  return compute(
+    `rows {columns} {reduce} by {spec.subgroup or 1}`,
+    { Wide },
+    false,
+    { input = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, index, row = frame.pass.input, frame.index, frame.group.y
+      local first = row * uint(columns)
+      -- An invocation with no column of its own holds what changes nothing: 0, or the row's first.
+      local held = shader.var(if largest then input[first] else shader.float(0))
+      strided(columns, index, function(place) held:set(combine(held.value, input[first + place])) end)
+      local result = workgroup(held.value, index, Wide, combine, spec.subgroup)
+      if reduce == 'mean' then
+        result = result / columns
+      end
+
+      shader.when(shader.equal(index, uint(0)), function() shader.write(frame.pass.output, row, result) end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
 --- Each row as probabilities: `columns` of them, or with `causal` the first `at.x` + position + 1
 --- of them, `heads` rows a position, the rest left as they were. A workgroup takes a row.
 function kernels.softmax(spec: { columns: number, heads: number?, causal: boolean?, subgroup: number? }): Kernel

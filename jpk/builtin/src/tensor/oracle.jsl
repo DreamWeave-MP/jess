@@ -216,6 +216,23 @@ function oracle.chain(steps: { { number | string } }, values: { number }): numbe
   return result
 end
 
+--- One number for each row of `columns` of `input`, by `reduce` as `tensor.kernels.rows`: a sum in
+--- the order of its columns.
+function oracle.rows(input: { number }, columns: number, reduce: string): { number }
+  local output: { number } = {}
+  for first = 0, #input - 1, columns do
+    local result = if reduce == 'max' then input[first + 1] else 0
+    for column = 1, columns do
+      local value = input[first + column]
+      result = if reduce == 'max' then extreme(result, value, true) else result + value
+    end
+
+    table.insert(output, if reduce == 'mean' then result / columns else result)
+  end
+
+  return output
+end
+
 --- Each row of `columns` over the root of its mean square, times `weight`.
 function oracle.rmsNorm(input: { number }, columns: number, epsilon: number, weight: { number }): { number }
   local output: { number } = {}

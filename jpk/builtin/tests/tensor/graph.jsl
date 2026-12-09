@@ -687,6 +687,41 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
   end)
 
+  suite.it('reduces each row to its sum, its mean, or its largest', function()
+    local columns, count = 40, 3
+    local graph = engine:graph { batch = 4 }
+    local rows = graph:input('rows', columns)
+    graph:keep(graph:sumRows('sums', rows))
+    graph:keep(graph:meanRows('means', rows))
+    graph:keep(graph:maxRows('largest', rows))
+    local model = graph:compile()
+    local values: { number } = {}
+    for index = 1, columns * count do
+      values[index] = math.random() * 6 - 3
+    end
+
+    values[columns + 7] = 0 / 0
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    model:write('rows', written)
+    model:run(count)
+    local reductions: { [string]: string } = { sums = 'sum', means = 'mean', largest = 'max' }
+    for name, reduce in reductions do
+      local found, expected = model:read(name), oracle.rows(values, columns, reduce)
+      for row, value in expected do
+        local got = buffer.readf32(found, (row - 1) * 4)
+        if value ~= value then
+          expect(got ~= got).toBe(true)
+        else
+          expect(math.abs(got - value) <= (columns + 16) * Unit * 3 * columns).toBe(true)
+        end
+      end
+    end
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')

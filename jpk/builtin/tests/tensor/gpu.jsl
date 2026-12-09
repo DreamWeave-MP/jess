@@ -696,6 +696,30 @@ suite.describe('@jess/tensor on a GPU', function()
         return (columns + 32) * Unit * expected[index]
       end)
     end)
+
+    suite.it(`reduces rows of {columns}`, function()
+      -- The third row has a NaN in its last column, which its largest is.
+      local input = random(columns * 3, 4)
+      input[columns * 3] = 0 / 0
+      -- An odd number of columns folds by shuffling, where the device can.
+      local subgroup = if columns % 2 == 1 then engine.subgroup else nil
+      for _, reduce in { 'sum', 'mean', 'max' } do
+        local output = held(nil, 3)
+        local kernel = tensor.kernels.rows { columns = columns, reduce = reduce, subgroup = subgroup }
+        engine:bind(kernel, { input = held(input), output = output }):run(3)
+        local found, expected = read(output, 3), oracle.rows(input, columns, reduce)
+        expect(found[3] ~= found[3]).toBe(true)
+        if reduce == 'max' then
+          expect({ found[1], found[2] }).toEqual { expected[1], expected[2] }
+          continue
+        end
+
+        -- A sum of `columns` of up to 4 each, a few spacings off at each addition.
+        within(`{reduce} of {columns}`, { found[1], found[2] }, { expected[1], expected[2] }, function()
+          return (columns + 16) * Unit * 4 * columns
+        end)
+      end
+    end)
   end
 
   for _, halves in { false, true } do

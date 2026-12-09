@@ -115,6 +115,10 @@ export type Graph = {
   ) -> Value,
   --- Each row as probabilities, which add up to 1.
   softmax: (self: Graph, name: string, input: Value) -> Value,
+  --- The sum of each row, its mean, or its largest, a NaN where it has one: one column a row.
+  sumRows: (self: Graph, name: string, input: Value) -> Value,
+  meanRows: (self: Graph, name: string, input: Value) -> Value,
+  maxRows: (self: Graph, name: string, input: Value) -> Value,
   --- The answer of each head, over a cache of its own.
   attention: (
     self: Graph,
@@ -552,6 +556,16 @@ local function graph(tools: Tools, options: Options): Graph
     return made(name, input.columns, input.each)
   end
 
+  --- One number for each row of `input`, as `kernels.rows` reduces it.
+  local function reduced(name: string, input: Value, reduce: string): Value
+    begin(name)
+    check(name, input)
+    plan(name, room(input), 1)
+    local kernel = kernels.rows { columns = input.columns, reduce = reduce, subgroup = tools.subgroup }
+    add(name, kernel, input.each, { input = input.name, output = name })
+    return made(name, 1, input.each)
+  end
+
   return {
     lookup = function(_: Graph, name: string, matrix: Weights): Value
       begin(name)
@@ -714,6 +728,9 @@ local function graph(tools: Tools, options: Options): Graph
     layerNorm = function(_: Graph, name: string, input: Value, weight: Weights, bias: Weights, epsilon: number): Value
       return normalize(name, input, weight, epsilon, bias)
     end,
+    sumRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'sum') end,
+    meanRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'mean') end,
+    maxRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'max') end,
     softmax = function(_: Graph, name: string, input: Value): Value
       begin(name)
       check(name, input)
