@@ -254,6 +254,16 @@ fn what_a_workgroup_does_together_is_where_all_of_it_is() {
             site.barrier().unwrap();
             site.end_if().unwrap();
         }),
+        [MatrixProblem::Branched]
+    );
+    // A loop every invocation of the workgroup takes passes its barrier as often.
+    assert_eq!(
+        together(|site, _, _, _, _| {
+            let count = site.uint(3);
+            site.begin_loop(count).unwrap();
+            site.barrier().unwrap();
+            site.end_loop().unwrap();
+        }),
         []
     );
     assert_eq!(
@@ -291,7 +301,7 @@ fn what_a_workgroup_does_together_is_where_all_of_it_is() {
                 .unwrap();
             site.end_if().unwrap();
         }),
-        [MatrixProblem::Local]
+        [MatrixProblem::Branched, MatrixProblem::Local]
     );
     assert_eq!(
         together(|site, own, _, matrix, [_, output]| {
@@ -577,8 +587,8 @@ fn combined_conditions_keep_a_matrix_together_for_naga() {
     let either = site.binary(BinaryOperator::Or, both, below).unwrap();
     let halves = site.halves(256).unwrap();
     let (zero, stride) = (site.uint(0), site.uint(16));
-    site.begin_if(either).unwrap();
     site.barrier().unwrap();
+    site.begin_if(either).unwrap();
     let (left, right) = (site.factor(Side::Left).unwrap(), site.factor(Side::Right).unwrap());
     site.load_factor(left, MatrixMemory::Shared(halves), [zero, stride]).unwrap();
     site.load_factor(right, MatrixMemory::Shared(halves), [zero, stride]).unwrap();

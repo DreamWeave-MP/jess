@@ -2511,6 +2511,9 @@ pub enum MatrixProblem {
     /// A barrier where an invocation may be without the rest of its workgroup, or a matrix without the
     /// rest of its subgroup.
     Alone,
+    /// A barrier in a `shader.when`, even one the whole workgroup decides alike: WARP, D3D12's software
+    /// device, crashes running one.
+    Branched,
     /// A place or a stride the invocations of a subgroup may not agree on.
     Apart,
     /// Under a condition read from a local, which naga takes for one that varies.
@@ -2593,6 +2596,10 @@ impl fmt::Display for MatrixProblem {
                 "a barrier is where some of a workgroup may not be, or a matrix where some of a subgroup may not \
                  be, in a shader.when or shader.loop decided by a value that varies between them, and it takes \
                  them all: move it out",
+            ),
+            MatrixProblem::Branched => formatter.write_str(
+                "a barrier is in a shader.when, which WARP, D3D12's software device, crashes on even where the whole \
+                 workgroup takes it: end the shader.when before the barrier, and decide what follows it again",
             ),
             MatrixProblem::Local => formatter.write_str(
                 "a matrix is in a shader.when or shader.loop decided by a shader.var or a loop's index: decide it by \
@@ -3013,6 +3020,7 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
     let reachable: Vec<bool> = stages.iter().map(|stage| stage & COMPUTE != 0).collect();
     let (uniform, _) = flow::uniform_locals(program, Stage::Compute, &reachable, flow::Among::All);
     let known = |expression: ExpressionId| uniform.get(expression.index()).copied().unwrap_or(false);
+    branched_barriers(&program.bodies[Stage::Compute as usize], true, false, &known, errors);
     // A matrix is its subgroup's: its places need agree only among the subgroup's invocations.
     let (agreed, _) = flow::uniform_locals(program, Stage::Compute, &reachable, flow::Among::Subgroup);
     let within = |expression: ExpressionId| agreed.get(expression.index()).copied().unwrap_or(false);
@@ -3088,6 +3096,42 @@ fn check_together(program: &Program, stages: &[u8], errors: &mut Vec<ValidationE
             origin: origin.clone(),
         });
     });
+}
+
+/// Reports every barrier in a `shader.when` the whole workgroup takes alike; one that only some of
+/// it may reach is [`MatrixProblem::Alone`] already. `agreed` says whether every invocation takes
+/// the path to `block`, and `branched` whether a `shader.when` is on it.
+fn branched_barriers(
+    block: &[Statement],
+    agreed: bool,
+    branched: bool,
+    uniform: &dyn Fn(ExpressionId) -> bool,
+    errors: &mut Vec<ValidationError>,
+) {
+    for statement in block {
+        match statement {
+            Statement::Barrier { origin } if agreed && branched => errors.push(ValidationError {
+                kind: ValidationErrorKind::Matrix {
+                    problem: MatrixProblem::Branched,
+                },
+                origin: origin.clone(),
+            }),
+            Statement::If {
+                condition,
+                accept,
+                reject,
+                ..
+            } => {
+                let agreed = agreed && uniform(*condition);
+                branched_barriers(accept, agreed, true, uniform, errors);
+                branched_barriers(reject, agreed, true, uniform, errors);
+            }
+            Statement::Loop { count, body, .. } => {
+                branched_barriers(body, agreed && uniform(*count), branched, uniform, errors);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn check_outputs(program: &Program, types: &[Option<Type>], varyings_read: &[bool], errors: &mut Vec<ValidationError>) {
