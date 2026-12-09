@@ -10,11 +10,12 @@ local tensor = require '@jess/tensor'
 local test = require '@jess/test'
 local expect = test.expect
 local suite = test.new()
--- A report comes at the end, so a case that never ends is known by the last number said.
-local case = 0
+-- A report comes at the end, so a case that never ends is known by the last number said, and a
+-- slow one by the seconds since the suite began.
+local case, began = 0, os.clock()
 suite.beforeEach(function()
   case += 1
-  print(`case {case}`)
+  print(`case {case} at {string.format('%.1f', os.clock() - began)}s`)
 end)
 
 
