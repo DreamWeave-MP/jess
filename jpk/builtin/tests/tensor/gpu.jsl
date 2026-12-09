@@ -884,6 +884,18 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('takes -0 and +0 for equals, and gives back +0 for both', function()
+    local input = exactly { -0.0, 0, -1, -0.0, 0 }
+    local best = top(input, 5)
+    local bytes = best.buffer:read(best.offset, 5 * 8)
+    for slot, index in { 0, 1, 3, 4, 2 } do
+      expect(buffer.readu32(bytes, (slot - 1) * 8)).toBe(index)
+    end
+
+    expect(buffer.readu32(bytes, 4)).toBe(0)
+    expect(buffer.readf32(bytes, 4 * 8 + 4)).toBe(-1)
+  end)
+
   suite.it('finds NaNs first, infinities in their order, and nothing where there is no more', function()
     local least = -3.4e38
     local kinds = { 0 / 0, math.huge, -math.huge, least }

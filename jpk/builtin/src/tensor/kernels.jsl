@@ -2593,17 +2593,6 @@ function kernels.flashHalves(spec: Attention): Kernel
   )
 end
 
---- Whether (`value`, `index`) comes before (`other`, `beside`): larger, or first of equals.
-local function before(
-  value: ShaderExpr,
-  index: ShaderExpr,
-  other: ShaderExpr,
-  beside: ShaderExpr
-): ShaderExpr
-  local earlier = shader.logicalAnd(shader.equal(value, other), shader.less(index, beside))
-  return shader.logicalOr(shader.greater(value, other), earlier)
-end
-
 local Least = -3.4e38
 local Nowhere = 0xffffffff
 
@@ -2634,50 +2623,66 @@ local function nothing(): ShaderExpr
   return shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
 end
 
---- Sorts the entries `held` shares, an index and the bits of its value each, NaNs first, then the
---- largest, and the first of equals first: a bitonic sort, which compares the same places whatever
---- they hold, so the workgroup takes each step together.
+--- The bits of a float as a key whole numbers order as the floats do: a negative one's bits turned,
+--- another's with the top bit set, -0 as +0, and a NaN past every other.
+local function keyOf(bits: ShaderExpr): ShaderExpr
+  local unnumbered = shader.greater(shader.bitAnd(bits, uint(0x7fffffff)), uint(0x7f800000))
+  local negative = shader.greater(bits, uint(0x80000000))
+  local key = shader.select(negative, shader.bitNot(bits), shader.bitOr(bits, uint(0x80000000)))
+  return shader.select(unnumbered, uint(0xffffffff), key)
+end
+
+--- The bits a key was made of: a NaN's as one NaN, and -0's as +0's.
+local function bitsOf(key: ShaderExpr): ShaderExpr
+  return shader.select(shader.greaterEqual(key, uint(0x80000000)), shader.bitXor(key, uint(0x80000000)), shader.bitNot(key))
+end
+
+--- An entry of an index and the bits of its value as one of an index and its key.
+local function asKey(entry: ShaderExpr): ShaderExpr return shader.vec2u(entry.x, keyOf(entry.y)) end
+
+--- Sorts the entries `held` shares, an index and a key each, the largest key first and the first
+--- of equals first: a bitonic sort, which compares the same places whatever they hold, so the
+--- workgroup takes each step together. Its stages and steps are loops, which keeps the program
+--- small enough for a software device to compile.
 local function sort(held: ShaderExpr, index: ShaderExpr)
   local function ahead(one: ShaderExpr, other: ShaderExpr): ShaderExpr
-    local value, beside = shader.bitcastFloat(one.y), shader.bitcastFloat(other.y)
-    local unnumbered, otherUnnumbered = notNumber(value), notNumber(beside)
-    local alike = shader.select(unnumbered, shader.less(one.x, other.x), before(value, one.x, beside, other.x))
-    return shader.select(shader.notEqual(unnumbered, otherUnnumbered), unnumbered, alike)
+    local earlier = shader.logicalAnd(shader.equal(one.y, other.y), shader.less(one.x, other.x))
+    return shader.logicalOr(shader.greater(one.y, other.y), earlier)
   end
 
-  local size = 2
-  while size <= Sorted do
-    local apart = size // 2
-    while apart >= 1 do
+  -- Runs of `size` go largest first and last by turns, and make one in order at the end: stage
+  -- `stage` has runs of 2^(stage + 1), and its step `step` compares entries 2^(stage - step) apart.
+  shader.loop(math.log(Sorted, 2), function(stage)
+    local size = shader.shiftLeft(uint(2), stage)
+    shader.loop(stage + uint(1), function(step)
+      local shift = stage - step
       shader.barrier()
       for part = 0, Sorted // 2 // Sorting - 1 do
         -- The first of a pair is `apart` of every twice as many, and the second `apart` after.
         local pair = index + uint(part * Sorting)
-        local first = pair / uint(apart) * uint(apart * 2) + pair % uint(apart)
-        local second = first + uint(apart)
+        local apart = shader.shiftLeft(uint(1), shift)
+        local first = shader.shiftLeft(shader.shiftRight(pair, shift), shift + uint(1)) + shader.bitAnd(pair, apart - uint(1))
+        local second = first + apart
         local one, other = shader.var(held[first]).value, shader.var(held[second]).value
-        -- Runs of `size` go largest first and last by turns, and make one in order at the end.
-        local forward = shader.equal(shader.bitAnd(first, uint(size)), uint(0))
+        local forward = shader.equal(shader.bitAnd(first, size), uint(0))
         local swap = shader.select(forward, ahead(other, one), ahead(one, other))
         shader.write(held, first, shader.vec2u(shader.select(swap, other.x, one.x), shader.select(swap, other.y, one.y)))
         shader.write(held, second, shader.vec2u(shader.select(swap, one.x, other.x), shader.select(swap, one.y, other.y)))
       end
-
-      apart //= 2
-    end
-
-    size *= 2
-  end
+    end)
+  end)
 
   shader.barrier()
 end
 
---- Writes the first `count` of what `sort` sorted to `output` from `first`.
+--- Writes the first `count` of what `sort` sorted to `output` from `first`, each an index and the
+--- bits of its value.
 local function best(held: ShaderExpr, index: ShaderExpr, count: number, output: ShaderExpr, first: ShaderExpr)
   for part = 0, math.ceil(count / Sorting) - 1 do
     local slot = index + uint(part * Sorting)
     shader.when(shader.less(slot, uint(count)), function()
-      shader.write(output, first + slot, held[slot])
+      local entry = held[slot]
+      shader.write(output, first + slot, shader.vec2u(entry.x, bitsOf(entry.y)))
     end)
   end
 end
@@ -2704,8 +2709,8 @@ function kernels.topChunks(spec: { total: number, count: number }): Kernel
         local place = first + at
         local value = shader.var(input[shader.min(place, uint(total - 1))]).value
         local kept = shader.logicalAnd(shader.less(place, uint(total)), counted(value))
-        local entry = shader.vec2u(place, shader.bitcastUint(value))
-        local empty = nothing()
+        local entry = shader.vec2u(place, keyOf(shader.bitcastUint(value)))
+        local empty = asKey(nothing())
         shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
       end
 
@@ -2739,8 +2744,8 @@ function kernels.topMerge(spec: { lists: number, count: number }): Kernel
       local held = shader.shared(shader.vec2u, Sorted)
       for part = 0, Sorted // Sorting - 1 do
         local at = index + uint(part * Sorting)
-        local entry = shader.var(found[first + shader.min(at, length - uint(1))]).value
-        local empty = nothing()
+        local entry = asKey(shader.var(found[first + shader.min(at, length - uint(1))]).value)
+        local empty = asKey(nothing())
         local kept = shader.less(at, length)
         shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
       end
