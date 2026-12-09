@@ -2640,49 +2640,73 @@ end
 --- An entry of an index and the bits of its value as one of an index and its key.
 local function asKey(entry: ShaderExpr): ShaderExpr return shader.vec2u(entry.x, keyOf(entry.y)) end
 
---- Sorts the entries `held` shares, an index and a key each, the largest key first and the first
---- of equals first: a bitonic sort, which compares the same places whatever they hold, so the
---- workgroup takes each step together. Its stages and steps are loops, which keeps the program
---- small enough for a software device to compile.
-local function sort(held: ShaderExpr, index: ShaderExpr)
-  local function ahead(one: ShaderExpr, other: ShaderExpr): ShaderExpr
-    local earlier = shader.logicalAnd(shader.equal(one.y, other.y), shader.less(one.x, other.x))
-    return shader.logicalOr(shader.greater(one.y, other.y), earlier)
+--- The least index an empty entry of `ranked` takes: one of the last `Sorted`, each its own, given
+--- back as `Nowhere`. No binding holds that many values, so no value's index is among them.
+local Spare = Nowhere - (Sorted - 1)
+local Unrolled = 4
+
+--- The entry of nothing at `at` of those `ranked` takes, an index and a key.
+local function spare(at: ShaderExpr): ShaderExpr
+  return shader.vec2u(uint(Spare) + at, keyOf(shader.bitcastUint(shader.float(Least))))
+end
+
+--- Whether `one`, an index and a key, comes before `other`: a larger key, or the first index of
+--- equals.
+local function ahead(one: ShaderExpr, other: ShaderExpr): ShaderExpr
+  local earlier = shader.logicalAnd(shader.equal(one.y, other.y), shader.less(one.x, other.x))
+  return shader.logicalOr(shader.greater(one.y, other.y), earlier)
+end
+
+--- Writes the first `count` of the entries `held` shares, an index and a key each, to `output` from
+--- `first`, each an index and the bits of its value: the largest key first, then the first index of
+--- equals. An entry's place is how many come before it. Each invocation holds one entry of each list
+--- of `Sorting`, and counts that among its own list, which puts every list in order; then a search
+--- of each list finds how many there come before it. That is three barriers, none in a loop: a
+--- sorting network's dozens of steps between barriers took a software device most of a minute.
+local function ranked(held: ShaderExpr, index: ShaderExpr, count: number, output: ShaderExpr, first: ShaderExpr)
+  shader.barrier()
+  local mine: { { entry: ShaderExpr, rank: ShaderVar } } = {}
+  for part = 0, Sorted // Sorting - 1 do
+    local at = index + uint(part * Sorting)
+    table.insert(mine, { entry = shader.var(held[at]).value, rank = shader.var(uint(0)) })
   end
 
-  -- Runs of `size` go largest first and last by turns, and make one in order at the end: stage
-  -- `stage` has runs of 2^(stage + 1), and its step `step` compares entries 2^(stage - step) apart.
-  shader.loop(math.log(Sorted, 2), function(stage)
-    local size = shader.shiftLeft(uint(2), stage)
-    shader.loop(stage + uint(1), function(step)
-      local shift = stage - step
-      shader.barrier()
-      for part = 0, Sorted // 2 // Sorting - 1 do
-        -- The first of a pair is `apart` of every twice as many, and the second `apart` after.
-        local pair = index + uint(part * Sorting)
-        local apart = shader.shiftLeft(uint(1), shift)
-        local first = shader.shiftLeft(shader.shiftRight(pair, shift), shift + uint(1)) + shader.bitAnd(pair, apart - uint(1))
-        local second = first + apart
-        local one, other = shader.var(held[first]).value, shader.var(held[second]).value
-        local forward = shader.equal(shader.bitAnd(first, size), uint(0))
-        local swap = shader.select(forward, ahead(other, one), ahead(one, other))
-        shader.write(held, first, shader.vec2u(shader.select(swap, other.x, one.x), shader.select(swap, other.y, one.y)))
-        shader.write(held, second, shader.vec2u(shader.select(swap, one.x, other.x), shader.select(swap, one.y, other.y)))
+  -- Four others an iteration, which a device overlaps.
+  shader.loop(Sorting // Unrolled, function(step)
+    for offset = 0, Unrolled - 1 do
+      for part, own in mine do
+        local other = shader.var(held[step * uint(Unrolled) + uint((part - 1) * Sorting + offset)]).value
+        own.rank:set(own.rank.value + shader.select(ahead(other, own.entry), uint(1), uint(0)))
       end
-    end)
+    end
   end)
 
   shader.barrier()
-end
+  for part, own in mine do
+    shader.write(held, uint((part - 1) * Sorting) + own.rank.value, own.entry)
+  end
 
---- Writes the first `count` of what `sort` sorted to `output` from `first`, each an index and the
---- bits of its value.
-local function best(held: ShaderExpr, index: ShaderExpr, count: number, output: ShaderExpr, first: ShaderExpr)
-  for part = 0, math.ceil(count / Sorting) - 1 do
-    local slot = index + uint(part * Sorting)
-    shader.when(shader.less(slot, uint(count)), function()
-      local entry = held[slot]
-      shader.write(output, first + slot, shader.vec2u(entry.x, bitsOf(entry.y)))
+  shader.barrier()
+  for _, own in mine do
+    local place = shader.var(uint(0))
+    shader.loop(Sorted // Sorting, function(list)
+      -- How many of the list come before: a prefix of it, which halving finds.
+      local start, before = list * uint(Sorting), shader.var(uint(0))
+      local stride = Sorting // 2
+      while stride >= 1 do
+        local probe = shader.var(held[start + before.value + uint(stride - 1)]).value
+        before:set(before.value + shader.select(ahead(probe, own.entry), uint(stride), uint(0)))
+        stride //= 2
+      end
+
+      local last = shader.var(held[start + before.value]).value
+      place:set(place.value + before.value + shader.select(ahead(last, own.entry), uint(1), uint(0)))
+    end)
+
+    local rank, entry = place.value, own.entry
+    local at = shader.select(shader.greaterEqual(entry.x, uint(Spare)), uint(Nowhere), entry.x)
+    shader.when(shader.less(rank, uint(count)), function()
+      shader.write(output, first + rank, shader.vec2u(at, bitsOf(entry.y)))
     end)
   end
 end
@@ -2710,12 +2734,11 @@ function kernels.topChunks(spec: { total: number, count: number }): Kernel
         local value = shader.var(input[shader.min(place, uint(total - 1))]).value
         local kept = shader.logicalAnd(shader.less(place, uint(total)), counted(value))
         local entry = shader.vec2u(place, keyOf(shader.bitcastUint(value)))
-        local empty = asKey(nothing())
+        local empty = spare(at)
         shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
       end
 
-      sort(held, index)
-      best(held, index, count, frame.pass.found, chunk * uint(count))
+      ranked(held, index, count, frame.pass.found, chunk * uint(count))
     end,
     function() return { 1, math.ceil(total / Sorted) } end
   )
@@ -2745,13 +2768,13 @@ function kernels.topMerge(spec: { lists: number, count: number }): Kernel
       for part = 0, Sorted // Sorting - 1 do
         local at = index + uint(part * Sorting)
         local entry = asKey(shader.var(found[first + shader.min(at, length - uint(1))]).value)
-        local empty = asKey(nothing())
-        local kept = shader.less(at, length)
+        local empty = spare(at)
+        -- An entry of nothing from the round before is as empty as one past the end.
+        local kept = shader.logicalAnd(shader.less(at, length), shader.notEqual(entry.x, uint(Nowhere)))
         shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
       end
 
-      sort(held, index)
-      best(held, index, count, frame.pass.best, run * uint(count))
+      ranked(held, index, count, frame.pass.best, run * uint(count))
       -- A buffer is whole vectors, so one for an odd count has an entry to spare.
       local spares = shader.less(uint(runs * count), shader.arrayLength(frame.pass.best))
       local starts = shader.logicalAnd(shader.equal(index, uint(0)), shader.equal(run, uint(0)))
