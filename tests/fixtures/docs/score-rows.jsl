@@ -1,0 +1,53 @@
+--!strict
+local tensor = require '@jess/tensor'
+
+local Features, Hidden, Classes, Batch = 8, 32, 3, 1024
+local device = jess.gpu.device()
+local engine = tensor.engine(device)
+local arena = engine:arena()
+
+-- Random weights stand in for trained ones: their shapes are what matters here.
+local function weights(shape: { number }): tensor.Tensor
+  local made = arena:tensor('f32', shape)
+  local bytes = buffer.create(made.bytes)
+  for offset = 0, made.bytes - 4, 4 do
+    buffer.writef32(bytes, offset, (math.random() - 0.5) / math.sqrt(shape[#shape]))
+  end
+
+  made.buffer:write(made.offset, bytes)
+  return made
+end
+
+local graph = engine:graph { name = 'scorer', batch = Batch }
+local rows = graph:input('rows', Features)
+local hidden = graph:dense('hidden', rows, weights { Hidden, Features }, weights { Hidden }, 'relu')
+local scores = graph:softmax('scores', graph:dense('logits', hidden, weights { Classes, Hidden }))
+graph:keep(scores)
+graph:keep(graph:maxRows('confidence', scores))
+local model = graph:compile()
+
+-- Any number of rows up to the batch, each `Features` floats.
+local count = 700
+local written = buffer.create(count * Features * 4)
+for index = 0, count * Features - 1 do
+  buffer.writef32(written, index * 4, math.random() * 2 - 1)
+end
+
+model:write('rows', written)
+model:run(count)
+local reading = model:readLater 'confidence'
+local confidence = reading:wait()
+local most = 0
+for row = 0, count - 1 do
+  most = math.max(most, buffer.readf32(confidence, row * 4))
+end
+
+local probabilities = model:read 'scores'
+local first: { string } = {}
+for class = 0, Classes - 1 do
+  table.insert(first, string.format('%.3f', buffer.readf32(probabilities, class * 4)))
+end
+
+print(`scored {count} rows`)
+print(`row 1: {table.concat(first, ' ')}`)
+print(`the surest row gives its class {string.format('%.3f', most)}`)
