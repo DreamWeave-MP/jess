@@ -293,6 +293,14 @@ fn a_window_is_checked_before_it_opens() {
         refusal.contains("jess.gpu.window: fullscreen is 'windowed', 'borderless', or 'exclusive', not \"huge\""),
         "{refusal}"
     );
+    let refusal = runtime
+        .exec("jess.gpu.window(jess.gpu.device(), { title = 'jess mode test', maximized = 'yes' })")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("jess.gpu.window: maximized is a boolean, not \"yes\""),
+        "{refusal}"
+    );
 }
 
 /// A tinted, textured triangle drawn from Luau over a cleared target: a render pipeline, a
