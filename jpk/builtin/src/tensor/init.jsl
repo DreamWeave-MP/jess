@@ -18,6 +18,7 @@ export type Model = makeGraph.Model
 export type Value = makeGraph.Value
 export type GraphOptions = makeGraph.Options
 export type Looking = makeGraph.Looking
+export type Recurrent = makeGraph.Recurrent
 
 --- A tensor: `shape` from the slowest dimension to the fastest, `bytes` bytes from `offset`.
 export type Tensor = {
@@ -547,6 +548,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
   of -0 -∞, `abs` only clears the sign; `min` and `max` give a NaN where either is one, and of -0 and
   +0 `min` gives -0 and `max` +0; `clamp` is `min(max(x, least), most)`. `relu` keeps a NaN.
   `tensor.kernels.stepProblem(step, inputs)` says what is wrong with a step, as `chain` refuses it.
+  With `bias`, `chain` adds the vector `bias` to every row of its first input before its steps.
 - `distances` gives the squared distance from each row to each row of `points`, a sum of squared
   differences in column order, without the cancellation of expanding it. `argmin` gives the least of
   each row as `top` does its largest, an index and the bits of its value: any NaN first, then the
@@ -629,6 +631,13 @@ the next write. A graph that looks nothing up runs `model:run(count, position)` 
 rows written, from `position` or 0, and refuses more than were written to any input. A graph
 made with `batch` instead of `positions` and `capacity` holds that many rows, each apart from the
 others: no position, no cache, and no attention, which it refuses.
+
+A graph composes small layers of its own nodes: `graph:dense(name, input, weights, bias, activation)`
+is a `matmul`, its product named `{name} product`, then a chain adding `bias` and applying the step
+`activation`. `graph:gru(name, input, state, weights)` gives the next state of a gated recurrent unit
+from each row of `input` and of `state`, by six `matmul`s and four chains named after it; `weights`
+is a `Recurrent`, laid out as PyTorch's GRU is, with its biases optional. To carry a state from
+one run to the next, keep the result, read it, and write it to the `state` input.
 
 {{ api_symbol(value="@jess/tensor.Model") }}
 

@@ -62,6 +62,22 @@ export type Weights = {
   read shape: { number },
 }
 
+--- The weights of a gated recurrent unit: matrices of as many rows as the state has columns, of the
+--- input's columns and then of the state's, and vectors of the state's columns. `candidateState`
+--- adds `recurrentBias` before the reset gate scales it, as a GRU of PyTorch does.
+export type Recurrent = {
+  update: Weights,
+  reset: Weights,
+  candidate: Weights,
+  updateState: Weights,
+  resetState: Weights,
+  candidateState: Weights,
+  updateBias: Weights?,
+  resetBias: Weights?,
+  candidateBias: Weights?,
+  recurrentBias: Weights?,
+}
+
 export type Window = { first: number, rows: number, range: GpuBufferRange, word: number, phase: number }
 
 export type Tools = {
@@ -132,6 +148,13 @@ export type Graph = {
   flux: (self: Graph, name: string, input: Value) -> Value,
   --- The frequency at the center of each row of a spectrum of samples taken `rate` times a second.
   centroid: (self: Graph, name: string, input: Value, rate: number) -> Value,
+  --- `matmul` by `weights`, the vector `bias` added, then the chain step `activation`: the product
+  --- is named `{name} product`.
+  dense: (self: Graph, name: string, input: Value, weights: Weights, bias: Weights?, activation: string?) -> Value,
+  --- The next state of a gated recurrent unit, from each row of `input` and of `state`: z and r the
+  --- sigmoids of the update and reset gates, n the tanh of the candidate, (1 - z)·n + z·state. The
+  --- values it makes on the way are named after it.
+  gru: (self: Graph, name: string, input: Value, state: Value, weights: Recurrent) -> Value,
   --- The answer of each head, over a cache of its own.
   attention: (
     self: Graph,
@@ -532,6 +555,55 @@ local function graph(tools: Tools, options: Options): Graph
     end
   end
 
+  --- `steps` over `inputs`, with the vector `bias` added to each row first.
+  local function chained(name: string, inputs: { Value }, steps: { kernels.Step }, bias: Weights?): Value
+    begin(name)
+    local first = inputs[1]
+    if not first then
+      fail(name, 'a chain takes at least one input')
+    end
+
+    local bindings: { [string]: Binding } = { output = name }
+    for index, input in inputs do
+      check(name, input)
+      if input.columns ~= first.columns or input.each ~= first.each then
+        fail(name, `{input.name} is {input.columns} a row, and {first.name} {first.columns}`)
+      end
+
+      bindings[`input{index}`] = input.name
+    end
+
+    for _, step in steps do
+      local problem = kernels.stepProblem(step, #inputs)
+      if problem then
+        fail(name, problem)
+      end
+    end
+
+    plan(name, room(first) * first.columns, first.columns)
+    if bias then
+      bindings.bias = vector(name, bias, first.columns)
+    end
+
+    local biased = bias ~= nil
+    local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps, bias = biased }
+    add(name, kernel, first.each, bindings)
+    if first.each and first.columns % 4 == 0 then
+      passes[#passes].halving = function(floats)
+        return kernels.chain {
+          columns = first.columns,
+          inputs = #inputs,
+          steps = steps,
+          bias = biased,
+          halves = true,
+          floats = floats,
+        }
+      end
+    end
+
+    return made(name, first.columns, first.each)
+  end
+
   --- Root mean square normalization, or with a `bias` layer normalization.
   local function normalize(name: string, input: Value, weight: Weights, epsilon: number, bias: Weights?): Value
     begin(name)
@@ -701,44 +773,7 @@ local function graph(tools: Tools, options: Options): Graph
       return made(name, rows, input.each)
     end,
     chain = function(_: Graph, name: string, inputs: { Value }, steps: { kernels.Step }): Value
-      begin(name)
-      local first = inputs[1]
-      if not first then
-        fail(name, 'a chain takes at least one input')
-      end
-
-      local bindings: { [string]: Binding } = { output = name }
-      for index, input in inputs do
-        check(name, input)
-        if input.columns ~= first.columns or input.each ~= first.each then
-          fail(name, `{input.name} is {input.columns} a row, and {first.name} {first.columns}`)
-        end
-
-        bindings[`input{index}`] = input.name
-      end
-
-      for _, step in steps do
-        local problem = kernels.stepProblem(step, #inputs)
-        if problem then
-          fail(name, problem)
-        end
-      end
-
-      plan(name, room(first) * first.columns, first.columns)
-      local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps }
-      add(name, kernel, first.each, bindings)
-      if first.each and first.columns % 4 == 0 then
-        passes[#passes].halving = function(floats)
-          return kernels.chain {
-            columns = first.columns,
-            inputs = #inputs,
-            steps = steps,
-            halves = true,
-            floats = floats,
-          }
-        end
-      end
-      return made(name, first.columns, first.each)
+      return chained(name, inputs, steps)
     end,
     rmsNorm = function(_: Graph, name: string, input: Value, weight: Weights, epsilon: number): Value
       return normalize(name, input, weight, epsilon)
@@ -810,6 +845,43 @@ local function graph(tools: Tools, options: Options): Graph
       local kernel = kernels.centroid { columns = input.columns, rate = rate, subgroup = tools.subgroup }
       add(name, kernel, input.each, { input = input.name, output = name })
       return made(name, 1, input.each)
+    end,
+    dense = function(
+      self: Graph,
+      name: string,
+      input: Value,
+      weights: Weights,
+      bias: Weights?,
+      activation: string?
+    ): Value
+      local steps: { kernels.Step } = if activation then { { activation } } else {}
+      local problem = if activation then kernels.stepProblem(steps[1], 1) else nil
+      if problem then
+        fail(name, problem)
+      end
+
+      return chained(name, { self:matmul(`{name} product`, input, weights) }, steps, bias)
+    end,
+    gru = function(self: Graph, name: string, input: Value, state: Value, weights: Recurrent): Value
+      local function gate(kind: string, matrix: Weights, recurrent: Weights, bias: Weights?): Value
+        local given = self:matmul(`{name} {kind} input`, input, matrix)
+        local sum = self:matmul(`{name} {kind} sum`, state, recurrent, given)
+        return chained(`{name} {kind}`, { sum }, { { 'sigmoid' } }, bias)
+      end
+
+      local update = gate('update', weights.update, weights.updateState, weights.updateBias)
+      local reset = gate('reset', weights.reset, weights.resetState, weights.resetBias)
+      local given = self:matmul(`{name} candidate input`, input, weights.candidate)
+      if weights.candidateBias then
+        given = chained(`{name} candidate biased`, { given }, {}, weights.candidateBias)
+      end
+
+      local recurrent = self:matmul(`{name} candidate state`, state, weights.candidateState)
+      local steps: { kernels.Step } = { { 'mul', 2 }, { 'add', 3 }, { 'tanh' } }
+      local candidate = chained(`{name} candidate`, { recurrent, reset, given }, steps, weights.recurrentBias)
+      -- n + z·(state - n), which is (1 - z)·n + z·state.
+      steps = { { 'sub', 2 }, { 'mul', 3 }, { 'add', 2 } }
+      return chained(name, { state, candidate, update }, steps)
     end,
     softmax = function(_: Graph, name: string, input: Value): Value
       begin(name)

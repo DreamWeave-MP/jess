@@ -855,6 +855,118 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     )
   end)
 
+  suite.it('steps dense layers and a gated recurrent unit over a batch of rows', function()
+    local inputs, hidden, count = 6, 8, 5
+    local function floats(bytes: buffer, length: number): { number }
+      local values = table.create(length, 0)
+      for index = 1, length do
+        values[index] = buffer.readf32(bytes, (index - 1) * 4)
+      end
+
+      return values
+    end
+
+    local function vector(columns: number): (tensor.Tensor, { number })
+      local values: { number } = {}
+      for index = 1, columns do
+        values[index] = math.random() - 0.5
+      end
+
+      local held = device:buffer(math.ceil(columns / 4) * 16, 'storage')
+      local bytes = words(values)
+      held:write(0, bytes)
+      return tensor.view(held, 0, 'f32', { columns }), floats(bytes, columns)
+    end
+
+    -- Each output of `by`, a matrix, times `row`, and `bias`.
+    local function product(by: Matrix, row: { number }, bias: { number }?): { number }
+      local weights = floats(by.bytes, by.rows * by.columns)
+      local output: { number } = {}
+      for out = 1, by.rows do
+        local sum = if bias then bias[out] else 0
+        for column = 1, by.columns do
+          sum += weights[(out - 1) * by.columns + column] * row[column]
+        end
+
+        output[out] = sum
+      end
+
+      return output
+    end
+
+    local function sigmoid(value: number): number return 1 / (1 + math.exp(-value)) end
+    local layer = matrix('f32', hidden, inputs, 1)
+    local gates: { [string]: Matrix }, states: { [string]: Matrix } = {}, {}
+    local biases: { [string]: tensor.Tensor } = {}
+    local plain: { [string]: { number } } = {}
+    for _, kind in { 'update', 'reset', 'candidate' } do
+      gates[kind], states[kind] = matrix('f32', hidden, inputs, 1), matrix('f32', hidden, hidden, 1)
+    end
+
+    for _, kind in { 'layer', 'update', 'reset', 'candidate', 'recurrent' } do
+      biases[kind], plain[kind] = vector(hidden)
+    end
+
+    local graph = engine:graph { name = 'cells', batch = count }
+    local rows, state = graph:input('rows', inputs), graph:input('state', hidden)
+    graph:keep(graph:dense('layer', rows, layer.tensor, biases.layer, 'tanh'))
+    graph:keep(graph:gru('next', rows, state, {
+      update = gates.update.tensor,
+      reset = gates.reset.tensor,
+      candidate = gates.candidate.tensor,
+      updateState = states.update.tensor,
+      resetState = states.reset.tensor,
+      candidateState = states.candidate.tensor,
+      updateBias = biases.update,
+      resetBias = biases.reset,
+      candidateBias = biases.candidate,
+      recurrentBias = biases.recurrent,
+    }))
+
+    local model = graph:compile()
+    local given: { number }, held: { number } = {}, {}
+    for index = 1, count * inputs do
+      given[index] = math.random() * 2 - 1
+    end
+
+    for index = 1, count * hidden do
+      held[index] = math.random() * 2 - 1
+    end
+
+    local givenBytes, heldBytes = words(given), words(held)
+    given = floats(givenBytes, #given)
+    held = floats(heldBytes, #held)
+    model:write('rows', givenBytes)
+    model:write('state', heldBytes)
+    model:run(count)
+    local layered, stepped = floats(model:read 'layer', count * hidden), floats(model:read 'next', count * hidden)
+    for row = 0, count - 1 do
+      local entry: { number }, previous: { number } = {}, {}
+      table.move(given, row * inputs + 1, (row + 1) * inputs, 1, entry)
+      table.move(held, row * hidden + 1, (row + 1) * hidden, 1, previous)
+      local dense = product(layer, entry, plain.layer)
+      local update = product(states.update, previous, product(gates.update, entry, plain.update))
+      local reset = product(states.reset, previous, product(gates.reset, entry, plain.reset))
+      local fed = product(gates.candidate, entry, plain.candidate)
+      local recurrent = product(states.candidate, previous, plain.recurrent)
+      for column = 1, hidden do
+        local kept, forgot = sigmoid(update[column]), sigmoid(reset[column])
+        local candidate = math.tanh(fed[column] + forgot * recurrent[column])
+        local place = row * hidden + column
+        -- Sums of a few terms of under 3, and a tanh or sigmoid the device computes its own way.
+        expect(math.abs(layered[place] - math.tanh(dense[column])) <= 1e-4).toBe(true)
+        expect(math.abs(stepped[place] - ((1 - kept) * candidate + kept * previous[column])) <= 1e-4).toBe(true)
+      end
+    end
+
+    expect(function()
+      local other = engine:graph { name = 'cells', batch = 1 }
+      other:dense('bad', other:input('rows', inputs), layer.tensor, nil, 'add')
+    end).toThrow(
+      'cells\'s bad: its add takes 1 inputs and 0 numbers, not 0 of them'
+    )
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')

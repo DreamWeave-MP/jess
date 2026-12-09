@@ -1678,12 +1678,15 @@ function kernels.stepProblem(step: Step, inputs: number): string?
 end
 
 --- `steps` over every element, in one program: each takes the result so far, which is `input1` at
---- first, and what `kernels.steps` says it takes after its name: inputs by number, then numbers. With `halves`, it writes the result as halves to `halves` too, as `halves` would: only of
---- rows of whole fours. With `floats` false as well, it writes only them.
+--- first, and what `kernels.steps` says it takes after its name: inputs by number, then numbers.
+--- With `bias`, it adds the vector `bias` to every row first. With `halves`, it writes the result as
+--- halves to `halves` too, as `halves` would: only of rows of whole fours. With `floats` false as
+--- well, it writes only them.
 function kernels.chain(spec: {
   columns: number,
   inputs: number,
   steps: { Step },
+  bias: boolean?,
   halves: boolean?,
   floats: boolean?,
 }): Kernel
@@ -1693,9 +1696,14 @@ function kernels.chain(spec: {
   local writes = written('chain', columns, spec)
 
   local count = if vectors then columns // 4 else columns
-  local reads: { [string]: ShaderType }, names: { string } = {}, {}
+  local names: { string } = {}
+  local reads: { [string]: ShaderType } = {}
   for index = 1, spec.inputs do
     reads[`input{index}`] = elementOf(columns)
+  end
+
+  if spec.bias then
+    reads.bias = elementOf(columns)
   end
 
   for _, step in spec.steps do
@@ -1708,7 +1716,7 @@ function kernels.chain(spec: {
   end
 
   return compute(
-    `chain {columns} of {spec.inputs}: {table.concat(names, ' ')}{writing(spec)}`,
+    `chain {columns} of {spec.inputs}{if spec.bias then ' and a bias' else ''}: {table.concat(names, ' ')}{writing(spec)}`,
     { WorkgroupSize },
     false,
     reads,
@@ -1721,6 +1729,10 @@ function kernels.chain(spec: {
         end
 
         local result = input(1)
+        if spec.bias then
+          result += frame.pass.bias[frame.id.x]
+        end
+
         for _, step in spec.steps do
           local name, operand = step[1], step[2]
           if name == 'add' then
