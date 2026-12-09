@@ -143,9 +143,9 @@ function oracle.chain(steps: { { number | string } }, values: { number }): numbe
     local other = if type(operand) == 'number' then values[operand] else 0
     if name == 'add' then
       result += other
-    elseif name == 'subtract' then
+    elseif name == 'sub' then
       result -= other
-    elseif name == 'multiply' then
+    elseif name == 'mul' then
       result *= other
     elseif name == 'scale' then
       result *= operand :: number

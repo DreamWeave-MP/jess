@@ -592,7 +592,7 @@ local function graph(tools: Tools, options: Options): Graph
 
       for _, part in steps do
         local operand = part[2]
-        local takesInput = part[1] == 'add' or part[1] == 'subtract' or part[1] == 'multiply'
+        local takesInput = part[1] == 'add' or part[1] == 'sub' or part[1] == 'mul'
         if takesInput and (type(operand) ~= 'number' or not inputs[operand]) then
           fail(name, `its {part[1]} takes input {operand}, and there are {#inputs}`)
         end

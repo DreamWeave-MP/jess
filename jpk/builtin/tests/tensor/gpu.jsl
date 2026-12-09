@@ -506,9 +506,9 @@ suite.describe('@jess/tensor on a GPU', function()
     suite.it(`chains steps over {columns}`, function()
       local chains: { { { number | string } } } = {
         { { 'add', 2 } },
-        { { 'subtract', 2 }, { 'multiply', 3 }, { 'scale', 0.25 } },
+        { { 'sub', 2 }, { 'mul', 3 }, { 'scale', 0.25 } },
         { { 'relu' } },
-        { { 'silu' }, { 'multiply', 2 } },
+        { { 'silu' }, { 'mul', 2 } },
         { { 'sigmoid' } },
         { { 'tanh' } },
         { { 'gelu' }, { 'add', 3 }, { 'add', 1 } },
@@ -982,6 +982,10 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(function()
       tensor.kernels.chain({ columns = 4, inputs = 1, steps = { { 'spin' } } })
     end).toThrow('no step is called spin')
+
+    expect(function()
+      tensor.kernels.chain({ columns = 4, inputs = 2, steps = { { 'multiply', 2 } } })
+    end).toThrow('no step is called multiply')
 
     expect(function()
       engine:bind(tensor.kernels.store({ columns = 4 }), { input = held { 1, 2, 3, 4 } })

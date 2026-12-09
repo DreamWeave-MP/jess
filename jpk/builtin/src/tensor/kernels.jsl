@@ -1429,8 +1429,8 @@ end
 --- The steps that take another input or a number.
 local Arithmetic: { [string | number]: boolean } = {
   add = true,
-  subtract = true,
-  multiply = true,
+  sub = true,
+  mul = true,
   scale = true,
 }
 
@@ -1463,7 +1463,7 @@ local Activations: { [string | number]: (value: ShaderExpr, vectors: boolean) ->
 }
 
 --- `steps` over every element, in one program: each takes the result so far, which is `input1` at
---- first, and for `add`, `subtract`, and `multiply` another input by number, or for `scale` a
+--- first, and for `add`, `sub`, and `mul` another input by number, or for `scale` a
 --- number. With `halves`, it writes the result as halves to `halves` too, as `halves` would: only of
 --- rows of whole fours. With `floats` false as well, it writes only them.
 function kernels.chain(spec: {
@@ -1511,9 +1511,9 @@ function kernels.chain(spec: {
           local name, operand = step[1], step[2]
           if name == 'add' then
             result += input(operand)
-          elseif name == 'subtract' then
+          elseif name == 'sub' then
             result -= input(operand)
-          elseif name == 'multiply' then
+          elseif name == 'mul' then
             result *= input(operand)
           elseif name == 'scale' then
             result *= operand :: number

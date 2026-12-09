@@ -480,8 +480,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   joins the multiplies a run of one joins where each would be by halves.
   `tensor.kernels.joining(number)` names the `weights` and `output` the `number`th matrix of either
   binds, up to 3.
-- `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'subtract', 2 }`, and
-  `{ 'multiply', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
+- `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'sub', 2 }`, and
+  `{ 'mul', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
   `tanh`, and `gelu` (its `tanh` approximation) nothing.
 - `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it
   takes the row's mean away first, and adds `bias`.

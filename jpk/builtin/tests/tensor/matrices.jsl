@@ -717,7 +717,7 @@ suite.describe('matrices', function()
       state = graph:multiply('attended', seen, held.output, state)
       local inner = graph:norm('hidden norm', state, held.hiddenNorm, 1e-5)
       local gate, up = graph:multiply('gate', inner, held.gate), graph:multiply('up', inner, held.up)
-      local product = graph:chain('hidden', { gate, up }, { { 'silu' }, { 'multiply', 2 } })
+      local product = graph:chain('hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
       graph:keep(graph:multiply('down', product, held.down, state))
       return graph:compile()
     end
