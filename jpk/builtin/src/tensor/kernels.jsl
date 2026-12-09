@@ -16,6 +16,9 @@ export type Kernel = {
   key: string,
   build: () -> ShaderProgram,
   at: boolean,
+  --- What `at` always holds, for a kernel that takes its shape there so that one program serves
+  --- every shape: whoever binds it writes them.
+  fixed: { number }?,
   reads: { string },
   writes: { string },
   workgroups: (positions: number, length: number) -> { number },
@@ -2663,7 +2666,7 @@ end
 --- of `Sorting`, and counts that among its own list, which puts every list in order; then a search
 --- of each list finds how many there come before it. That is three barriers, none in a loop: a
 --- sorting network's dozens of steps between barriers took a software device most of a minute.
-local function ranked(held: ShaderExpr, index: ShaderExpr, count: number, output: ShaderExpr, first: ShaderExpr)
+local function ranked(held: ShaderExpr, index: ShaderExpr, count: ShaderExpr, output: ShaderExpr, first: ShaderExpr)
   shader.barrier()
   local mine: { { entry: ShaderExpr, rank: ShaderVar } } = {}
   for part = 0, Sorted // Sorting - 1 do
@@ -2705,7 +2708,7 @@ local function ranked(held: ShaderExpr, index: ShaderExpr, count: number, output
 
     local rank, entry = place.value, own.entry
     local at = shader.select(shader.greaterEqual(entry.x, uint(Spare)), uint(Nowhere), entry.x)
-    shader.when(shader.less(rank, uint(count)), function()
+    shader.when(shader.less(rank, count), function()
       shader.write(output, first + rank, shader.vec2u(at, bitsOf(entry.y)))
     end)
   end
@@ -2713,57 +2716,63 @@ end
 
 --- The best `count` of each 1024 of `total` values, to be merged: `found` holds `count` a chunk, in
 --- order, and an entry of nothing for each the chunk is short of. A workgroup sorts its chunk in the
---- memory it shares; what doesn't count comes last, as nothing.
+--- memory it shares; what doesn't count comes last, as nothing. `at` holds the total and the count,
+--- so one program finds any number of any.
 function kernels.topChunks(spec: { total: number, count: number }): Kernel
   local total, count = spec.total, spec.count
   positive('topChunks', { total = total, count = count })
   most('topChunks', count)
-  return compute(
-    `topChunks {count} of {total}`,
+  local kernel = compute(
+    'topChunks',
     { Sorting },
-    false,
+    true,
     { input = shader.float },
     { found = shader.vec2u },
     function(frame)
       local input, index, chunk = frame.pass.input, frame.index, frame.group.y
+      local total, count = frame.at.x, frame.at.y
       local first = chunk * uint(Sorted)
       local held = shader.shared(shader.vec2u, Sorted)
       for part = 0, Sorted // Sorting - 1 do
         local at = index + uint(part * Sorting)
         local place = first + at
-        local value = shader.var(input[shader.min(place, uint(total - 1))]).value
-        local kept = shader.logicalAnd(shader.less(place, uint(total)), counted(value))
+        local value = shader.var(input[shader.min(place, total - uint(1))]).value
+        local kept = shader.logicalAnd(shader.less(place, total), counted(value))
         local entry = shader.vec2u(place, keyOf(shader.bitcastUint(value)))
         local empty = spare(at)
         shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
       end
 
-      ranked(held, index, count, frame.pass.found, chunk * uint(count))
+      ranked(held, index, count, frame.pass.found, chunk * count)
     end,
     function() return { 1, math.ceil(total / Sorted) } end
   )
+  kernel.fixed = { total, count }
+  return kernel
 end
 
 --- The best `count` of each run of `lists` lists of `count` in `found`, from `topChunks` or the merge
 --- before, as many as a workgroup sorts at once: `best` holds `count` for each, in order. One run
 --- holds them all where there are as many as `topRounds` says, and then `best` is the largest of
 --- all, an index and the bits of its value each, and an index of 4294967295 where there are fewer.
+--- `at` holds the lists and the count, so one program merges any number of any.
 function kernels.topMerge(spec: { lists: number, count: number }): Kernel
   local lists, count = spec.lists, spec.count
   positive('topMerge', { lists = lists, count = count })
   most('topMerge', count)
-  local each = Sorted // count
-  local runs = math.ceil(lists / each)
-  return compute(
-    `topMerge {count} of {lists}`,
+  local kernel = compute(
+    'topMerge',
     { Sorting },
-    false,
+    true,
     { found = shader.vec2u },
     { best = shader.vec2u },
     function(frame)
       local found, index, run = frame.pass.found, frame.index, frame.group.y
-      local first = run * uint(each * count)
-      local length = shader.min(uint(lists * count) - first, uint(each * count))
+      local lists, count = frame.at.x, frame.at.y
+      local each = uint(Sorted) / count
+      local runs = (lists + each - uint(1)) / each
+      local first = run * each * count
+      local length = shader.min(lists * count - first, each * count)
       local held = shader.shared(shader.vec2u, Sorted)
       for part = 0, Sorted // Sorting - 1 do
         local at = index + uint(part * Sorting)
@@ -2774,16 +2783,18 @@ function kernels.topMerge(spec: { lists: number, count: number }): Kernel
         shader.write(held, at, shader.vec2u(shader.select(kept, entry.x, empty.x), shader.select(kept, entry.y, empty.y)))
       end
 
-      ranked(held, index, count, frame.pass.best, run * uint(count))
+      ranked(held, index, count, frame.pass.best, run * count)
       -- A buffer is whole vectors, so one for an odd count has an entry to spare.
-      local spares = shader.less(uint(runs * count), shader.arrayLength(frame.pass.best))
+      local spares = shader.less(runs * count, shader.arrayLength(frame.pass.best))
       local starts = shader.logicalAnd(shader.equal(index, uint(0)), shader.equal(run, uint(0)))
       shader.when(shader.logicalAnd(starts, spares), function()
-        shader.write(frame.pass.best, uint(runs * count), nothing())
+        shader.write(frame.pass.best, runs * count, nothing())
       end)
     end,
-    function() return { 1, runs } end
+    function() return { 1, math.ceil(lists / (Sorted // count)) } end
   )
+  kernel.fixed = { lists, count }
+  return kernel
 end
 
 --- How many entries `topChunks` writes.

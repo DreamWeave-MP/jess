@@ -276,6 +276,18 @@ local function graph(tools: Tools, options: Options): Graph
     end
   end
 
+  --- A uniform that says the same every run.
+  local function place(word: number, first: number, third: number?, fourth: number?): GpuBuffer
+    local numbers = buffer.create(16)
+    buffer.writeu32(numbers, 0, word)
+    buffer.writeu32(numbers, 4, first)
+    buffer.writeu32(numbers, 8, third or 0)
+    buffer.writeu32(numbers, 12, fourth or 0)
+    local where = device:buffer(16, 'uniform')
+    where:write(0, numbers)
+    return where
+  end
+
   local function add(
     name: string,
     kernel: kernels.Kernel,
@@ -286,6 +298,11 @@ local function graph(tools: Tools, options: Options): Graph
   )
     if #passes >= mostPasses then
       fail(name, `the graph has more than {mostPasses} passes`)
+    end
+
+    local fixed = kernel.fixed
+    if fixed and not at then
+      at = place(fixed[1], fixed[2] or 0, fixed[3], fixed[4])
     end
 
     local cost = 0
@@ -312,18 +329,6 @@ local function graph(tools: Tools, options: Options): Graph
         cost = cost,
       }
     )
-  end
-
-  --- A uniform that says the same every run.
-  local function place(word: number, first: number, third: number?, fourth: number?): GpuBuffer
-    local numbers = buffer.create(16)
-    buffer.writeu32(numbers, 0, word)
-    buffer.writeu32(numbers, 4, first)
-    buffer.writeu32(numbers, 8, third or 0)
-    buffer.writeu32(numbers, 12, fourth or 0)
-    local where = device:buffer(16, 'uniform')
-    where:write(0, numbers)
-    return where
   end
 
   --- The range of a vector of `columns` floats.

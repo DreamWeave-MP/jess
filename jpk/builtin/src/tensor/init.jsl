@@ -245,6 +245,16 @@ function tensor.engine(device: GpuDevice): Engine
       bindings[0] = where
     end
 
+    local fixed = kernel.fixed
+    if where and fixed then
+      local bytes = buffer.create(16)
+      for index, number in fixed do
+        buffer.writeu32(bytes, (index - 1) * 4, number)
+      end
+
+      where:write(0, bytes)
+    end
+
     local group = found.pipeline:bind('pass', bindings)
     local bound: Bound = {
       kernel = kernel,
@@ -449,8 +459,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `gather` | `heads`, `sharing`, `dimensions`, `capacity`, `subgroup` | `spans` | `output` | first position |
 | `flash` | `heads`, `sharing`, `dimensions`, `capacity`, `block`, `halfCache` | `query`, `keys`, `values` | `output` | first position |
 | `flashHalves` | `heads`, `sharing`, `dimensions`, `capacity`, `halfCache` | `query`, `keys`, `values` | `output` | first position |
-| `topChunks` | `total`, `count` | `input` | `found` | |
-| `topMerge` | `lists`, `count` | `found` | `best` | |
+| `topChunks` | `total`, `count` | `input` | `found` | its spec, written on bind |
+| `topMerge` | `lists`, `count` | `found` | `best` | its spec, written on bind |
 
 - `multiply` is a matrix times the row of each position. `packed` is the device's `packedHalves`. With `together` above 1, weights are read once for that
   many positions, and `count` is a buffer that starts with how many positions the run has. A run of
@@ -513,7 +523,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, any
   NaN first, so that a reader of the best knows there is one, then the largest, the first of equals first, and at most 512 of them. -0 and +0 are equals, and either is given back as +0; a NaN is given back as one NaN, whatever its bits were. `tensor.kernels.topCandidates` is how many `found` holds.
   `tensor.kernels.topRounds(total, count)` gives the `lists` of each `topMerge` in turn, each reading
-  what the one before wrote; the last writes the largest of all.
+  what the one before wrote; the last writes the largest of all. Their spec is in `at`, which binding
+  them writes, so one program of each serves every total and count.
 
 {{ api_symbol(value="@jess/tensor.turns") }}
 

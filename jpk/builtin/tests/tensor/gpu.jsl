@@ -884,6 +884,13 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('finds the largest of any total and count by one program of each kernel', function()
+    local chunks = engine:pipeline(tensor.kernels.topChunks { total = 1, count = 1 })
+    expect(engine:pipeline(tensor.kernels.topChunks { total = 4100, count = 512 })).toBe(chunks)
+    local merge = engine:pipeline(tensor.kernels.topMerge { lists = 1, count = 1 })
+    expect(engine:pipeline(tensor.kernels.topMerge { lists = 9, count = 64 })).toBe(merge)
+  end)
+
   suite.it('takes -0 and +0 for equals, and gives back +0 for both', function()
     local input = exactly { -0.0, 0, -1, -0.0, 0 }
     local best = top(input, 5)
