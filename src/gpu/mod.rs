@@ -25,6 +25,7 @@ mod pipeline;
 mod plan;
 mod read;
 mod sampler;
+mod select;
 #[cfg(feature = "window")]
 mod surface;
 mod texture;
@@ -423,12 +424,12 @@ fn presenting(instance: &wgpu::Instance, low: wgpu::Adapter) -> (wgpu::Adapter, 
     let Some(address) = display::x11_render_device() else {
         return (low, Power::Low);
     };
-    if display::at_address(&low.get_info().device_pci_bus_id, &address) {
+    if select::PciAddress::parse(&low.get_info().device_pci_bus_id).as_ref() == Some(&address) {
         return (low, Power::Low);
     }
     block_on(instance.enumerate_adapters(wgpu::Backends::all()))
         .into_iter()
-        .find(|adapter| display::at_address(&adapter.get_info().device_pci_bus_id, &address))
+        .find(|adapter| select::PciAddress::parse(&adapter.get_info().device_pci_bus_id).as_ref() == Some(&address))
         .map_or((low, Power::Low), |adapter| (adapter, Power::High))
 }
 
