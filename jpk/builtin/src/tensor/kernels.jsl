@@ -161,9 +161,11 @@ local function four(place: ShaderExpr, columns: number, first: ShaderExpr, index
   return shader.vec4(place[start], place[start + uint(1)], place[start + uint(2)], place[start + uint(3)])
 end
 
---- Runs `body` over 0 to `count` - 1, without a loop for one.
-local function each(count: number, body: (index: ShaderExpr) -> ())
-  if count == 1 then
+--- Runs `body` over 0 to `count` - 1, without a loop for a count of one known while building.
+local function each(count: number | ShaderExpr, body: (index: ShaderExpr) -> ())
+  if type(count) ~= 'number' then
+    shader.loop(count, body)
+  elseif count == 1 then
     body(uint(0))
   elseif count > 1 then
     shader.loop(count, body)
@@ -580,14 +582,27 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
 
       local right = shader.factor 'right'
       local spoiled = shader.var(uint(0))
-      -- The workgroups of a matrix are those of the one before it, then its own.
-      local function multiply(matrix: HalvesMatrix, opening: number)
+      -- The workgroups of a matrix are those of the one before it, then its own. With `selected`,
+      -- only a workgroup it holds multiplies, and every workgroup still passes the barriers: they
+      -- stay outside every branch, which WARP, D3D12's software device, crashes on.
+      local function multiply(matrix: HalvesMatrix, opening: number, selected: ShaderExpr?)
+        local function guarded(body: () -> ())
+          if selected then
+            shader.when(selected, body)
+            return
+          end
+
+          body()
+        end
+
         local format, total = matrix.format, matrix.total
         local count = columns // format.elements
         local first = (frame.group.x - uint(opening)) * uint(tall)
         -- Where the first matrix's results start among `total` a position.
         local shift = if opening == 0 then frame.at.y else uint(0)
-        each(count, function(block)
+        -- A workgroup another matrix holds goes round its blocks no times, barriers and all.
+        local blocks = if selected then shader.select(selected, uint(count), uint(0)) else count
+        each(blocks, function(block)
           local start, _, odd = aligned(matrix.word(frame.at), 0, format.halves, (first + index) * uint(count) + block)
           for chunk = 0, format.elements // Chunk - 1 do
             -- A chunk decodes only its own groups, so an invocation holds no more of a block at once.
@@ -649,20 +664,22 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
           end
         end)
 
-        for tile = 1, tiles do
-          for part, sum in sums[tile] do
-            if spec.halfSums then
-              continue
-            end
+        guarded(function()
+          for tile = 1, tiles do
+            for part, sum in sums[tile] do
+              if spec.halfSums then
+                continue
+              end
 
-            local skipped = down + uint((part - 1) * Side)
-            shader.when(shader.less(skipped, left), function()
-              local from = position + skipped
-              local row = first + uint((tile - 1) * Side)
-              sum:write(pass[matrix.output], from * uint(total) + shift + row, uint(total))
-            end)
+              local skipped = down + uint((part - 1) * Side)
+              shader.when(shader.less(skipped, left), function()
+                local from = position + skipped
+                local row = first + uint((tile - 1) * Side)
+                sum:write(pass[matrix.output], from * uint(total) + shift + row, uint(total))
+              end)
+            end
           end
-        end
+        end)
 
         -- Sums kept as halves go to the output through the memory the weights were unpacked in: the
         -- identity first, then a few matrices at a time in each subgroup's share of the rest, each
@@ -673,10 +690,12 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
           local share = (tall * Stride - square) // split // square * square
           local batch = share // square
           local region = uint(square) + (if split > 1 then frame.builtin.subgroupId * uint(share) else uint(0))
-          each(math.ceil(square / tall), function(round)
-            local element = round * uint(tall) + index
-            shader.when(shader.less(element, uint(square)), function()
-              weighed:write(element, shader.select(shader.equal(element / uint(Side), element % uint(Side)), 1, 0))
+          guarded(function()
+            each(math.ceil(square / tall), function(round)
+              local element = round * uint(tall) + index
+              shader.when(shader.less(element, uint(square)), function()
+                weighed:write(element, shader.select(shader.equal(element / uint(Side), element % uint(Side)), 1, 0))
+              end)
             end)
           end)
 
@@ -689,27 +708,31 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
           end
 
           shader.barrier()
-          identity:load(weighed, 0, Side)
+          guarded(function() identity:load(weighed, 0, Side) end)
           for opening = 1, #written, batch do
             local closing = math.min(opening + batch - 1, #written)
-            for number = opening, closing do
-              local tile, part = written[number][1], written[number][2]
-              sums[tile][part]:write(weighed, region + uint((number - opening) * square), uint(Side))
-            end
+            guarded(function()
+              for number = opening, closing do
+                local tile, part = written[number][1], written[number][2]
+                sums[tile][part]:write(weighed, region + uint((number - opening) * square), uint(Side))
+              end
+            end)
 
             shader.barrier()
-            for number = opening, closing do
-              local tile, part = written[number][1], written[number][2]
-              local floats = shader.matrix()
-              right:load(weighed, region + uint((number - opening) * square), uint(Side))
-              floats:addProduct(identity, right)
-              local skipped = down + uint((part - 1) * Side)
-              shader.when(shader.less(skipped, left), function()
-                local from = position + skipped
-                local row = first + uint((tile - 1) * Side)
-                floats:write(pass[matrix.output], from * uint(total) + shift + row, uint(total))
-              end)
-            end
+            guarded(function()
+              for number = opening, closing do
+                local tile, part = written[number][1], written[number][2]
+                local floats = shader.matrix()
+                right:load(weighed, region + uint((number - opening) * square), uint(Side))
+                floats:addProduct(identity, right)
+                local skipped = down + uint((part - 1) * Side)
+                shader.when(shader.less(skipped, left), function()
+                  local from = position + skipped
+                  local row = first + uint((tile - 1) * Side)
+                  floats:write(pass[matrix.output], from * uint(total) + shift + row, uint(total))
+                end)
+              end
+            end)
 
             shader.barrier()
           end
@@ -718,11 +741,13 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
         -- Over what the matrices wrote. Halves can't carry a NaN there: a float that is one is written
         -- as any half the driver likes.
         shader.barrier()
-        shader.when(shader.notEqual(spoiled.value, uint(0)), function()
-          each(together, function(number)
-            shader.when(shader.less(number, shader.bitAnd(left + uint(Side - 1), uint(0xfffffff0))), function()
-              local place = (position + number) * uint(total) + shift + first + index
-              shader.write(pass[matrix.output], place, shader.bitcastFloat(spoiled.value))
+        guarded(function()
+          shader.when(shader.notEqual(spoiled.value, uint(0)), function()
+            each(together, function(number)
+              shader.when(shader.less(number, shader.bitAnd(left + uint(Side - 1), uint(0xfffffff0))), function()
+                local place = (position + number) * uint(total) + shift + first + index
+                shader.write(pass[matrix.output], place, shader.bitcastFloat(spoiled.value))
+              end)
             end)
           end)
         end)
@@ -733,10 +758,12 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
 
         -- What the matrices and the NaNs wrote, which only a barrier shows the workgroup.
         shader.barrier()
-        each(together, function(number)
-          shader.when(shader.less(number, left), function()
-            local place = (position + number) * uint(total) + shift + first + index
-            shader.write(pass[matrix.output], place, pass[matrix.output][place] + pass.added[place])
+        guarded(function()
+          each(together, function(number)
+            shader.when(shader.less(number, left), function()
+              local place = (position + number) * uint(total) + shift + first + index
+              shader.write(pass[matrix.output], place, pass[matrix.output][place] + pass.added[place])
+            end)
           end)
         end)
       end
@@ -753,7 +780,7 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
         local group = frame.group.x
         local inside =
           shader.logicalAnd(shader.greaterEqual(group, uint(from)), shader.less(group, uint(from + workgroups)))
-        shader.when(inside, function() multiply(matrix, from) end)
+        multiply(matrix, from, inside)
         opening += workgroups
       end
     end,
@@ -1994,15 +2021,20 @@ function kernels.attend(spec: Attention): Kernel
 
       -- What the block's last position sees, the most any of it does.
       local count = seenBy(opening + uint(block - 1))
-      -- A span past every row the block sees counts for nothing, and `gather` never reads it.
-      shader.when(shader.less(start, count), function()
-        -- Each asker's scores, then probabilities, a run of the span's rows each; and their largest
-        -- and sums, halved in place.
-        local chances, folded = shader.shared(shader.float, entries), shader.shared(shader.float, entries)
-        -- The span's keys, a row a fourth longer than its parts so that rows fall in other banks.
-        local stride = width + 1
-        local tile = shader.shared(shader.vec4, Span * stride)
-        local function everyEntry(body: (entry: ShaderExpr, asker: ShaderExpr, row: ShaderExpr) -> ())
+      -- A span past every row the block sees counts for nothing, and `gather` never reads it: its
+      -- workgroup does nothing between the barriers, which stay outside every branch for WARP.
+      local live = shader.less(start, count)
+      local function guarded(body: () -> ()) shader.when(live, body) end
+
+      -- Each asker's scores, then probabilities, a run of the span's rows each; and their largest
+      -- and sums, halved in place.
+      local chances, folded = shader.shared(shader.float, entries), shader.shared(shader.float, entries)
+      local tops = shader.shared(shader.float, askers)
+      -- The span's keys, a row a fourth longer than its parts so that rows fall in other banks.
+      local stride = width + 1
+      local tile = shader.shared(shader.vec4, Span * stride)
+      local function everyEntry(body: (entry: ShaderExpr, asker: ShaderExpr, row: ShaderExpr) -> ())
+        guarded(function()
           each(math.ceil(entries / size), function(round)
             local entry = round * uint(size) + index
             local function run() body(entry, entry / uint(Span), entry % uint(Span)) end
@@ -2014,27 +2046,29 @@ function kernels.attend(spec: Attention): Kernel
 
             shader.when(shader.less(entry, uint(entries)), run)
           end)
-        end
+        end)
+      end
 
-        --- `combine` over each asker's run in `folded`, which its first then holds.
-        local function fold(combine: (left: ShaderExpr, right: ShaderExpr) -> ShaderExpr)
-          local apart = Span // 2
-          while apart >= 1 do
-            shader.barrier()
-            everyEntry(function(entry, _, row)
-              shader.when(shader.less(row, uint(apart)), function()
-                shader.write(folded, entry, combine(folded[entry], folded[entry + uint(apart)]))
-              end)
-            end)
-
-            apart //= 2
-          end
-
+      --- `combine` over each asker's run in `folded`, which its first then holds.
+      local function fold(combine: (left: ShaderExpr, right: ShaderExpr) -> ShaderExpr)
+        local apart = Span // 2
+        while apart >= 1 do
           shader.barrier()
+          everyEntry(function(entry, _, row)
+            shader.when(shader.less(row, uint(apart)), function()
+              shader.write(folded, entry, combine(folded[entry], folded[entry + uint(apart)]))
+            end)
+          end)
+
+          apart //= 2
         end
 
-        -- Neighbouring invocations read neighbouring parts of a row. A row past what the block sees
-        -- reads the last it sees, and counts for nothing.
+        shader.barrier()
+      end
+
+      -- Neighbouring invocations read neighbouring parts of a row. A row past what the block sees
+      -- reads the last it sees, and counts for nothing.
+      guarded(function()
         each(math.ceil(Span * width / size), function(round)
           local item = round * uint(size) + index
           local function load()
@@ -2050,42 +2084,43 @@ function kernels.attend(spec: Attention): Kernel
 
           shader.when(shader.less(item, uint(Span * width)), load)
         end)
+      end)
 
-        shader.barrier()
-        everyEntry(function(entry, asker, row)
-          local seen, asked = asking(asker)
-          local key = row * uint(stride)
-          local sum = shader.var(0)
-          each(width, function(part)
-            sum:set(sum.value + shader.dot(query[asked * uint(width) + part], tile[key + part]))
-          end)
-
-          local score = shader.select(shader.less(start + row, seen), sum.value * (1 / math.sqrt(dimensions)), Unseen)
-          shader.write(chances, entry, score)
-          shader.write(folded, entry, score)
+      shader.barrier()
+      everyEntry(function(entry, asker, row)
+        local seen, asked = asking(asker)
+        local key = row * uint(stride)
+        local sum = shader.var(0)
+        each(width, function(part)
+          sum:set(sum.value + shader.dot(query[asked * uint(width) + part], tile[key + part]))
         end)
 
-        fold(shader.max)
-        local tops = shader.shared(shader.float, askers)
-        everyEntry(function(entry, asker, row)
-          local seen = asking(asker)
-          local largest = folded[asker * uint(Span)]
-          local chance = shader.select(shader.less(start + row, seen), shader.exp(chances[entry] - largest), 0)
-          shader.write(chances, entry, chance)
-          shader.when(shader.equal(row, uint(0)), function() shader.write(tops, asker, largest) end)
-        end)
+        local score = shader.select(shader.less(start + row, seen), sum.value * (1 / math.sqrt(dimensions)), Unseen)
+        shader.write(chances, entry, score)
+        shader.write(folded, entry, score)
+      end)
 
-        -- Every largest is read before the sums take its place.
-        shader.barrier()
-        everyEntry(function(entry) shader.write(folded, entry, chances[entry]) end)
-        fold(add)
+      fold(shader.max)
+      everyEntry(function(entry, asker, row)
+        local seen = asking(asker)
+        local largest = folded[asker * uint(Span)]
+        local chance = shader.select(shader.less(start + row, seen), shader.exp(chances[entry] - largest), 0)
+        shader.write(chances, entry, chance)
+        shader.when(shader.equal(row, uint(0)), function() shader.write(tops, asker, largest) end)
+      end)
 
-        -- Where an asker's span starts among the spans.
-        local function based(asked: ShaderExpr): ShaderExpr return (asked * uint(spans) + span) * uint(width + 1) end
+      -- Every largest is read before the sums take its place.
+      shader.barrier()
+      everyEntry(function(entry) shader.write(folded, entry, chances[entry]) end)
+      fold(add)
 
-        -- What the span's rows give each asker, its parts taken by neighbouring invocations. A row
-        -- past what the block sees reads the last it sees, and weighs nothing: every read is made at
-        -- once.
+      -- Where an asker's span starts among the spans.
+      local function based(asked: ShaderExpr): ShaderExpr return (asked * uint(spans) + span) * uint(width + 1) end
+
+      -- What the span's rows give each asker, its parts taken by neighbouring invocations. A row
+      -- past what the block sees reads the last it sees, and weighs nothing: every read is made at
+      -- once.
+      guarded(function()
         each(math.ceil(width * askers / size), function(round)
           local output = round * uint(size) + index
           shader.when(shader.less(output, uint(width * askers)), function()
@@ -2102,13 +2137,13 @@ function kernels.attend(spec: Attention): Kernel
             shader.write(frame.pass.spans, based(asked) + part, assert(mixed))
           end)
         end)
+      end)
 
-        -- The first entry of each asker's run writes what the span's largest score and sum were.
-        everyEntry(function(entry, asker, row)
-          shader.when(shader.equal(row, uint(0)), function()
-            local _, asked = asking(asker)
-            shader.write(frame.pass.spans, based(asked) + uint(width), shader.vec4(tops[asker], folded[entry], 0, 0))
-          end)
+      -- The first entry of each asker's run writes what the span's largest score and sum were.
+      everyEntry(function(entry, asker, row)
+        shader.when(shader.equal(row, uint(0)), function()
+          local _, asked = asking(asker)
+          shader.write(frame.pass.spans, based(asked) + uint(width), shader.vec4(tops[asker], folded[entry], 0, 0))
         end)
       end)
     end,
