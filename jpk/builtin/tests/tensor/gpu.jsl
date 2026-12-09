@@ -845,10 +845,27 @@ suite.describe('@jess/tensor on a GPU', function()
   local function top(input: { number }, count: number): tensor.Tensor
     local found = arena:tensor('u32', { tensor.kernels.topCandidates(#input, count) * 2 })
     local shape = { total = #input, count = count }
-    engine:bind(tensor.kernels.topChunks(shape), { input = held(input), found = found }):run(1)
+    -- Diagnostic for the Windows runner, removed once it is read: what each kernel takes to make
+    -- and to run.
+    local function timed(label: string, make: () -> tensor.Bound)
+      local started = os.clock()
+      local bound = make()
+      local made = os.clock()
+      bound:run(1)
+      device:commit()
+      found.buffer:read(found.offset, 8)
+      print(`{label}: made in {string.format('%.2f', made - started)}s, run in {string.format('%.2f', os.clock() - made)}s`)
+    end
+
+    timed(`chunks {#input} {count}`, function()
+      return engine:bind(tensor.kernels.topChunks(shape), { input = held(input), found = found })
+    end)
+
     for _, lists in tensor.kernels.topRounds(#input, count) do
       local merged = arena:tensor('u32', { math.ceil(lists / (1024 // count)) * count * 2 })
-      engine:bind(tensor.kernels.topMerge { lists = lists, count = count }, { found = found, best = merged }):run(1)
+      timed(`merge {lists} {count}`, function()
+        return engine:bind(tensor.kernels.topMerge { lists = lists, count = count }, { found = found, best = merged })
+      end)
       found = merged
     end
 
