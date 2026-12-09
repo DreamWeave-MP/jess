@@ -128,10 +128,10 @@ local function graphOf(given: Network, options: tensor.GraphOptions): tensor.Gra
   for index, layer in given.layers do
     local function name(part: string): string return `layer{index} {part}` end
 
-    local normal = graph:norm(name 'attention norm', state, layer.attentionNorm.tensor, Epsilon)
-    local query = graph:multiply(name 'query', normal, layer.query.tensor)
-    local key = graph:multiply(name 'key', normal, layer.key.tensor)
-    local value = graph:multiply(name 'value', normal, layer.value.tensor)
+    local normal = graph:rmsNorm(name 'attention norm', state, layer.attentionNorm.tensor, Epsilon)
+    local query = graph:matmul(name 'query', normal, layer.query.tensor)
+    local key = graph:matmul(name 'key', normal, layer.key.tensor)
+    local value = graph:matmul(name 'value', normal, layer.value.tensor)
     local seen = graph:attention(name 'attention', query, key, value, {
       heads = Heads,
       sharing = Sharing,
@@ -142,27 +142,27 @@ local function graphOf(given: Network, options: tensor.GraphOptions): tensor.Gra
     -- The first layer adds its residuals as it multiplies, the second in passes of their own.
     local fused = index == 1
     if fused then
-      state = graph:multiply(name 'output', seen, layer.output.tensor, state)
+      state = graph:matmul(name 'output', seen, layer.output.tensor, state)
     else
-      local told = graph:multiply(name 'output', seen, layer.output.tensor)
+      local told = graph:matmul(name 'output', seen, layer.output.tensor)
       state = graph:chain(name 'attention sum', { state, told }, { { 'add', 2 } })
     end
 
-    local inner = graph:norm(name 'hidden norm', state, layer.hiddenNorm.tensor, Epsilon)
-    local gate = graph:multiply(name 'gate', inner, layer.gate.tensor)
-    local up = graph:multiply(name 'up', inner, layer.up.tensor)
+    local inner = graph:rmsNorm(name 'hidden norm', state, layer.hiddenNorm.tensor, Epsilon)
+    local gate = graph:matmul(name 'gate', inner, layer.gate.tensor)
+    local up = graph:matmul(name 'up', inner, layer.up.tensor)
     local hidden = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
     if fused then
-      state = graph:multiply(name 'down', hidden, layer.down.tensor, state)
+      state = graph:matmul(name 'down', hidden, layer.down.tensor, state)
     else
-      local down = graph:multiply(name 'down', hidden, layer.down.tensor)
+      local down = graph:matmul(name 'down', hidden, layer.down.tensor)
       state = graph:chain(name 'hidden sum', { state, down }, { { 'add', 2 } })
     end
   end
 
   local last = graph:last('last', state)
-  local final = graph:norm('norm', last, given.norm.tensor, Epsilon)
-  local logits = graph:multiply('logits', final, given.embedding.tensor)
+  local final = graph:rmsNorm('norm', last, given.norm.tensor, Epsilon)
+  local logits = graph:matmul('logits', final, given.embedding.tensor)
   local best = graph:top('best', logits, 4)
   graph:keep(logits)
   graph:keep(best)
@@ -490,7 +490,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     expect(function()
       local made = graph()
-      made:multiply('gate', made:lookup('embedding', given.embedding.tensor), given.layers[1].down.tensor)
+      made:matmul('gate', made:lookup('embedding', given.embedding.tensor), given.layers[1].down.tensor)
     end).toThrow('bad\'s gate: a matrix of 32×64 can\'t multiply embedding, 32 a row')
 
     expect(function()
@@ -510,7 +510,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     expect(function()
       local made = graph()
-      made:norm('norm', made:lookup('embedding', given.embedding.tensor), given.embedding.tensor, 1e-5)
+      made:rmsNorm('norm', made:lookup('embedding', given.embedding.tensor), given.embedding.tensor, 1e-5)
     end).toThrow('bad\'s norm: takes f32 weights of 32, not f32 of 96×32')
 
     expect(function()
@@ -555,7 +555,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       local made = engine:graph { name = 'chain', positions = Positions, capacity = Capacity, limits = { bytes = bytes } }
       local state = made:lookup('embedding', given.embedding.tensor)
       for index = 1, 16 do
-        state = made:multiply(`step{index}`, state, given.layers[1].query.tensor)
+        state = made:matmul(`step{index}`, state, given.layers[1].query.tensor)
       end
 
       made:keep(state)
@@ -570,8 +570,8 @@ suite.describe('@jess/tensor graphs on a GPU', function()
   local function scorer(first: Matrix, second: Matrix, options: tensor.GraphOptions): tensor.Model
     local graph = engine:graph(options)
     local rows = graph:input('rows', 8)
-    local hidden = graph:chain('hidden', { graph:multiply('inner', rows, first.tensor) }, { { 'relu' } })
-    graph:keep(graph:multiply('scores', hidden, second.tensor))
+    local hidden = graph:chain('hidden', { graph:matmul('inner', rows, first.tensor) }, { { 'relu' } })
+    graph:keep(graph:matmul('scores', hidden, second.tensor))
     return graph:compile()
   end
 
@@ -640,6 +640,51 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     local looking = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() looking:run(1) end).toThrow('small looks up indices, so a run is given them, not a count')
+  end)
+
+  suite.it('normalizes rows, by their root mean square or less their mean, and makes probabilities of them', function()
+    local columns, count = 24, 5
+    local weight, bias = vector(columns), vector(columns)
+    local graph = engine:graph { batch = count }
+    local rows = graph:input('rows', columns)
+    graph:keep(graph:rmsNorm('root', rows, weight.tensor, Epsilon))
+    graph:keep(graph:layerNorm('layer', rows, weight.tensor, bias.tensor, Epsilon))
+    graph:keep(graph:softmax('chances', rows))
+    local model = graph:compile()
+    local values: { number } = {}
+    for index = 1, columns * count do
+      values[index] = math.random() * 6 - 3
+    end
+
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    model:write('rows', written)
+    model:run(count)
+    local chances: { number } = {}
+    for first = 1, columns * count, columns do
+      table.move(oracle.softmax(table.move(values, first, first + columns - 1, 1, {})), 1, columns, first, chances)
+    end
+
+    local expected: { [string]: { number } } = {
+      root = oracle.rmsNorm(values, columns, Epsilon, weight.values),
+      layer = oracle.layerNorm(values, columns, Epsilon, weight.values, bias.values),
+      chances = chances,
+    }
+
+    for name, wanted in expected do
+      local found = model:read(name)
+      for index, value in wanted do
+        -- A row's sums are of `columns` of them, each a few spacings off.
+        local allowed = (columns + 32) * Unit * 4 * (1 + math.abs(value))
+        local got = buffer.readf32(found, (index - 1) * 4)
+        if not (math.abs(got - value) <= allowed) then
+          error(`{name}: element {index} is {got}, not {value} within {allowed}`)
+        end
+      end
+    end
   end)
 
   suite.it('refuses positions past what it has room for', function()
@@ -749,7 +794,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local graph = engine:graph { name = 'small', positions = 2, capacity = 4 }
     local state = graph:lookup('embedding', given.embedding.tensor)
     for number, epsilon in { 0, -1, 0 / 0, 1e-300, 2 } do
-      expect(function() graph:norm(`norm {number}`, state, given.norm.tensor, epsilon) end).toThrow('its epsilon is')
+      expect(function() graph:rmsNorm(`norm {number}`, state, given.norm.tensor, epsilon) end).toThrow('its epsilon is')
     end
 
     for number, base in { 0, -1, 0 / 0, 1e300 } do
@@ -771,7 +816,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       graph:attention('seen', state, state, state, { heads = Heads, dimensions = Dimensions })
     end).toThrow('another node has its name')
     local final = graph:last('final', state)
-    expect(function() graph:multiply('mixed', state, given.layers[1].query.tensor, final) end)
+    expect(function() graph:matmul('mixed', state, given.layers[1].query.tensor, final) end)
       .toThrow("final isn't a value of 32 a row for each row of")
     expect(function() graph:top('best', final, 513) end).toThrow('at most 512')
     expect(function() engine:graph { positions = 1, capacity = 4, slices = 2 ^ 40 } end).toThrow('slices')

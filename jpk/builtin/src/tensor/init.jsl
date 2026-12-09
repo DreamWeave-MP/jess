@@ -551,7 +551,7 @@ beside a node called `<name>`, which a device with matrices may hold as halves u
 forward pass is one submission, and a graph made `timed` gives `model.plans[1]:timings()` naming every kernel. Weights stay the
 buffers they are. Activations are the plan's, and share memory; what `keep` names, and the keys and
 values of each attention, stay from run to run.
-`graph:multiply(name, input, matrix, added)` adds `added` to the product as it writes it: a value of
+`graph:matmul(name, input, matrix, added)` adds `added` to the product as it writes it: a value of
 as many columns as the product, a row for each of `input`'s.
 
 A graph has room for `positions` a run and takes any number up to that, and a run makes nothing once
@@ -614,17 +614,17 @@ local value, scale = random { Width, Width }, random { Width }
 
 local graph = engine:graph { name = 'small', positions = 4, capacity = 64 }
 local state = graph:lookup('embedding', embedding)
-local normal = graph:norm('norm', state, scale, 1e-5)
+local normal = graph:rmsNorm('norm', state, scale, 1e-5)
 local seen = graph:attention(
   'attention',
-  graph:multiply('query', normal, query),
-  graph:multiply('key', normal, key),
-  graph:multiply('value', normal, value),
+  graph:matmul('query', normal, query),
+  graph:matmul('key', normal, key),
+  graph:matmul('value', normal, value),
   { heads = 4, dimensions = 8, base = 10000 }
 )
 
 local sum = graph:chain('sum', { state, seen }, { { 'add', 2 } })
-local logits = graph:multiply('logits', graph:last('last', sum), embedding)
+local logits = graph:matmul('logits', graph:last('last', sum), embedding)
 local best = graph:top('best', logits, 1)
 graph:keep(best)
 

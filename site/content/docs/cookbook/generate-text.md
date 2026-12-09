@@ -93,7 +93,7 @@ end
 local embedding, head = random(Vocabulary, Width), random(Vocabulary, Width)
 local graph = engine:graph { name = 'small', positions = 1, capacity = 64, slices = Slices }
 local state = graph:lookup('embedding', embedding)
-local best = graph:top('best', graph:multiply('logits', graph:last('last', state), head), 1)
+local best = graph:top('best', graph:matmul('logits', graph:last('last', state), head), 1)
 graph:keep(best)
 local model = graph:compile()
 

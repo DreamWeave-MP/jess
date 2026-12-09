@@ -98,18 +98,23 @@ export type Graph = {
   lookup: (self: Graph, name: string, matrix: Weights) -> Value,
   --- Rows of `columns` floats, one a position, that `Model:write` writes.
   input: (self: Graph, name: string, columns: number) -> Value,
-  multiply: (self: Graph, name: string, input: Value, matrix: Weights, added: Value?) -> Value,
+  --- Each row of `input` times `matrix`, plus the row of `added` where it is given.
+  matmul: (self: Graph, name: string, input: Value, matrix: Weights, added: Value?) -> Value,
   --- Input 1 is the first of `inputs`.
   chain: (self: Graph, name: string, inputs: { Value }, steps: { kernels.Step }) -> Value,
-  --- Root mean square normalization, or with a `bias` layer normalization.
-  norm: (
+  --- Each row over the root of its mean square, times `weight`.
+  rmsNorm: (self: Graph, name: string, input: Value, weight: Weights, epsilon: number) -> Value,
+  --- Each row less its mean, over the root of its variance, times `weight`, plus `bias`.
+  layerNorm: (
     self: Graph,
     name: string,
     input: Value,
     weight: Weights,
-    epsilon: number,
-    bias: Weights?
+    bias: Weights,
+    epsilon: number
   ) -> Value,
+  --- Each row as probabilities, which add up to 1.
+  softmax: (self: Graph, name: string, input: Value) -> Value,
   --- The answer of each head, over a cache of its own.
   attention: (
     self: Graph,
@@ -505,6 +510,48 @@ local function graph(tools: Tools, options: Options): Graph
     end
   end
 
+  --- Root mean square normalization, or with a `bias` layer normalization.
+  local function normalize(name: string, input: Value, weight: Weights, epsilon: number, bias: Weights?): Value
+    begin(name)
+    check(name, input)
+    if not (epsilon >= Smallest and epsilon <= 1) then
+      fail(name, `its epsilon is above 0 and at most 1, not {epsilon}`)
+    end
+
+    local bindings: { [string]: Binding } = {
+      input = input.name,
+      weight = vector(name, weight, input.columns),
+      output = name,
+    }
+
+    if bias then
+      bindings.bias = vector(name, bias, input.columns)
+    end
+
+    plan(name, room(input) * input.columns, input.columns)
+    local kernel = kernels.norm {
+      columns = input.columns,
+      epsilon = epsilon,
+      center = bias ~= nil,
+      subgroup = tools.subgroup,
+    }
+    add(name, kernel, input.each, bindings)
+    if input.each and input.columns % 4 == 0 then
+      passes[#passes].halving = function(floats)
+        return kernels.norm {
+          columns = input.columns,
+          epsilon = epsilon,
+          center = bias ~= nil,
+          subgroup = tools.subgroup,
+          halves = true,
+          floats = floats,
+        }
+      end
+    end
+
+    return made(name, input.columns, input.each)
+  end
+
   return {
     lookup = function(_: Graph, name: string, matrix: Weights): Value
       begin(name)
@@ -536,7 +583,7 @@ local function graph(tools: Tools, options: Options): Graph
       inputs[name] = columns
       return made(name, columns, true)
     end,
-    multiply = function(_: Graph, name: string, input: Value, matrix: Weights, added: Value?): Value
+    matmul = function(_: Graph, name: string, input: Value, matrix: Weights, added: Value?): Value
       begin(name)
       check(name, input)
       local rows, columns = shape(name, matrix)
@@ -661,51 +708,21 @@ local function graph(tools: Tools, options: Options): Graph
       end
       return made(name, first.columns, first.each)
     end,
-    norm = function(
-      _: Graph,
-      name: string,
-      input: Value,
-      weight: Weights,
-      epsilon: number,
-      bias: Weights?
-    ): Value
+    rmsNorm = function(_: Graph, name: string, input: Value, weight: Weights, epsilon: number): Value
+      return normalize(name, input, weight, epsilon)
+    end,
+    layerNorm = function(_: Graph, name: string, input: Value, weight: Weights, bias: Weights, epsilon: number): Value
+      return normalize(name, input, weight, epsilon, bias)
+    end,
+    softmax = function(_: Graph, name: string, input: Value): Value
       begin(name)
       check(name, input)
-      if not (epsilon >= Smallest and epsilon <= 1) then
-        fail(name, `its epsilon is above 0 and at most 1, not {epsilon}`)
-      end
-
-      local bindings: { [string]: Binding } = {
-        input = input.name,
-        weight = vector(name, weight, input.columns),
-        output = name,
-      }
-
-      if bias then
-        bindings.bias = vector(name, bias, input.columns)
-      end
-
       plan(name, room(input) * input.columns, input.columns)
-      local kernel = kernels.norm {
-        columns = input.columns,
-        epsilon = epsilon,
-        center = bias ~= nil,
-        subgroup = tools.subgroup,
-      }
-      add(name, kernel, input.each, bindings)
-      if input.each and input.columns % 4 == 0 then
-        passes[#passes].halving = function(floats)
-          return kernels.norm {
-            columns = input.columns,
-            epsilon = epsilon,
-            center = bias ~= nil,
-            subgroup = tools.subgroup,
-            halves = true,
-            floats = floats,
-          }
-        end
-      end
-
+      -- The kernel makes probabilities of what it is given in place, so of a copy of the input.
+      local copy = kernels.chain { columns = input.columns, inputs = 1, steps = {} }
+      add(`{name} copy`, copy, input.each, { input1 = input.name, output = name })
+      local kernel = kernels.softmax { columns = input.columns, subgroup = tools.subgroup }
+      add(name, kernel, input.each, { values = name })
       return made(name, input.columns, input.each)
     end,
     attention = function(

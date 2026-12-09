@@ -593,8 +593,8 @@ suite.describe('matrices', function()
       state = graph:chain('scaled', { state }, { { 'scale', 1 } })
     end
 
-    graph:keep(graph:multiply('left', state, leftTensor))
-    graph:keep(graph:multiply('right', state, rightTensor))
+    graph:keep(graph:matmul('left', state, leftTensor))
+    graph:keep(graph:matmul('right', state, rightTensor))
     return graph:compile(), left, right
   end
 
@@ -706,19 +706,19 @@ suite.describe('matrices', function()
 
       local graph = engine:graph { positions = 64, capacity = 128, halfSums = true, halfCache = halfCache }
       local state = graph:lookup('embedding', held.embedding)
-      local normal = graph:norm('attention norm', state, held.attentionNorm, 1e-5)
+      local normal = graph:rmsNorm('attention norm', state, held.attentionNorm, 1e-5)
       local seen = graph:attention(
         'attention',
-        graph:multiply('query', normal, held.query),
-        graph:multiply('key', normal, held.key),
-        graph:multiply('value', normal, held.value),
+        graph:matmul('query', normal, held.query),
+        graph:matmul('key', normal, held.key),
+        graph:matmul('value', normal, held.value),
         { heads = heads, sharing = sharing, dimensions = dimensions, base = 10000 }
       )
-      state = graph:multiply('attended', seen, held.output, state)
-      local inner = graph:norm('hidden norm', state, held.hiddenNorm, 1e-5)
-      local gate, up = graph:multiply('gate', inner, held.gate), graph:multiply('up', inner, held.up)
+      state = graph:matmul('attended', seen, held.output, state)
+      local inner = graph:rmsNorm('hidden norm', state, held.hiddenNorm, 1e-5)
+      local gate, up = graph:matmul('gate', inner, held.gate), graph:matmul('up', inner, held.up)
       local product = graph:chain('hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
-      graph:keep(graph:multiply('down', product, held.down, state))
+      graph:keep(graph:matmul('down', product, held.down, state))
       return graph:compile()
     end
 
