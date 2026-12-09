@@ -233,6 +233,46 @@ function oracle.rows(input: { number }, columns: number, reduce: string): { numb
   return output
 end
 
+--- The squared distance from each row of `columns` of `input` to each row of `points`, in the order
+--- of the columns.
+function oracle.distances(input: { number }, columns: number, points: { number }): { number }
+  local output: { number } = {}
+  for first = 0, #input - 1, columns do
+    for point = 0, #points - 1, columns do
+      local sum = 0
+      for column = 1, columns do
+        sum += (input[first + column] - points[point + column]) ^ 2
+      end
+
+      table.insert(output, sum)
+    end
+  end
+
+  return output
+end
+
+--- The place from 0 of the least of each row of `columns`, any NaN first, the first of equals.
+function oracle.argmin(input: { number }, columns: number): { number }
+  local output: { number } = {}
+  for first = 0, #input - 1, columns do
+    local best = 0
+    for column = 1, columns - 1 do
+      local value, least = input[first + column + 1], input[first + best + 1]
+      if least ~= least then
+        break
+      end
+
+      if value ~= value or value < least then
+        best = column
+      end
+    end
+
+    table.insert(output, best)
+  end
+
+  return output
+end
+
 --- Each row of `columns` over the root of its mean square, times `weight`.
 function oracle.rmsNorm(input: { number }, columns: number, epsilon: number, weight: { number }): { number }
   local output: { number } = {}

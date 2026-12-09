@@ -500,6 +500,45 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('finds the squared distance from each row to each point', function()
+    local columns, points, rows = 5, 7, 3
+    local input, places = random(rows * columns, 3), random(points * columns, 3)
+    local output = held(nil, rows * points)
+    local kernel = tensor.kernels.distances { columns = columns, points = points }
+    engine:bind(kernel, { input = held(input), points = held(places), output = output }):run(rows)
+    -- Each square is at most 36, so the sum at most 180, a few spacings off at each addition.
+    within('distances', read(output, rows * points), oracle.distances(input, columns, places), function()
+      return (columns + 4) * Unit * 180
+    end)
+  end)
+
+  suite.it('finds the least of each row, a NaN first and the first of equals', function()
+    local nan, infinity = 0 / 0, math.huge
+    local input = {
+      { 3, -1, -1, 2 },
+      { 1, nan, -5, nan },
+      { 0, -0.0, 5, 6 },
+      { -infinity, -infinity, 0, 1 },
+      { 2, 1, 0.5, -infinity },
+    }
+
+    local flat: { number } = {}
+    for _, row in input do
+      table.move(row, 1, 4, #flat + 1, flat)
+    end
+
+    local output = arena:tensor('u32', { #input * 2 })
+    engine:bind(tensor.kernels.argmin { columns = 4 }, { input = held(flat), output = output }):run(#input)
+    local bytes = output.buffer:read(output.offset, #input * 8)
+    for row, place in oracle.argmin(flat, 4) do
+      expect(buffer.readu32(bytes, (row - 1) * 8)).toBe(place)
+      local value, expected = buffer.readf32(bytes, (row - 1) * 8 + 4), input[row][place + 1]
+      expect(if expected ~= expected then value ~= value else value == expected).toBe(true)
+    end
+
+    expect(oracle.argmin(flat, 4)).toEqual { 1, 1, 0, 0, 3 }
+  end)
+
   suite.it('multiplies several matrices by one position in one pass', function()
     local columns = 256
     local input = random(columns, 1)

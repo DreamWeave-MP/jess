@@ -119,6 +119,12 @@ export type Graph = {
   sumRows: (self: Graph, name: string, input: Value) -> Value,
   meanRows: (self: Graph, name: string, input: Value) -> Value,
   maxRows: (self: Graph, name: string, input: Value) -> Value,
+  --- The squared distance from each row to each of the rows of `points`, f32 weights of as many
+  --- columns: one column a point.
+  distance: (self: Graph, name: string, input: Value, points: Weights) -> Value,
+  --- The least of each row: its index and the bits of its value, any NaN first, then the least, the
+  --- first of equals first.
+  argmin: (self: Graph, name: string, input: Value) -> Value,
   --- The answer of each head, over a cache of its own.
   attention: (
     self: Graph,
@@ -372,13 +378,8 @@ local function graph(tools: Tools, options: Options): Graph
     )
   end
 
-  --- The range of a vector of `columns` floats.
-  local function vector(name: string, weights: Weights, columns: number): GpuPlanRange
-    if weights.format ~= 'f32' or #weights.shape ~= 1 or weights.shape[1] ~= columns then
-      local shape = table.concat(weights.shape, '×')
-      fail(name, `takes f32 weights of {columns}, not {weights.format} of {shape}`)
-    end
-
+  --- The range of `weights`, which a pass binds.
+  local function bound(name: string, weights: Weights): GpuPlanRange
     local alignment = device.limits.storageOffsetAlignment
     if weights.offset % alignment ~= 0 then
       fail(name, `its weights start at {weights.offset}, which isn't a multiple of {alignment}`)
@@ -386,6 +387,16 @@ local function graph(tools: Tools, options: Options): Graph
 
     local size = math.min(math.ceil(weights.bytes / 16) * 16, weights.buffer.size - weights.offset)
     return { buffer = weights.buffer, offset = weights.offset, size = size }
+  end
+
+  --- The range of a vector of `columns` floats.
+  local function vector(name: string, weights: Weights, columns: number): GpuPlanRange
+    if weights.format ~= 'f32' or #weights.shape ~= 1 or weights.shape[1] ~= columns then
+      local shape = table.concat(weights.shape, '×')
+      fail(name, `takes f32 weights of {columns}, not {weights.format} of {shape}`)
+    end
+
+    return bound(name, weights)
   end
 
   local function shape(name: string, matrix: Weights): (number, number)
@@ -731,6 +742,26 @@ local function graph(tools: Tools, options: Options): Graph
     sumRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'sum') end,
     meanRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'mean') end,
     maxRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'max') end,
+    distance = function(_: Graph, name: string, input: Value, points: Weights): Value
+      begin(name)
+      check(name, input)
+      local count, columns = shape(name, points)
+      if points.format ~= 'f32' or columns ~= input.columns then
+        fail(name, `takes f32 points of {input.columns}, as {input.name} has, not {points.format} of {columns}`)
+      end
+
+      plan(name, room(input) * count, count)
+      local kernel = kernels.distances { columns = columns, points = count }
+      add(name, kernel, input.each, { input = input.name, points = bound(name, points), output = name })
+      return made(name, count, input.each)
+    end,
+    argmin = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      plan(name, room(input) * 2, 2)
+      add(name, kernels.argmin { columns = input.columns }, input.each, { input = input.name, output = name })
+      return made(name, 2, input.each)
+    end,
     softmax = function(_: Graph, name: string, input: Value): Value
       begin(name)
       check(name, input)

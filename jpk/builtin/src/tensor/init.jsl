@@ -452,6 +452,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `norm` | `columns`, `epsilon`, `center`, `subgroup`, `halves`, `floats` | `input`, `weight`, `bias` | `output`, `halves` | |
 | `softmax` | `columns`, `heads`, `causal`, `subgroup` | | `values` | first position |
 | `rows` | `columns`, `reduce`, `subgroup` | `input` | `output` | |
+| `distances` | `columns`, `points` | `input`, `points` | `output` | |
+| `argmin` | `columns` | `input` | `output` | |
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
 | `subgroups` | | | `places` | |
@@ -502,6 +504,10 @@ has four whole numbers a run can change without a pipeline or a bind group being
   of -0 -∞, `abs` only clears the sign; `min` and `max` give a NaN where either is one, and of -0 and
   +0 `min` gives -0 and `max` +0; `clamp` is `min(max(x, least), most)`. `relu` keeps a NaN.
   `tensor.kernels.stepProblem(step, inputs)` says what is wrong with a step, as `chain` refuses it.
+- `distances` gives the squared distance from each row to each row of `points`, a sum of squared
+  differences in column order, without the cancellation of expanding it. `argmin` gives the least of
+  each row as `top` does its largest, an index and the bits of its value: any NaN first, then the
+  least, the first of equals first.
 - `rows` reduces each row of `columns` to one number: with `reduce` `'sum'` its sum, `'mean'` its
   mean, or `'max'` its largest, a NaN where the row has one.
 - `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it

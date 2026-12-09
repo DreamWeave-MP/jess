@@ -722,6 +722,53 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
   end)
 
+  suite.it('assigns each row to its nearest point, a step of k-means', function()
+    local columns, count, points = 6, 9, 4
+    local places = matrix('f32', points, columns, 8)
+    local graph = engine:graph { name = 'means', batch = count }
+    local rows = graph:input('rows', columns)
+    local apart = graph:distance('apart', rows, places.tensor)
+    graph:keep(apart)
+    graph:keep(graph:argmin('nearest', apart))
+    local model = graph:compile()
+    local values: { number } = {}
+    for index = 1, columns * count do
+      values[index] = math.random() * 4 - 2
+    end
+
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    local centers: { number } = {}
+    for index = 1, points * columns do
+      centers[index] = buffer.readf32(places.bytes, (index - 1) * 4)
+    end
+
+    model:write('rows', written)
+    model:run(count)
+    local distances = oracle.distances(values, columns, centers)
+    local found, nearest = model:read 'apart', model:read 'nearest'
+    for index, value in distances do
+      expect(math.abs(buffer.readf32(found, (index - 1) * 4) - value) <= (columns + 4) * Unit * value).toBe(true)
+    end
+
+    -- The GPU picks from its own distances, which are the reference's within rounding.
+    local gpu: { number } = {}
+    for index in distances do
+      gpu[index] = buffer.readf32(found, (index - 1) * 4)
+    end
+
+    for row, place in oracle.argmin(gpu, points) do
+      expect(buffer.readu32(nearest, (row - 1) * 8)).toBe(place)
+    end
+
+    expect(function() graph:distance('far', rows, matrix('f32', points, columns + 1, 1).tensor) end).toThrow(
+      'means\'s far: takes f32 points of 6, as rows has, not f32 of 7'
+    )
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')

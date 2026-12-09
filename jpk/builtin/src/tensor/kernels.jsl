@@ -3018,4 +3018,67 @@ function kernels.topRounds(total: number, count: number): { number }
   return rounds
 end
 
+--- The squared distance from each row of `columns` to each of `points` rows of `points`, the sum
+--- of each difference's square in the order of the columns: no cancellation, as there would be in
+--- |x|² - 2x·p + |p|². An invocation takes a point of a row.
+function kernels.distances(spec: { columns: number, points: number }): Kernel
+  local columns, count = spec.columns, spec.points
+  positive('distances', { columns = columns, points = count })
+  return compute(
+    `distances {columns} to {count}`,
+    { WorkgroupSize },
+    false,
+    { input = shader.float, points = shader.float },
+    { output = shader.float },
+    function(frame)
+      local point, row = frame.id.x, frame.id.y
+      shader.when(shader.less(point, uint(count)), function()
+        local input, points = frame.pass.input, frame.pass.points
+        local sum = shader.var(shader.float(0))
+        shader.loop(columns, function(column)
+          local apart = input[row * uint(columns) + column] - points[point * uint(columns) + column]
+          sum:set(sum.value + apart * apart)
+        end)
+
+        shader.write(frame.pass.output, row * uint(count) + point, sum.value)
+      end)
+    end,
+    function(positions) return { groups(count), positions } end
+  )
+end
+
+--- The least of each row of `columns`: its index and the bits of its value, any NaN first, then the
+--- least, the first of equals first. A workgroup of one takes a row, in the order of its columns.
+function kernels.argmin(spec: { columns: number }): Kernel
+  local columns = spec.columns
+  positive('argmin', { columns = columns })
+  return compute(
+    `argmin {columns}`,
+    { 1 },
+    false,
+    { input = shader.float },
+    { output = shader.vec2u },
+    function(frame)
+      local row, input = frame.group.y, frame.pass.input
+      -- A key whole numbers order as the floats do, with a NaN before every other.
+      local function key(value: ShaderExpr): ShaderExpr
+        local bits = shader.bitcastUint(value)
+        return shader.select(notNumber(value), uint(0), keyOf(bits))
+      end
+
+      local first = row * uint(columns)
+      local best, least = shader.var(uint(0)), shader.var(key(input[first]))
+      shader.loop(columns, function(column)
+        local found = shader.var(key(input[first + column])).value
+        local lower = shader.less(found, least.value)
+        best:set(shader.select(lower, column, best.value))
+        least:set(shader.select(lower, found, least.value))
+      end)
+
+      shader.write(frame.pass.output, row, shader.vec2u(best.value, shader.bitcastUint(input[first + best.value])))
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
 return table.freeze(kernels)
