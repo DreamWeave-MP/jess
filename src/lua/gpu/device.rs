@@ -38,18 +38,19 @@ pub struct SharedDevice(Mutex<Option<Arc<Gpu>>>);
 
 impl SharedDevice {
     /// The domain's device, opened now if no generation has opened it yet: on the adapter `power`
-    /// prefers, or the one [`Gpu::headless`] chooses without one. Once it is open, whichever
-    /// adapter it is on is the one every generation gets.
+    /// prefers, or without one as [`Gpu::for_windows`] does for a generation that may open
+    /// `windows` and [`Gpu::headless`] for one that may not. Once it is open, whichever adapter it
+    /// is on is the one every generation gets.
     ///
     /// # Errors
     ///
     /// As [`Gpu::headless`].
-    pub fn device(&self, power: Option<Power>) -> Result<Arc<Gpu>, crate::gpu::GpuError> {
+    pub fn device(&self, power: Option<Power>, windows: bool) -> Result<Arc<Gpu>, crate::gpu::GpuError> {
         let mut shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gpu) = &*shared {
             return Ok(Arc::clone(gpu));
         }
-        let gpu = Arc::new(power.map_or_else(Gpu::headless, Gpu::headless_with)?);
+        let gpu = Arc::new(open(power, windows)?);
         *shared = Some(Arc::clone(&gpu));
         drop(shared);
         Ok(gpu)
@@ -67,20 +68,17 @@ impl SharedDevice {
 pub struct Opened(Rc<RefCell<Option<LuaGpuDevice>>>);
 
 impl Opened {
-    /// The runtime's device, opened on the first call on the adapter `power` prefers (the one
-    /// [`Gpu::headless`] chooses without one): the domain's, under a domain that shares one, and
-    /// the runtime's own otherwise. Its draw sets are the runtime's either way. Asking an open device for another
-    /// adapter than it was opened on is an error, not a quiet second best.
-    pub fn device(&self, power: Option<Power>) -> l3i::Result<Owned<LuaGpuDevice>> {
+    /// The runtime's device, opened on the first call on the adapter `power` prefers, or without
+    /// one where [`open`] says: the domain's, under a domain that shares one, and the runtime's own
+    /// otherwise. Its draw sets are the runtime's either way. Asking an open device for another
+    /// adapter than it answers to is an error, not a quiet second best.
+    pub fn device(&self, power: Option<Power>, windows: bool) -> l3i::Result<Owned<LuaGpuDevice>> {
         let mut opened = self.0.borrow_mut();
         if let Some(device) = &*opened {
             return same(device.gpu.info(), power).map(|()| Owned(device.clone()));
         }
         let gpu = crate::runtime::service::<SharedDevice>()
-            .map_or_else(
-                || power.map_or_else(Gpu::headless, Gpu::headless_with).map(Arc::new),
-                |shared| shared.device(power),
-            )
+            .map_or_else(|| open(power, windows).map(Arc::new), |shared| shared.device(power, windows))
             .map_err(|problem| error(format!("jess.gpu.device: {problem}")))?;
         // A domain's device may have been opened by an earlier generation, on another adapter.
         same(gpu.info(), power)?;
@@ -90,6 +88,17 @@ impl Opened {
         };
         *opened = Some(device.clone());
         Ok(Owned(device))
+    }
+}
+
+/// A new device: on the adapter `power` prefers where a script asks for one, exactly as on any
+/// other; else, for a script that may open `windows`, where they can be presented
+/// ([`Gpu::for_windows`]); else the low-power one, without asking any display ([`Gpu::headless`]).
+fn open(power: Option<Power>, windows: bool) -> Result<Gpu, crate::gpu::GpuError> {
+    match power {
+        Some(power) => Gpu::headless_with(power),
+        None if windows => Gpu::for_windows(),
+        None => Gpu::headless(),
     }
 }
 
@@ -182,6 +191,9 @@ pub fn describe(d: &mut ExtensionDescriptor) {
         .untyped();
     device
         .getter("power", |this: &LuaGpuDevice| this.gpu.info().power.map(Power::name))
+        .untyped();
+    device
+        .getter("display", |this: &LuaGpuDevice| this.gpu.info().display)
         .untyped();
     device.getter("limits", limits).untyped();
     device
