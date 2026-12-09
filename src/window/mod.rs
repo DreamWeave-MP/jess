@@ -2243,7 +2243,7 @@ mod tests {
             eprintln!("SKIPPED a_lost_surface_is_made_again_on_its_window: set JESS_WINDOW_TESTS on a desktop");
             return;
         }
-        let gpu = Arc::new(Gpu::headless().expect("a device"));
+        let gpu = Arc::new(Gpu::for_windows().expect("a device"));
         let window = open(&gpu, &WindowDesc::default()).expect("a window");
         let state = window.state.borrow();
         let mut screen = state.shared.screen();
