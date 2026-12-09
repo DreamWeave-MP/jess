@@ -135,7 +135,34 @@ function oracle.lookup(
   return output
 end
 
---- One element of a chain of `steps`, over the elements of its inputs. The activations' formulas.
+--- Whether `value` is -0, or another negative.
+local function negative(value: number): boolean return value < 0 or 1 / value < 0 end
+
+--- The lesser of two numbers, or with `greater` the greater: the first NaN if either is one, and
+--- of two zeros -0 for the lesser and +0 for the greater.
+local function extreme(one: number, other: number, greater: boolean): number
+  if one ~= one then
+    return one
+  end
+
+  if other ~= other then
+    return other
+  end
+
+  if one == other then
+    if one ~= 0 then
+      return one
+    end
+
+    local signed = if greater then negative(one) and negative(other) else negative(one) or negative(other)
+    return if signed then -0.0 else 0
+  end
+
+  return if (one > other) == greater then one else other
+end
+
+--- One element of a chain of `steps`, over the elements of its inputs. The activations' formulas,
+--- and IEEE 754 at every zero, infinity and NaN.
 function oracle.chain(steps: { { number | string } }, values: { number }): number
   local result = values[1]
   for _, step in steps do
@@ -160,6 +187,27 @@ function oracle.chain(steps: { { number | string } }, values: { number }): numbe
     elseif name == 'gelu' then
       -- The tanh form, 0.5x(1 + tanh(√(2/π)(x + 0.044715x³))).
       result *= 0.5 * (1 + math.tanh(math.sqrt(2 / math.pi) * (result + 0.044715 * result ^ 3)))
+    elseif name == 'div' then
+      result /= other
+    elseif name == 'min' or name == 'max' then
+      result = extreme(result, other, name == 'max')
+    elseif name == 'clamp' then
+      result = extreme(extreme(result, operand :: number, true), step[3] :: number, false)
+    elseif name == 'where' then
+      -- A condition above 0 keeps the result; NaN, either zero and a negative take the other.
+      if not (other > 0) then
+        result = values[step[3] :: number]
+      end
+    elseif name == 'exp' then
+      result = math.exp(result)
+    elseif name == 'log' then
+      result = if result == 0 then -math.huge elseif negative(result) then 0 / 0 else math.log(result)
+    elseif name == 'abs' then
+      result = math.abs(result)
+    elseif name == 'sqrt' then
+      result = if result == 0 then result elseif negative(result) then 0 / 0 else math.sqrt(result)
+    elseif name == 'rsqrt' then
+      result = if result == 0 then 1 / result elseif negative(result) then 0 / 0 else 1 / math.sqrt(result)
     else
       error(`@jess/tensor: no step is called {name}`)
     end

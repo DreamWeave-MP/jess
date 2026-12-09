@@ -437,6 +437,69 @@ suite.describe('@jess/tensor on a GPU', function()
     expect({ found[2], found[3], found[4] }).toEqual({ 0, 3, 0 })
   end)
 
+  suite.it('takes zeros, infinities and NaNs as IEEE 754 does, at each step of every pair', function()
+    local specials = exactly { 0, -0.0, math.huge, -math.huge, 0 / 0, -2, 2, 0.25, 1e-3, 5e3, -7.5 }
+    local lefts: { number }, rights: { number }, others: { number } = {}, {}, {}
+    for _, left in specials do
+      for _, right in specials do
+        table.insert(lefts, left)
+        table.insert(rights, right)
+        table.insert(others, 7)
+      end
+    end
+
+    -- A zero is its sign too, and an infinity exact; any other result is as close as WGSL's
+    -- exponential, the loosest of them, promises: 3 + 2|x| of its spacings.
+    local function close(found: number, expected: number, given: number): boolean
+      if expected ~= expected then
+        return found ~= found
+      end
+
+      if expected == 0 then
+        return found == 0 and 1 / found == 1 / expected
+      end
+
+      if math.abs(expected) == math.huge then
+        return found == expected
+      end
+
+      -- A step that took no notice of a NaN or an infinity given it is held to the spacings of others.
+      local spread = if math.abs(given) < math.huge then math.abs(given) else 0
+      return math.abs(found - expected) <= math.abs(expected) * Unit * (4 + 2 * spread) + 2 ^ -21
+    end
+
+    local steps: { { number | string } } = {
+      { 'div', 2 },
+      { 'min', 2 },
+      { 'max', 2 },
+      { 'exp' },
+      { 'log' },
+      { 'abs' },
+      { 'sqrt' },
+      { 'rsqrt' },
+      { 'clamp', -1, 3 },
+      { 'where', 2, 3 },
+    }
+
+    -- One element short of whole fours, and whole fours, which a program takes as vectors.
+    for _, columns in { #lefts, #lefts - 1 } do
+      for _, step in steps do
+        local kernel = tensor.kernels.chain({ columns = columns, inputs = 3, steps = { step } })
+        local output = held(nil, columns)
+        local bindings = { input1 = held(lefts), input2 = held(rights), input3 = held(others), output = output }
+        engine:bind(kernel, bindings):run(1)
+        local found = read(output, columns)
+        for index = 1, columns do
+          local given = { lefts[index], rights[index], others[index] }
+          local expected = oracle.chain({ step }, given)
+          if not close(found[index], expected, given[1]) then
+            error(`{step[1]} of {given[1]} and {given[2]} is {found[index]}, not {expected}`)
+          end
+        end
+      end
+    end
+  end)
+
   suite.it('multiplies several matrices by one position in one pass', function()
     local columns = 256
     local input = random(columns, 1)
@@ -513,6 +576,10 @@ suite.describe('@jess/tensor on a GPU', function()
         { { 'sigmoid' } },
         { { 'tanh' } },
         { { 'gelu' }, { 'add', 3 }, { 'add', 1 } },
+        { { 'min', 2 }, { 'max', 3 }, { 'clamp', -1, 1.5 } },
+        { { 'where', 2, 3 }, { 'abs' } },
+        { { 'abs' }, { 'sqrt' }, { 'exp' }, { 'log' } },
+        { { 'scale', 0.25 }, { 'exp' }, { 'rsqrt' }, { 'mul', 2 } },
       }
 
       local inputs = { random(columns * 2, 6), random(columns * 2, 2), random(columns * 2, 2) }
@@ -1006,6 +1073,19 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(function()
       tensor.kernels.chain({ columns = 4, inputs = 2, steps = { { 'multiply', 2 } } })
     end).toThrow('no step is called multiply')
+
+    for _, case in {
+      { { 'where', 2 }, 'its where takes 2 inputs and 0 numbers, not 1 of them' },
+      { { 'clamp', 1 }, 'its clamp takes 0 inputs and 2 numbers, not 1 of them' },
+      { { 'abs', 1 }, 'its abs takes 0 inputs and 0 numbers, not 1 of them' },
+      { { 'div', 3 }, 'its div takes input 3, and there are 2' },
+      { { 'min', 1.5 }, 'its min takes input 1.5, and there are 2' },
+      { { 'scale', 0 / 0 }, 'its scale takes a number, not' },
+    } do
+      expect(function()
+        tensor.kernels.chain({ columns = 4, inputs = 2, steps = { case[1] :: { number | string } } })
+      end).toThrow(case[2] :: string)
+    end
 
     expect(function()
       engine:bind(tensor.kernels.store({ columns = 4 }), { input = held { 1, 2, 3, 4 } })

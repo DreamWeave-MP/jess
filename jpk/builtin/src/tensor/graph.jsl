@@ -638,11 +638,10 @@ local function graph(tools: Tools, options: Options): Graph
         bindings[`input{index}`] = input.name
       end
 
-      for _, part in steps do
-        local operand = part[2]
-        local takesInput = part[1] == 'add' or part[1] == 'sub' or part[1] == 'mul'
-        if takesInput and (type(operand) ~= 'number' or not inputs[operand]) then
-          fail(name, `its {part[1]} takes input {operand}, and there are {#inputs}`)
+      for _, step in steps do
+        local problem = kernels.stepProblem(step, #inputs)
+        if problem then
+          fail(name, problem)
         end
       end
 
