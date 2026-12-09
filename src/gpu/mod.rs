@@ -17,6 +17,7 @@ mod buffer;
 mod cache;
 mod commit;
 mod compute;
+mod display;
 mod draw_set;
 mod live;
 mod pass;
@@ -109,10 +110,11 @@ impl DeviceKind {
 
 /// Which adapter a device asks for, on a machine with more than one: an integrated GPU beside a
 /// discrete one, say. Where there is one adapter, both get it.
+///
+/// A device that asks for neither gets the one [`Gpu::headless`] chooses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Power {
-    /// The adapter that draws the least power, usually an integrated GPU: what jess asks for
-    /// unless told otherwise.
+    /// The adapter that draws the least power, usually an integrated GPU.
     #[default]
     Low,
     /// The adapter that draws the fastest, usually a discrete GPU.
@@ -150,7 +152,9 @@ pub struct GpuInfo {
     pub backend: &'static str,
     /// What kind of device it is.
     pub kind: DeviceKind,
-    /// The adapter it was asked for: low power or high performance.
+    /// The adapter it was asked for: low power or high performance. One asked for neither says
+    /// which it got: high where it is on the GPU an X server renders on, which isn't the low-power
+    /// one (see [`Gpu::headless`]), and low otherwise.
     pub power: Power,
     /// The widest or tallest a 2D texture may be.
     pub max_texture_size: u32,
@@ -227,23 +231,26 @@ impl fmt::Debug for Gpu {
 
 impl Gpu {
     /// Opens a device on whatever adapter the machine has: a hardware one if there is one, else
-    /// a software one, and of several hardware ones the one that draws the least power. Nothing
-    /// is drawn to a window; everything is offscreen.
+    /// a software one, and of several hardware ones the one that draws the least power, unless
+    /// windows would open on an X server that renders on another. A window is presented through
+    /// the GPU its X server renders on, and a driver on any other may fail to present to it at
+    /// all, so with the `window` feature, on Linux, the device opens on that GPU instead. Nothing
+    /// is drawn to a window yet; everything is offscreen until one is opened.
     ///
     /// # Errors
     ///
     /// No adapter at all, or one that opens no device.
     pub fn headless() -> Result<Gpu, GpuError> {
-        Gpu::open(false, Power::Low)
+        Gpu::open(false, None)
     }
 
-    /// As [`Gpu::headless`], on the adapter `power` prefers.
+    /// As [`Gpu::headless`], on the adapter `power` prefers, whichever GPU the display is on.
     ///
     /// # Errors
     ///
     /// As [`Gpu::headless`].
     pub fn headless_with(power: Power) -> Result<Gpu, GpuError> {
-        Gpu::open(false, power)
+        Gpu::open(false, Some(power))
     }
 
     /// As [`Gpu::headless`], on the same adapter, with everything a device may lack left off: it
@@ -255,12 +262,13 @@ impl Gpu {
     /// As [`Gpu::headless`].
     #[doc(hidden)]
     pub fn headless_plain() -> Result<Gpu, GpuError> {
-        Gpu::open(true, Power::Low)
+        Gpu::open(true, Some(Power::Low))
     }
 
-    /// A device on whatever adapter the machine has that `power` prefers, with what it offers of
-    /// what jess uses, or none of it for a `plain` one.
-    fn open(plain: bool, power: Power) -> Result<Gpu, GpuError> {
+    /// A device on whatever adapter the machine has that `power` prefers, or [`Gpu::headless`]
+    /// chooses, with what it offers of what jess uses, or none of it for a `plain` one.
+    fn open(plain: bool, asked: Option<Power>) -> Result<Gpu, GpuError> {
+        let power = asked.unwrap_or_default();
         let wanted = if plain {
             wgpu::Features::empty()
         } else {
@@ -287,6 +295,10 @@ impl Gpu {
             }
         }
         let (instance, adapter) = found.ok_or(GpuError::NoAdapter)?;
+        let (adapter, power) = match asked {
+            Some(power) => (adapter, power),
+            None => presenting(instance, adapter),
+        };
         let features = adapter.features() & wanted;
         let descriptor = wgpu::DeviceDescriptor {
             required_features: features,
@@ -402,6 +414,22 @@ fn backend_name(backend: wgpu::Backend) -> &'static str {
         wgpu::Backend::BrowserWebGpu => "webgpu",
         wgpu::Backend::Noop => "none",
     }
+}
+
+/// The adapter a device that asked for none opens on: `low`, the low-power one, unless windows
+/// would open on an X server rendering on another GPU, which they can be presented through only
+/// from that GPU. That one isn't the low-power adapter, so it is reported as high-power.
+fn presenting(instance: &wgpu::Instance, low: wgpu::Adapter) -> (wgpu::Adapter, Power) {
+    let Some(address) = display::x11_render_device() else {
+        return (low, Power::Low);
+    };
+    if display::at_address(&low.get_info().device_pci_bus_id, &address) {
+        return (low, Power::Low);
+    }
+    block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+        .into_iter()
+        .find(|adapter| display::at_address(&adapter.get_info().device_pci_bus_id, &address))
+        .map_or((low, Power::Low), |adapter| (adapter, Power::High))
 }
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {

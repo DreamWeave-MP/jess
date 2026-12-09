@@ -37,18 +37,19 @@ unsafe impl Userdata for LuaGpuDevice {
 pub struct SharedDevice(Mutex<Option<Arc<Gpu>>>);
 
 impl SharedDevice {
-    /// The domain's device, opened now on the adapter `power` prefers if no generation has opened
-    /// it yet. Once it is open, whichever adapter it is on is the one every generation gets.
+    /// The domain's device, opened now if no generation has opened it yet: on the adapter `power`
+    /// prefers, or the one [`Gpu::headless`] chooses without one. Once it is open, whichever
+    /// adapter it is on is the one every generation gets.
     ///
     /// # Errors
     ///
     /// As [`Gpu::headless`].
-    pub fn device(&self, power: Power) -> Result<Arc<Gpu>, crate::gpu::GpuError> {
+    pub fn device(&self, power: Option<Power>) -> Result<Arc<Gpu>, crate::gpu::GpuError> {
         let mut shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gpu) = &*shared {
             return Ok(Arc::clone(gpu));
         }
-        let gpu = Arc::new(Gpu::headless_with(power)?);
+        let gpu = Arc::new(power.map_or_else(Gpu::headless, Gpu::headless_with)?);
         *shared = Some(Arc::clone(&gpu));
         drop(shared);
         Ok(gpu)
@@ -66,18 +67,20 @@ impl SharedDevice {
 pub struct Opened(Rc<RefCell<Option<LuaGpuDevice>>>);
 
 impl Opened {
-    /// The runtime's device, opened on the first call on the adapter `power` prefers (low power
-    /// without one): the domain's, under a domain that shares one, and the runtime's own
-    /// otherwise. Its draw sets are the runtime's either way. Asking an open device for another
+    /// The runtime's device, opened on the first call on the adapter `power` prefers (the one
+    /// [`Gpu::headless`] chooses without one): the domain's, under a domain that shares one, and
+    /// the runtime's own otherwise. Its draw sets are the runtime's either way. Asking an open device for another
     /// adapter than it was opened on is an error, not a quiet second best.
     pub fn device(&self, power: Option<Power>) -> l3i::Result<Owned<LuaGpuDevice>> {
         let mut opened = self.0.borrow_mut();
         if let Some(device) = &*opened {
             return same(device.gpu.as_ref(), power).map(|()| Owned(device.clone()));
         }
-        let wanted = power.unwrap_or_default();
         let gpu = crate::runtime::service::<SharedDevice>()
-            .map_or_else(|| Gpu::headless_with(wanted).map(Arc::new), |shared| shared.device(wanted))
+            .map_or_else(
+                || power.map_or_else(Gpu::headless, Gpu::headless_with).map(Arc::new),
+                |shared| shared.device(power),
+            )
             .map_err(|problem| error(format!("jess.gpu.device: {problem}")))?;
         // A domain's device may have been opened by an earlier generation, on another adapter.
         same(gpu.as_ref(), power)?;
