@@ -132,7 +132,11 @@ Not an error. With no hardware adapter it can reach, jess opens a software one (
 
 **`device.kind` is `integrated`, and the machine has a discrete GPU too**
 
-As asked: `jess.gpu.device()` opens the adapter that draws the least power, which on a machine with both is the integrated one. Ask for the other on the first call, before anything else opens the device: `jess.gpu.device { power = 'high' }`.
+As asked: `jess.gpu.device()` opens the adapter that draws the least power, which on a machine with both is the integrated one, unless its windows would open on an X server rendering on the discrete one. Ask for the other on the first call, before anything else opens the device: `jess.gpu.device { power = 'high' }`.
+
+**`error: jess.gpu.window: the GPU refused it: Validation Error … In Surface::configure: Invalid surface` on X11**
+
+The device is on one GPU and the X server renders on another, and the device's driver can't present across them: Mesa's on an integrated GPU beside an X server on a discrete one, say. Without `power`, jess asks the X server which GPU it renders on and opens that one, so this comes from an explicit `power` that names the other adapter, or an X server that doesn't say (one without DRI3). Ask for the X server's GPU (`power = 'high'` for a discrete one), drop `power`, or open the window on Wayland where there is a compositor.
 
 **`error: jess.gpu.device: the GPU adapter opened no device: …`**
 

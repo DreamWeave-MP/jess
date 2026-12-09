@@ -1777,8 +1777,8 @@ declare jess: {
   --- table. See `@jess/render` for what drawing with it means.
   gpu: {
     --- The runtime's device, opened on the first call on whatever adapter the machine has, a
-    --- software one included: of several, the low-power one, or the high-performance one with
-    --- `power = 'high'`. Needs `gpu.device`; a jess built without the `gpu` feature says it has
+    --- software one included: of several, the low-power one, unless windows open on an X server
+    --- rendering on another GPU, which it opens on instead, or as `power` asks. Needs `gpu.device`; a jess built without the `gpu` feature says it has
     --- no GPU.
     device: (options: { power: GpuPower? }?) -> GpuDevice,
     --- A native window with a surface on `device`, which `GpuWindow:show` gives a plan to draw
@@ -2386,7 +2386,7 @@ A release has the GPU and windows, and loads the machine's GPU API and window sy
 
 The runtime's device. The first call asks the backend for an adapter and, if that fails, tries a fallback adapter. The backend and machine determine which adapters are available; a fallback may be a software adapter. Every later call is the same device.
 
-- **`power`:** which adapter to ask for on a machine with more than one, such as a laptop or desktop with an integrated GPU beside a discrete one. `'low'` (the default) is the one that draws the least power, usually the integrated GPU; `'high'` is the one that draws fastest, usually the discrete GPU. Where there is one adapter, both get it. The device's `power` says which was asked for and its `kind` what it got. Only the first call opens the device, so ask on that one: a later call asking for the other is an error, not a quiet second best. Without options, a later call gets the device as it is.
+- **`power`:** which adapter to ask for on a machine with more than one, such as a laptop or desktop with an integrated GPU beside a discrete one. `'low'` is the one that draws the least power, usually the integrated GPU; `'high'` is the one that draws fastest, usually the discrete GPU. Where there is one adapter, both get it. Without `power`, jess opens the low-power adapter, unless windows would open on an X server (Linux, with `DISPLAY` set and no Wayland compositor) that renders on another GPU: a window is presented through its X server's GPU, and a driver on any other may claim the window and fail to present to it, so the device opens on the X server's GPU instead. An explicit `power` is always obeyed. The device's `power` says which was asked for, or, asked for neither, which it got: `high` on the X server's GPU, `low` otherwise; its `kind` says what kind of adapter that is. Only the first call opens the device, so ask on that one: a later call asking for the other is an error, not a quiet second best. Without options, a later call gets the device as it is.
 
 - **Capability:** `gpu.device`. A script you run holds it, as it holds the input devices in front of you; a package target declares it ([Capabilities](@/docs/reference/capabilities.md) has the rest). Without it: `jess.gpu.device: needs the 'gpu.device' capability, which this runtime does not grant`.
 - **Generations:** in an application, the device is the application's: the first generation to ask opens it, and every later one gets the same device, so a restart reloads code without opening the GPU again. Everything a generation made on it (buffers, textures, pipelines, draw sets, plans, windows) goes with that generation's runtime, and no handle of one generation can reach the next.
@@ -2401,7 +2401,7 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `name` | The adapter's name, as its driver gives it. |
 | `backend` | The API wgpu reaches it through: `vulkan`, `metal`, `dx12`, or `gl`. |
 | `kind` | `discrete`, `integrated`, `virtual`, `cpu` (a software adapter), or `other`. |
-| `power` | The adapter `jess.gpu.device` asked for: `low` or `high`. |
+| `power` | The adapter `jess.gpu.device` asked for, `low` or `high`; asked for neither, `high` where it opened on the GPU an X server renders on instead of the low-power one, and `low` otherwise. |
 | `limits` | The widest or tallest 2D texture, the most layers an array texture has, the largest buffer in bytes, and the most workgroups a dispatch has on one axis. |
 | `pipelines` | How many pipelines the device compiled, and how many times `GpuDevice:pipeline` gave back one it already had. |
 | `timestamps` | Whether the device times passes, which `GpuPlan:timings` reports. |
