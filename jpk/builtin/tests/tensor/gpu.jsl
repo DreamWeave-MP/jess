@@ -436,6 +436,58 @@ suite.describe('@jess/tensor on a GPU', function()
     expect({ found[2], found[3], found[4] }).toEqual({ 0, 3, 0 })
   end)
 
+  -- Diagnostic for the Windows runner's access violation, removed once it is found: each stage
+  -- says it is starting, so the last line before the process dies names it.
+  suite.it('says where joined multiplies stop', function()
+    local limits = device.limits
+    print(
+      `device {device.backend} subgroups {device.subgroups} {limits.leastSubgroup}-{limits.mostSubgroup}`
+        .. ` packed {device.packedHalves} memory {limits.workgroupMemory} engine {engine.subgroup}`
+    )
+    local columns = 256
+    local input = random(columns, 1)
+    local variants: { { count: number, subgroup: number? } } = {
+      { count = 1 },
+      { count = 3 },
+      { count = 1, subgroup = engine.subgroup },
+      { count = 3, subgroup = engine.subgroup },
+    }
+
+    for _, variant in variants do
+      local parts: { tensor.Joined } = {}
+      local bindings: { [string]: tensor.Bindable } = { input = held(input) }
+      local words: { number } = { 0, 0, 0 }
+      for number = 1, variant.count do
+        local joined = Joined[number]
+        local bytes = weights(joined.format, joined.rows * columns, joined.start)
+        local matrix = tensor.view(loaded(bytes), joined.start, joined.format, { joined.rows, columns })
+        local window = tensor.windows(device, matrix)[1]
+        local suffix = if number == 1 then '' else tostring(number)
+        bindings[`weights{suffix}`], bindings[`output{suffix}`] = window.range, held(nil, joined.rows)
+        parts[number] = { format = joined.format, rows = joined.rows, phase = window.phase }
+        words[number] = window.word
+      end
+
+      local label = `{variant.count} parts by {variant.subgroup or 1}`
+      local kernel = tensor.kernels.multiplies {
+        parts = parts,
+        columns = columns,
+        packed = device.packedHalves,
+        subgroup = variant.subgroup,
+      }
+      print(`{label}: program`)
+      kernel.build()
+      print(`{label}: pipeline`)
+      local bound = engine:bind(kernel, bindings)
+      bound:at { words[1], 0, words[2], words[3] }
+      print(`{label}: dispatch`)
+      bound:run(1)
+      print(`{label}: read`)
+      read(bindings.output :: tensor.Tensor, 1)
+      print(`{label}: done`)
+    end
+  end)
+
   suite.it('multiplies several matrices by one position in one pass', function()
     local columns = 256
     local input = random(columns, 1)
