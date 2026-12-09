@@ -52,9 +52,9 @@ impl Gpu {
         let device = (*self.device).clone();
         let layouts: Vec<Option<wgpu::BindGroupLayout>> = groups.iter().map(|group| group.raw_layout().cloned()).collect();
         let source = module.source.clone();
-        let packed = self.info.packed_halves;
+        let (packed, backend) = (self.info.packed_halves, self.backend);
         let raw = self.compiled(move || {
-            let source = compiles(&source, packed)?;
+            let source = compiles(&source, packed, backend)?;
             checked_on(&device, || {
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
                 let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(Option::as_ref).collect();

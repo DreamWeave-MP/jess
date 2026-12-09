@@ -12,6 +12,7 @@ use crate::render::{SampleKind, TextureFormat};
 use crate::shader::layout::{GroupLayout, MAX_STREAMS, VertexBufferLayout};
 use crate::shader::wgsl::{self, FRAGMENT_ENTRY_POINT, VERTEX_ENTRY_POINT, WgslModule};
 use crate::shader::{Access, Frequency, Program, ResourceId, ResourceKind, Scalar, StorageId, Type};
+use wgpu::naga;
 
 /// How a pipeline assembles vertices into primitives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -279,9 +280,9 @@ impl Gpu {
         let device = (*self.device).clone();
         let layouts: Vec<Option<wgpu::BindGroupLayout>> = groups.iter().map(|group| group.raw_layout().cloned()).collect();
         let source = module.source.clone();
-        let packed = self.info.packed_halves;
+        let (packed, backend) = (self.info.packed_halves, self.backend);
         let raw = self.compiled(move || {
-            let source = compiles(&source, packed)?;
+            let source = compiles(&source, packed, backend)?;
             checked_on(&device, || {
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
                 let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(Option::as_ref).collect();
@@ -455,20 +456,18 @@ impl Gpu {
     }
 }
 
-/// Compiles `source` as wgpu will, so that a program its compiler panics on is an error here: where
-/// nothing of the device's is half done, and the device is as good as before. What it refuses
-/// without panicking is left for wgpu to refuse. A backend with a compiler of its own is under
-/// [`guarded`](super::guarded) alone.
+/// Compiles `source` as wgpu will through `backend`, so that a program its shader writer panics on
+/// is an error here: where nothing of the device's is half done, and the device is as good as
+/// before. What it refuses without panicking is left for wgpu to refuse. The compiler the writer's
+/// text is then handed to (a driver's, DXC, Metal's) is under [`guarded`](super::guarded) alone.
 ///
 /// Gives what wgpu is to make the program of: what was parsed, if every device takes it (`packed`
 /// says the device unpacks halves), and otherwise the text. wgpu has no text to show beside what it
 /// refuses of a parsed program, and panics looking for it, so it is given none it might refuse.
-pub fn compiles(source: &str, packed: bool) -> Result<wgpu::ShaderSource<'_>, GpuError> {
+pub fn compiles(source: &str, packed: bool, backend: wgpu::Backend) -> Result<wgpu::ShaderSource<'_>, GpuError> {
     std::panic::catch_unwind(|| {
-        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-        use wgpu::naga::back;
-        use wgpu::naga::front;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+        use naga::front;
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
         let text = || wgpu::ShaderSource::Wgsl(source.into());
         let Ok(module) = front::wgsl::parse_str(source) else {
             return text();
@@ -484,16 +483,7 @@ pub fn compiles(source: &str, packed: bool) -> Result<wgpu::ShaderSource<'_>, Gp
         }) else {
             return text();
         };
-        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-        {
-            let options = back::spv::Options {
-                lang_version: (1, 6),
-                ..Default::default()
-            };
-            drop(back::spv::write_vec(&module, &info, &options, None));
-        }
-        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-        drop(info);
+        written(&module, &info, backend);
         if anywhere {
             wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module))
         } else {
@@ -506,6 +496,64 @@ pub fn compiles(source: &str, packed: bool) -> Result<wgpu::ShaderSource<'_>, Gp
             super::said(&*payload)
         ))
     })
+}
+
+/// Writes `module` in the language wgpu hands `backend`'s compiler, for what the writer panics on.
+/// The options are wgpu's where they decide what is written, and the most permissive where they
+/// only decide what is refused, which is wgpu's to refuse. A backend this build of wgpu has no
+/// writer for is not reached.
+#[cfg_attr(target_family = "wasm", allow(unused_variables))]
+fn written(module: &naga::Module, info: &naga::valid::ModuleInfo, backend: wgpu::Backend) {
+    #[cfg(not(target_family = "wasm"))]
+    use naga::back;
+    match backend {
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        wgpu::Backend::Vulkan => {
+            let options = back::spv::Options {
+                lang_version: (1, 6),
+                ..Default::default()
+            };
+            drop(back::spv::write_vec(module, info, &options, None));
+        }
+        #[cfg(windows)]
+        wgpu::Backend::Dx12 => {
+            let options = back::hlsl::Options {
+                shader_model: back::hlsl::ShaderModel::V6_9,
+                ..Default::default()
+            };
+            let (mut text, every) = (String::new(), back::hlsl::PipelineOptions::default());
+            drop(back::hlsl::Writer::new(&mut text, &options, &every).write(module, info, None));
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        wgpu::Backend::Gl => {
+            // GLSL has one entry point a program, so wgpu writes one at a time.
+            let options = back::glsl::Options::default();
+            for entry in &module.entry_points {
+                let pipeline = back::glsl::PipelineOptions {
+                    shader_stage: entry.stage,
+                    entry_point: entry.name.clone(),
+                    multiview: None,
+                };
+                let policies = naga::proc::BoundsCheckPolicies::default();
+                let writer = back::glsl::Writer::new(String::new(), module, info, &options, &pipeline, policies);
+                drop(writer.and_then(|mut writer| writer.write()));
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        wgpu::Backend::Metal => {
+            let options = back::msl::Options {
+                lang_version: (3, 0),
+                ..Default::default()
+            };
+            drop(back::msl::write_string(
+                module,
+                info,
+                &options,
+                &back::msl::PipelineOptions::default(),
+            ));
+        }
+        _ => {}
+    }
 }
 
 /// A program that didn't validate, as one error listing every problem.

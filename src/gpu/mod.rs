@@ -301,6 +301,8 @@ pub struct Gpu {
     device: contained::Contained<wgpu::Device>,
     queue: contained::Contained<wgpu::Queue>,
     info: GpuInfo,
+    /// The API wgpu reaches the device through, whose shader writer [`pipeline::compiles`] runs.
+    backend: wgpu::Backend,
     /// Every bind group layout the device has made, by its entries.
     layouts: Mutex<HashMap<Vec<wgpu::BindGroupLayoutEntry>, Arc<pipeline::Layout>>>,
     /// The pipelines it compiled, by what they were compiled from.
@@ -514,6 +516,7 @@ impl Gpu {
             device: contained::Contained::new(device),
             queue: contained::Contained::new(queue),
             info,
+            backend: adapter_info.backend,
             layouts: Mutex::default(),
             cache: Mutex::default(),
             live: Arc::default(),
@@ -718,20 +721,49 @@ mod tests {
             }";
         #[cfg(any(windows, target_os = "linux", target_os = "android"))]
         {
-            let failed = pipeline::compiles(source, true).unwrap_err().to_string();
+            let failed = pipeline::compiles(source, true, wgpu::Backend::Vulkan)
+                .unwrap_err()
+                .to_string();
             assert!(
                 failed.starts_with("the GPU refused it: the GPU library can't compile the program: "),
                 "{failed}"
             );
         }
-        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
-        pipeline::compiles(source, true).unwrap();
+        // Only a writer panics, so a backend with none has nothing to panic.
+        pipeline::compiles(source, true, wgpu::Backend::Noop).unwrap();
+    }
+
+    #[test]
+    fn a_program_is_written_for_the_backend_the_device_is_on() {
+        let program = "enable f16;
+            @group(0) @binding(0) var<storage, read_write> to: array<u32>;
+            var<workgroup> kept: array<f16, 64>;
+            @compute @workgroup_size(64) fn main(@builtin(local_invocation_index) at: u32) {
+                kept[at] = f16(at);
+                workgroupBarrier();
+                if at < 32u && kept[at + 1u] > 0h { to[at] = pack2x16float(vec2(f32(kept[at]))); }
+            }
+            @vertex fn vertex(@builtin(vertex_index) at: u32) -> @builtin(position) vec4<f32> {
+                return vec4(f32(at), 0.0, 0.0, 1.0);
+            }
+            @fragment fn fragment() -> @location(0) vec4<f32> { return vec4(1.0); }";
+        let backends = [
+            wgpu::Backend::Vulkan,
+            wgpu::Backend::Dx12,
+            wgpu::Backend::Metal,
+            wgpu::Backend::Gl,
+            wgpu::Backend::Noop,
+        ];
+        for backend in backends {
+            let given = pipeline::compiles(program, true, backend);
+            assert!(matches!(given, Ok(wgpu::ShaderSource::Wgsl(_))), "{backend:?}");
+        }
     }
 
     #[test]
     fn a_program_is_given_parsed_where_every_device_takes_it_and_as_text_elsewhere() {
         let parsed = |source: &str, packed| {
-            let given = pipeline::compiles(source, packed).unwrap();
+            let given = pipeline::compiles(source, packed, wgpu::Backend::Vulkan).unwrap();
             matches!(given, wgpu::ShaderSource::Naga(_))
         };
         let plain = "@compute @workgroup_size(1) fn main() {}";
