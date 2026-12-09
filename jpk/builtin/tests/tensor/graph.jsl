@@ -566,6 +566,82 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     expect(function() chain(3 * 5120 - 1):compile() end).toThrow('the graph takes more than 15359 bytes')
   end)
 
+  --- A batch graph that scores rows of 8 floats: two layers, a relu between them.
+  local function scorer(first: Matrix, second: Matrix, options: tensor.GraphOptions): tensor.Model
+    local graph = engine:graph(options)
+    local rows = graph:input('rows', 8)
+    local hidden = graph:chain('hidden', { graph:multiply('inner', rows, first.tensor) }, { { 'relu' } })
+    graph:keep(graph:multiply('scores', hidden, second.tensor))
+    return graph:compile()
+  end
+
+  suite.it('scores rows written to an input, a batch at a time', function()
+    local first, second = matrix('f32', 16, 8, 1), matrix('f32', 4, 16, 1)
+    local model = scorer(first, second, { batch = 6 })
+    local cut = scorer(first, second, { batch = 6, slices = 2 })
+    for _, count in { 6, 3, 1 } do
+      local values: { number } = {}
+      for index = 1, count * 8 do
+        values[index] = math.random() * 4 - 2
+      end
+
+      local written = words(values)
+      model:write('rows', written)
+      cut:write('rows', written)
+      model:run(count)
+      local later = model:readLater 'scores'
+      cut:run(count)
+      local scores = later:wait()
+      expect(buffer.tostring(cut:read 'scores')).toBe(buffer.tostring(scores))
+      for row = 0, count - 1 do
+        local input = table.move(values, row * 8 + 1, row * 8 + 8, 1, {})
+        local inner = multiply(first, { values = input, errors = table.create(8, 0) })
+        for index, value in inner.values do
+          inner.values[index] = math.max(value, 0)
+        end
+
+        local expected = multiply(second, inner)
+        for column = 1, 4 do
+          local found = buffer.readf32(scores, (row * 4 + column - 1) * 4)
+          expect(math.abs(found - expected.values[column]) <= expected.errors[column]).toBe(true)
+        end
+      end
+    end
+  end)
+
+  suite.it('refuses a batch it has no room for, or rows it wasn\'t given', function()
+    local first, second = matrix('f32', 16, 8, 1), matrix('f32', 4, 16, 1)
+    expect(function() engine:graph { batch = 4, positions = 4 } end).toThrow(
+      'takes a batch, or positions and a capacity, not both'
+    )
+    expect(function() engine:graph { name = 'none' } end).toThrow('none takes positions and a capacity, or a batch')
+    expect(function() engine:graph { batch = 0 } end).toThrow('takes a batch of 1 or more rows, not 0')
+    expect(function() engine:graph({ batch = 2 }):input('rows', 0) end).toThrow('rows: takes 1 or more columns a row, not 0')
+    expect(function()
+      local graph = engine:graph { name = 'rows', batch = 2 }
+      local rows = graph:input('rows', 32)
+      graph:attention('seen', rows, rows, rows, { heads = Heads, dimensions = Dimensions })
+    end).toThrow('rows\'s seen: attention takes positions and a capacity, and the graph is a batch')
+
+    local model = scorer(first, second, { name = 'scorer', batch = 6 })
+    expect(function() model:write('nothing', buffer.create(32)) end).toThrow('scorer has no input named nothing')
+    expect(function() model:write('rows', buffer.create(36)) end).toThrow(
+      'scorer\'s rows takes whole rows of 32 bytes, not 36 bytes'
+    )
+    expect(function() model:write('rows', buffer.create(0)) end).toThrow('not 0 bytes')
+    expect(function() model:write('rows', buffer.create(7 * 32)) end).toThrow('scorer\'s rows has room for 6 rows, not 7')
+    expect(function() model:run(1) end).toThrow('scorer runs 1 rows, and 0 were written to rows')
+    model:write('rows', buffer.create(3 * 32))
+    model:run(3)
+    expect(function() model:run(4) end).toThrow('scorer runs 4 rows, and 3 were written to rows')
+    expect(function() model:run(0) end).toThrow('scorer runs 1 to 6 positions inside 6, not 0 from 0')
+    expect(function() model:run(1.5) end).toThrow('not 1.5 from 0')
+    expect(function() model:run({ 1 }) end).toThrow('looks nothing up, so a run is given a count of rows, not indices')
+
+    local looking = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
+    expect(function() looking:run(1) end).toThrow('small looks up indices, so a run is given them, not a count')
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')

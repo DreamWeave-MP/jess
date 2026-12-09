@@ -558,6 +558,13 @@ A graph compiles once. `limits` bounds what a graph from a file may ask for, and
 that uses each to the last, which share memory where no pass uses them together. The most of those
 at once is known when the graph compiles, which refuses one past it.
 
+A graph takes floats as well as indices. `graph:input(name, columns)` is rows of `columns` floats,
+one a position, which `model:write(name, rows)` writes from a buffer of whole rows, and keeps until
+the next write. A graph that looks nothing up runs `model:run(count, position)` over the first `count`
+rows written, from `position` or 0, and refuses more than were written to any input. A graph
+made with `batch` instead of `positions` and `capacity` holds that many rows, each apart from the
+others: no position, no cache, and no attention, which it refuses.
+
 {{ api_symbol(value="@jess/tensor.Model") }}
 
 A GPU finishes what it was given before it draws the next picture. An application that draws while a
