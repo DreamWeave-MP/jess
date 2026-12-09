@@ -1778,9 +1778,10 @@ declare jess: {
   --- table. See `@jess/render` for what drawing with it means.
   gpu: {
     --- The runtime's device, opened on the first call on whatever adapter the machine has, a
-    --- software one included: of several, the low-power one, unless windows open on an X server
-    --- rendering on another GPU, which it opens on instead, or as `power` asks. Needs `gpu.device`; a jess built without the `gpu` feature says it has
-    --- no GPU.
+    --- software one included: of several, the low-power one, or the high-performance one with
+    --- `power = 'high'`. Without `power`, a script that holds `gpu.window` opens on the GPU a
+    --- local X server renders on where that isn't the low-power one. Needs `gpu.device`; a jess
+    --- built without the `gpu` feature says it has no GPU.
     device: (options: { power: GpuPower? }?) -> GpuDevice,
     --- A native window with a surface on `device`, which `GpuWindow:show` gives a plan to draw
     --- every frame. Needs `gpu.window`; a jess built without the `window` feature says it has no
@@ -2387,11 +2388,15 @@ A release has the GPU and windows, and loads the machine's GPU API and window sy
 
 The runtime's device. The first call asks the backend for an adapter and, if that fails, tries a fallback adapter. The backend and machine determine which adapters are available; a fallback may be a software adapter. Every later call is the same device.
 
-- **`power`:** which adapter to ask for on a machine with more than one, such as a laptop or desktop with an integrated GPU beside a discrete one. `'low'` is the one that draws the least power, usually the integrated GPU; `'high'` is the one that draws fastest, usually the discrete GPU. Where there is one adapter, both get it. Without `power`, jess opens the low-power adapter, unless windows would open on an X server (Linux, with `DISPLAY` set and no Wayland compositor) that renders on another GPU: a window is presented through its X server's GPU, and a driver on any other may claim the window and fail to present to it, so the device opens on the X server's GPU instead. An explicit `power` is always obeyed. The device's `power` says which was asked for, or, asked for neither, which it got: `high` on the X server's GPU, `low` otherwise; its `kind` says what kind of adapter that is. Only the first call opens the device, so ask on that one: a later call asking for the other is an error, not a quiet second best. Without options, a later call gets the device as it is.
+- **`power`:** which adapter to ask for on a machine with more than one, such as a laptop or desktop with an integrated GPU beside a discrete one. `'low'` is the one that draws the least power, usually the integrated GPU; `'high'` is the one that draws fastest, usually the discrete GPU. Where there is one adapter, both get it. An explicit `power` is always obeyed, wherever windows open.
+
+  Without `power`, jess opens the low-power adapter, with one exception for a script that may open windows (it holds `gpu.window`): on Linux, where windows open on an X server (`DISPLAY` set, no Wayland compositor) reached by its local socket, jess asks it which GPU it renders on, for at most two seconds, and opens that GPU when it isn't the low-power one and a device opens on it. Mesa's driver on an integrated GPU can't present to an X server rendering on a discrete one, and this keeps such a window from failing. A script without `gpu.window` (a compute or offscreen one, say) never contacts a display, and anything the X server doesn't answer, or answers late, leaves the low-power adapter.
+
+  The device's `power` is the preference it answers to: asking for it again gets this device, and asking for the other is refused. It is `nil` only for a device moved to the X server's GPU when neither preference chooses that GPU, as on a machine with three. Its `display` says whether it was moved, and its `kind` what kind of adapter it is. Only the first call opens the device, so ask on that one: a later call asking for another is an error, not a quiet second best. Without options, a later call gets the device as it is.
 
 - **Capability:** `gpu.device`. A script you run holds it, as it holds the input devices in front of you; a package target declares it ([Capabilities](@/docs/reference/capabilities.md) has the rest). Without it: `jess.gpu.device: needs the 'gpu.device' capability, which this runtime does not grant`.
 - **Generations:** in an application, the device is the application's: the first generation to ask opens it, and every later one gets the same device, so a restart reloads code without opening the GPU again. Everything a generation made on it (buffers, textures, pipelines, draw sets, plans, windows) goes with that generation's runtime, and no handle of one generation can reach the next.
-- **Errors:** `jess.gpu.device: no GPU adapter, not even a software one`, and an adapter that opens no device, `jess.gpu.device: the GPU adapter opened no device: …` with the driver's reason; `jess.gpu.device: power is 'low' or 'high', not …`; `unknown jess.gpu.device option '…'`; and, once the device is open, `jess.gpu.device: the device is already open on the low-power adapter (…), so it can't be high-power: ask for power on the first call, before anything opens it`.
+- **Errors:** `jess.gpu.device: no GPU adapter, not even a software one`, and an adapter that opens no device, `jess.gpu.device: the GPU adapter opened no device: …` with the driver's reason; `jess.gpu.device: power is 'low' or 'high', not …`; `unknown jess.gpu.device option '…'`; and, once the device is open, `jess.gpu.device: the device is already open on the low-power adapter (…), so it can't be high-power: ask for power on the first call, before anything opens it`, or, on a device moved to the X server's GPU that answers to no power, `jess.gpu.device: the device is already open on the GPU the X server renders on (…), which isn't the low-power adapter: …`.
 
 ## GpuDevice
 
@@ -2402,7 +2407,8 @@ The runtime's device. The first call asks the backend for an adapter and, if tha
 | `name` | The adapter's name, as its driver gives it. |
 | `backend` | The API wgpu reaches it through: `vulkan`, `metal`, `dx12`, or `gl`. |
 | `kind` | `discrete`, `integrated`, `virtual`, `cpu` (a software adapter), or `other`. |
-| `power` | The adapter `jess.gpu.device` asked for, `low` or `high`; asked for neither, `high` where it opened on the GPU an X server renders on instead of the low-power one, and `low` otherwise. |
+| `power` | The preference the device answers to, `low` or `high`: the one asked for, or `low` asked for neither. A device moved to the X server's GPU answers to whichever preference chooses that GPU, and is `nil` where neither does. |
+| `display` | Whether `jess.gpu.device` moved it from the low-power adapter to the GPU the X server renders on, for a script that may open windows. |
 | `limits` | The widest or tallest 2D texture, the most layers an array texture has, the largest buffer in bytes, and the most workgroups a dispatch has on one axis. |
 | `pipelines` | How many pipelines the device compiled, and how many times `GpuDevice:pipeline` gave back one it already had. |
 | `timestamps` | Whether the device times passes, which `GpuPlan:timings` reports. |

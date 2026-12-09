@@ -132,11 +132,11 @@ Not an error. With no hardware adapter it can reach, jess opens a software one (
 
 **`device.kind` is `integrated`, and the machine has a discrete GPU too**
 
-As asked: `jess.gpu.device()` opens the adapter that draws the least power, which on a machine with both is the integrated one, unless its windows would open on an X server rendering on the discrete one. Ask for the other on the first call, before anything else opens the device: `jess.gpu.device { power = 'high' }`.
+As asked: `jess.gpu.device()` opens the adapter that draws the least power, which on a machine with both is the integrated one. Ask for the other on the first call, before anything else opens the device: `jess.gpu.device { power = 'high' }`. A script that may open windows is the exception: on X11 it opens on the GPU the X server renders on, and `device.display` says so.
 
 **`error: jess.gpu.window: the GPU refused it: Validation Error … In Surface::configure: Invalid surface` on X11**
 
-The device is on one GPU and the X server renders on another, and the device's driver can't present across them: Mesa's on an integrated GPU beside an X server on a discrete one, say. Without `power`, jess asks the X server which GPU it renders on and opens that one, so this comes from an explicit `power` that names the other adapter, or an X server that doesn't say (one without DRI3). Ask for the X server's GPU (`power = 'high'` for a discrete one), drop `power`, or open the window on Wayland where there is a compositor.
+One known cause: the device is on one GPU, the X server renders on another, and the device's driver can't present across them, as Mesa's on an integrated GPU can't beside an X server rendering on a discrete one. Not every driver pair fails this way, and not every `Invalid surface` is this. For a script that holds `gpu.window` and asks for no `power`, jess asks a local X server which GPU it renders on and opens that one, so this cause remains where `power` names the other adapter, where the device was opened by a script without `gpu.window`, or where the X server didn't say in time: one without DRI3, a `DISPLAY` over TCP (`ssh -X`), or one that didn't answer within two seconds. Ask for the X server's GPU (`power = 'high'` for a discrete one), drop `power`, or open the window on Wayland where there is a compositor.
 
 **`error: jess.gpu.device: the GPU adapter opened no device: …`**
 
