@@ -213,6 +213,46 @@ end
 
 type Made = { pipeline: GpuPipeline, numbers: { [string]: number } }
 
+--- The weights of `bands` triangular filters on the mel scale, 2595·log10(1 + f/700), over a
+--- spectrum of `size` samples taken `rate` times a second: `bands` rows of `size` / 2 + 1 floats,
+--- which a graph's `matmul` multiplies a `spectrum` by. Each peaks at 1 at its center, where the
+--- filters beside it start and end, and the edges are evenly spaced from 0 to half of `rate`.
+function tensor.filterbank(size: number, bands: number, rate: number): buffer
+  if size < 2 or math.log(size, 2) % 1 ~= 0 then
+    error(`@jess/tensor: a filterbank is of a power of two of samples, not {size}`)
+  end
+
+  if bands < 1 or bands % 1 ~= 0 or not (rate > 0 and rate < math.huge) then
+    error(`@jess/tensor: a filterbank takes 1 or more whole bands and a rate above 0, not {bands} and {rate}`)
+  end
+
+  local function mel(frequency: number): number return 2595 * math.log10(1 + frequency / 700) end
+  local function hertz(value: number): number return 700 * (10 ^ (value / 2595) - 1) end
+  local frequencies, most = size // 2 + 1, mel(rate / 2)
+  local edges: { number } = {}
+  for index = 0, bands + 1 do
+    edges[index + 1] = hertz(most * index / (bands + 1))
+  end
+
+  local bytes = buffer.create(bands * frequencies * 4)
+  for band = 1, bands do
+    local left, center, right = edges[band], edges[band + 1], edges[band + 2]
+    for column = 0, frequencies - 1 do
+      local frequency = column * rate / size
+      local weight = 0
+      if frequency > left and frequency <= center then
+        weight = (frequency - left) / (center - left)
+      elseif frequency > center and frequency < right then
+        weight = (right - frequency) / (right - center)
+      end
+
+      buffer.writef32(bytes, ((band - 1) * frequencies + column) * 4, weight)
+    end
+  end
+
+  return bytes
+end
+
 --- The kernels of `device`.
 function tensor.engine(device: GpuDevice): Engine
   local made: { [string]: Made } = {}
@@ -454,6 +494,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `rows` | `columns`, `reduce`, `subgroup` | `input` | `output` | |
 | `distances` | `columns`, `points` | `input`, `points` | `output` | |
 | `argmin` | `columns` | `input` | `output` | |
+| `spectrum` | `size` | `input`, `twiddles` | `output` | |
+| `flux` | `columns`, `subgroup` | `input` | `output` | |
+| `centroid` | `columns`, `rate`, `subgroup` | `input` | `output` | |
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
 | `subgroups` | | | `places` | |
@@ -508,6 +551,12 @@ has four whole numbers a run can change without a pipeline or a bind group being
   differences in column order, without the cancellation of expanding it. `argmin` gives the least of
   each row as `top` does its largest, an index and the bits of its value: any NaN first, then the
   least, the first of equals first.
+- `spectrum` gives the magnitude of each frequency of each row of `size` samples, a power of two:
+  `size` / 2 + 1 of them, by a fast Fourier transform in the memory a workgroup shares, 8 bytes a
+  sample, which a device's `workgroupMemory` bounds (2048 samples on every device). `twiddles`
+  holds `tensor.kernels.twiddles(size)`. `flux` gives how much each row of a spectrum rose from the
+  row before, the sum of what each frequency rose by, and 0 for the first row of a run; `centroid`
+  the mean frequency of each row weighed by its magnitudes, 0 for a silent row.
 - `rows` reduces each row of `columns` to one number: with `reduce` `'sum'` its sum, `'mean'` its
   mean, or `'max'` its largest, a NaN where the row has one.
 - `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it

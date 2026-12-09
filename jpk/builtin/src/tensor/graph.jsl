@@ -125,6 +125,13 @@ export type Graph = {
   --- The least of each row: its index and the bits of its value, any NaN first, then the least, the
   --- first of equals first.
   argmin: (self: Graph, name: string, input: Value) -> Value,
+  --- The magnitude of each frequency of each row of samples, a power of two of them: half as many
+  --- and 1 a row.
+  spectrum: (self: Graph, name: string, input: Value) -> Value,
+  --- How much each row of a spectrum grew from the row before it: 0 for the first of a run.
+  flux: (self: Graph, name: string, input: Value) -> Value,
+  --- The frequency at the center of each row of a spectrum of samples taken `rate` times a second.
+  centroid: (self: Graph, name: string, input: Value, rate: number) -> Value,
   --- The answer of each head, over a cache of its own.
   attention: (
     self: Graph,
@@ -761,6 +768,48 @@ local function graph(tools: Tools, options: Options): Graph
       plan(name, room(input) * 2, 2)
       add(name, kernels.argmin { columns = input.columns }, input.each, { input = input.name, output = name })
       return made(name, 2, input.each)
+    end,
+    spectrum = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      local size, limit = input.columns, device.limits.workgroupMemory
+      if size < 2 or math.log(size, 2) % 1 ~= 0 then
+        fail(name, `takes rows of a power of two of samples, and {input.name} has {size}`)
+      end
+
+      if size * 8 > limit then
+        fail(name, `a spectrum of {size} shares {size * 8} bytes a workgroup, past the device's workgroupMemory of {limit}`)
+      end
+
+      local frequencies = size // 2 + 1
+      plan(name, room(input) * frequencies, frequencies)
+      -- The angles it turns by, made once and kept with the graph.
+      local twiddles = device:buffer(size * 4, 'storage')
+      twiddles:write(0, kernels.twiddles(size))
+      count(`{name} twiddles`, size * 4)
+      local bindings = { input = input.name, twiddles = twiddles, output = name }
+      add(name, kernels.spectrum { size = size }, input.each, bindings)
+      return made(name, frequencies, input.each)
+    end,
+    flux = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      plan(name, room(input), 1)
+      local kernel = kernels.flux { columns = input.columns, subgroup = tools.subgroup }
+      add(name, kernel, input.each, { input = input.name, output = name })
+      return made(name, 1, input.each)
+    end,
+    centroid = function(_: Graph, name: string, input: Value, rate: number): Value
+      begin(name)
+      check(name, input)
+      if not (rate > 0 and rate < math.huge) then
+        fail(name, `takes a rate above 0, not {rate}`)
+      end
+
+      plan(name, room(input), 1)
+      local kernel = kernels.centroid { columns = input.columns, rate = rate, subgroup = tools.subgroup }
+      add(name, kernel, input.each, { input = input.name, output = name })
+      return made(name, 1, input.each)
     end,
     softmax = function(_: Graph, name: string, input: Value): Value
       begin(name)

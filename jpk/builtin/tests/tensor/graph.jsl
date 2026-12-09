@@ -769,6 +769,92 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     )
   end)
 
+  suite.it('hears thousands of rows of samples in one run: spectra, mel bands, flux and centroids', function()
+    local size, count, bands, rate = 64, 2048, 8, 16000
+    local frequencies = size // 2 + 1
+    local filters = tensor.filterbank(size, bands, rate)
+    local held = device:buffer(math.ceil(buffer.len(filters) / 16) * 16, 'storage')
+    held:write(0, filters)
+    local graph = engine:graph { name = 'ears', batch = count }
+    local samples = graph:input('samples', size)
+    local spectrum = graph:spectrum('spectrum', samples)
+    graph:keep(spectrum)
+    graph:keep(graph:matmul('bands', spectrum, tensor.view(held, 0, 'f32', { bands, frequencies })))
+    graph:keep(graph:flux('flux', spectrum))
+    graph:keep(graph:centroid('centroid', spectrum, rate))
+    local model = graph:compile()
+    -- A tone that climbs row by row, and some noise.
+    local values: { number } = {}
+    for row = 0, count - 1 do
+      for sample = 0, size - 1 do
+        local tone = math.sin(2 * math.pi * (1 + row % 31) * sample / size)
+        values[row * size + sample + 1] = tone + (math.random() - 0.5) * 0.1
+      end
+    end
+
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    model:write('samples', written)
+    model:run(count)
+    local reads: { [string]: GpuRead } = {
+      spectrum = model:readLater 'spectrum',
+      bands = model:readLater 'bands',
+      flux = model:readLater 'flux',
+      centroid = model:readLater 'centroid',
+    }
+
+    local spectra = oracle.spectrum(values, size)
+    local weights: { number } = {}
+    for index = 1, bands * frequencies do
+      weights[index] = buffer.readf32(filters, (index - 1) * 4)
+    end
+
+    local energies: { number } = {}
+    for row = 0, count - 1 do
+      for band = 0, bands - 1 do
+        local sum = 0
+        for column = 1, frequencies do
+          sum += weights[band * frequencies + column] * spectra[row * frequencies + column]
+        end
+
+        table.insert(energies, sum)
+      end
+    end
+
+    -- Each sample is under 1.1, so a frequency's sum is under 71, off by a few spacings a stage.
+    local spread = (math.log(size, 2) + 8) * Unit * 71 * 4
+    local expected: { [string]: { values: { number }, allowed: (value: number) -> number } } = {
+      spectrum = { values = spectra, allowed = function() return spread end },
+      bands = { values = energies, allowed = function() return spread * frequencies end },
+      flux = { values = oracle.flux(spectra, frequencies), allowed = function() return spread * frequencies * 2 end },
+      centroid = {
+        values = oracle.centroid(spectra, frequencies, rate),
+        -- A row's magnitudes add up to 32 or more, which its error is shared out over.
+        allowed = function() return spread * frequencies * rate / 16 end,
+      },
+    }
+
+    for name, wanted in expected do
+      local found = reads[name]:wait()
+      for index, value in wanted.values do
+        local got = buffer.readf32(found, (index - 1) * 4)
+        if not (math.abs(got - value) <= wanted.allowed(value)) then
+          error(`{name}: element {index} is {got}, not {value}`)
+        end
+      end
+    end
+
+    expect(function()
+      local other = engine:graph { name = 'ears', batch = 1 }
+      other:spectrum('odd', other:input('three', 3))
+    end).toThrow(
+      'ears\'s odd: takes rows of a power of two of samples, and three has 3'
+    )
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')

@@ -273,6 +273,59 @@ function oracle.argmin(input: { number }, columns: number): { number }
   return output
 end
 
+--- The magnitude of each frequency of each row of `size` samples, a discrete Fourier transform
+--- taken the slow way: `size` / 2 + 1 a row.
+function oracle.spectrum(input: { number }, size: number): { number }
+  local output: { number } = {}
+  for first = 0, #input - 1, size do
+    for frequency = 0, size // 2 do
+      local real, imaginary = 0, 0
+      for sample = 0, size - 1 do
+        local angle = -2 * math.pi * frequency * sample / size
+        real += input[first + sample + 1] * math.cos(angle)
+        imaginary += input[first + sample + 1] * math.sin(angle)
+      end
+
+      table.insert(output, math.sqrt(real * real + imaginary * imaginary))
+    end
+  end
+
+  return output
+end
+
+--- What each row of `columns` rose by from the row before, 0 for the first.
+function oracle.flux(input: { number }, columns: number): { number }
+  local output: { number } = {}
+  for first = 0, #input - 1, columns do
+    local sum = 0
+    for column = 1, if first == 0 then 0 else columns do
+      sum += math.max(input[first + column] - input[first - columns + column], 0)
+    end
+
+    table.insert(output, sum)
+  end
+
+  return output
+end
+
+--- The frequency at the center of each row of `columns` magnitudes of samples taken `rate` times a
+--- second, 0 for a silent row.
+function oracle.centroid(input: { number }, columns: number, rate: number): { number }
+  local output: { number } = {}
+  local spacing = rate / math.max((columns - 1) * 2, 1)
+  for first = 0, #input - 1, columns do
+    local weighed, whole = 0, 0
+    for column = 1, columns do
+      weighed += (column - 1) * spacing * input[first + column]
+      whole += input[first + column]
+    end
+
+    table.insert(output, if whole > 0 then weighed / whole else 0)
+  end
+
+  return output
+end
+
 --- Each row of `columns` over the root of its mean square, times `weight`.
 function oracle.rmsNorm(input: { number }, columns: number, epsilon: number, weight: { number }): { number }
   local output: { number } = {}

@@ -3081,4 +3081,149 @@ function kernels.argmin(spec: { columns: number }): Kernel
   )
 end
 
+--- The cosine and sine of each angle a `spectrum` of `size` turns by, -2πk/`size` for k from 0 to
+--- half of `size`, as floats in pairs: made on the CPU, where they round once.
+function kernels.twiddles(size: number): buffer
+  local bytes = buffer.create(size * 4)
+  for index = 0, size // 2 - 1 do
+    local angle = -2 * math.pi * index / size
+    buffer.writef32(bytes, index * 8, math.cos(angle))
+    buffer.writef32(bytes, index * 8 + 4, math.sin(angle))
+  end
+
+  return bytes
+end
+
+--- The magnitude of each frequency of each row of `size` samples, a power of two: `size` / 2 + 1 of
+--- them, by a radix-2 fast Fourier transform in the memory a workgroup shares, 8 bytes a sample.
+--- `twiddles` holds what `kernels.twiddles` makes. A workgroup takes a row.
+function kernels.spectrum(spec: { size: number }): Kernel
+  local size = spec.size
+  local bits = math.log(size, 2)
+  if size < 2 or bits % 1 ~= 0 then
+    error(`@jess/tensor: spectrum takes a power of two of at least 2 samples, not {size}`)
+  end
+
+  local frequencies = size // 2 + 1
+  return compute(
+    `spectrum {size}`,
+    { Wide },
+    false,
+    { input = shader.float, twiddles = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, twiddles, index, row = frame.pass.input, frame.pass.twiddles, frame.index, frame.group.y
+      local real, imaginary = shader.shared(shader.float, size), shader.shared(shader.float, size)
+      -- Each sample goes to the place its index's bits reversed say, which the stages undo.
+      strided(size, index, function(place)
+        local reversed = uint(0)
+        for bit = 0, bits - 1 do
+          local set = shader.bitAnd(shader.shiftRight(place, uint(bit)), uint(1))
+          reversed = shader.bitOr(reversed, shader.shiftLeft(set, uint(bits - 1 - bit)))
+        end
+
+        shader.write(real, reversed, input[row * uint(size) + place])
+        shader.write(imaginary, reversed, shader.float(0))
+      end)
+
+      -- Stage by stage, each butterfly of two places `half` apart is one invocation's.
+      local half = 1
+      while half < size do
+        shader.barrier()
+        local stride = size // (half * 2)
+        strided(size // 2, index, function(butterfly)
+          local within = butterfly % uint(half)
+          local first = (butterfly / uint(half)) * uint(half * 2) + within
+          local second = first + uint(half)
+          local turn = within * uint(stride * 2)
+          local cosine, sine = twiddles[turn], twiddles[turn + uint(1)]
+          local otherReal, otherImaginary = real[second], imaginary[second]
+          local turnedReal = shader.var(cosine * otherReal - sine * otherImaginary).value
+          local turnedImaginary = shader.var(cosine * otherImaginary + sine * otherReal).value
+          local ownReal, ownImaginary = shader.var(real[first]).value, shader.var(imaginary[first]).value
+          shader.write(real, first, ownReal + turnedReal)
+          shader.write(imaginary, first, ownImaginary + turnedImaginary)
+          shader.write(real, second, ownReal - turnedReal)
+          shader.write(imaginary, second, ownImaginary - turnedImaginary)
+        end)
+
+        half *= 2
+      end
+
+      shader.barrier()
+      strided(frequencies, index, function(frequency)
+        local realValue, imaginaryValue = real[frequency], imaginary[frequency]
+        local magnitude = shader.sqrt(realValue * realValue + imaginaryValue * imaginaryValue)
+        shader.write(frame.pass.output, row * uint(frequencies) + frequency, magnitude)
+      end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
+--- How much each row of `columns` magnitudes, a spectrum, grew from the row before: the sum of
+--- what each rose by, and 0 for the first row of a run. A workgroup takes a row.
+function kernels.flux(spec: { columns: number, subgroup: number? }): Kernel
+  local columns = spec.columns
+  positive('flux', { columns = columns })
+  return compute(
+    `flux {columns} by {spec.subgroup or 1}`,
+    { Wide },
+    false,
+    { input = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, index, row = frame.pass.input, frame.index, frame.group.y
+      local first = row * uint(columns)
+      -- The first row is compared with itself, which rose by nothing.
+      local before = first - shader.select(shader.equal(row, uint(0)), uint(0), uint(columns))
+      local sum = shader.var(shader.float(0))
+      strided(columns, index, function(place)
+        sum:set(sum.value + shader.max(input[first + place] - input[before + place], shader.float(0)))
+      end)
+
+      local total = workgroup(sum.value, index, Wide, add, spec.subgroup)
+      shader.when(shader.equal(index, uint(0)), function() shader.write(frame.pass.output, row, total) end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
+--- The frequency at the center of each row of `columns` magnitudes, a spectrum of samples taken
+--- `rate` times a second: the mean of the frequencies, each weighed by its magnitude, and 0 for a
+--- silent row. A workgroup takes a row.
+function kernels.centroid(spec: { columns: number, rate: number, subgroup: number? }): Kernel
+  local columns, rate = spec.columns, spec.rate
+  positive('centroid', { columns = columns })
+  if not (rate > 0 and rate < math.huge) then
+    error(`@jess/tensor: centroid takes a rate above 0, not {rate}`)
+  end
+
+  -- A spectrum of `columns` frequencies is of (columns - 1) * 2 samples.
+  local spacing = rate / math.max((columns - 1) * 2, 1)
+  return compute(
+    `centroid {columns} {rate} by {spec.subgroup or 1}`,
+    { Wide },
+    false,
+    { input = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, index, row = frame.pass.input, frame.index, frame.group.y
+      local first = row * uint(columns)
+      local weighed, whole = shader.var(shader.float(0)), shader.var(shader.float(0))
+      strided(columns, index, function(place)
+        local magnitude = input[first + place]
+        weighed:set(weighed.value + shader.float(place) * spacing * magnitude)
+        whole:set(whole.value + magnitude)
+      end)
+
+      local top = workgroup(weighed.value, index, Wide, add, spec.subgroup)
+      local bottom = workgroup(whole.value, index, Wide, add, spec.subgroup)
+      local center = shader.select(shader.greater(bottom, shader.float(0)), top / bottom, shader.float(0))
+      shader.when(shader.equal(index, uint(0)), function() shader.write(frame.pass.output, row, center) end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
 return table.freeze(kernels)

@@ -500,6 +500,26 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('finds the spectrum of each row, of every size a workgroup holds on any device', function()
+    for _, size in { 2, 8, 256, 2048 } do
+      local input = random(size * 2, 1)
+      local frequencies = size // 2 + 1
+      local twiddles = arena:tensor('f32', { size })
+      twiddles.buffer:write(twiddles.offset, tensor.kernels.twiddles(size))
+      local output = held(nil, frequencies * 2)
+      local bindings = { input = held(input), twiddles = twiddles, output = output }
+      engine:bind(tensor.kernels.spectrum { size = size }, bindings):run(2)
+      -- Each stage adds a few spacings of a sum of at most `size`.
+      within(`spectrum {size}`, read(output, frequencies * 2), oracle.spectrum(input, size), function()
+        return (math.log(size, 2) + 4) * Unit * size * 4
+      end)
+    end
+
+    expect(function() tensor.kernels.spectrum { size = 12 } end).toThrow(
+      'spectrum takes a power of two of at least 2 samples, not 12'
+    )
+  end)
+
   suite.it('finds the squared distance from each row to each point', function()
     local columns, points, rows = 5, 7, 3
     local input, places = random(rows * columns, 3), random(points * columns, 3)
