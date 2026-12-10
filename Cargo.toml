@@ -46,7 +46,7 @@ gpu = ["dep:wgpu", "dep:pollster"]
 # Native windows through winit, with a GPU surface each and their keyboard and pointer as input.
 # On by default: X11 and Wayland are loaded at run time, so a jess on a machine with no display
 # still starts, and refuses a window when asked for one.
-window = ["gpu", "dep:winit"]
+window = ["gpu", "dep:winit", "dep:x11rb"]
 
 [dependencies]
 clap = { version = "^4.5", features = ["derive", "env", "wrap_help"] }
@@ -73,6 +73,9 @@ libc = "^0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = { version = "^0.13", optional = true }
+# Only to ask an X server which GPU it renders on (DRI3), so the default device can present to its
+# windows; winit already brings it for X11.
+x11rb = { version = "^0.13.2", default-features = false, features = ["dri3"], optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 gilrs = { version = "^0.11", optional = true }

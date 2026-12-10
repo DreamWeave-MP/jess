@@ -16,7 +16,7 @@ use l3i::userdata::{Owned, Userdata};
 
 use super::pipeline::options;
 use super::resources::shown;
-use crate::gpu::{DrawSets, Gpu, Power};
+use crate::gpu::{DrawSets, Gpu, GpuInfo, Power};
 use crate::lua::{error, push_table};
 
 /// The GPU a runtime opened, shared by every handle to it, and the draw sets made on it.
@@ -37,18 +37,20 @@ unsafe impl Userdata for LuaGpuDevice {
 pub struct SharedDevice(Mutex<Option<Arc<Gpu>>>);
 
 impl SharedDevice {
-    /// The domain's device, opened now on the adapter `power` prefers if no generation has opened
-    /// it yet. Once it is open, whichever adapter it is on is the one every generation gets.
+    /// The domain's device, opened now if no generation has opened it yet: on the adapter `power`
+    /// prefers, or without one as [`Gpu::for_windows`] does for a generation that may open
+    /// `windows` and [`Gpu::headless`] for one that may not. Once it is open, whichever adapter it
+    /// is on is the one every generation gets.
     ///
     /// # Errors
     ///
     /// As [`Gpu::headless`].
-    pub fn device(&self, power: Power) -> Result<Arc<Gpu>, crate::gpu::GpuError> {
+    pub fn device(&self, power: Option<Power>, windows: bool) -> Result<Arc<Gpu>, crate::gpu::GpuError> {
         let mut shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gpu) = &*shared {
             return Ok(Arc::clone(gpu));
         }
-        let gpu = Arc::new(Gpu::headless_with(power)?);
+        let gpu = Arc::new(open(power, windows)?);
         *shared = Some(Arc::clone(&gpu));
         drop(shared);
         Ok(gpu)
@@ -66,27 +68,37 @@ impl SharedDevice {
 pub struct Opened(Rc<RefCell<Option<LuaGpuDevice>>>);
 
 impl Opened {
-    /// The runtime's device, opened on the first call on the adapter `power` prefers (low power
-    /// without one): the domain's, under a domain that shares one, and the runtime's own
+    /// The runtime's device, opened on the first call on the adapter `power` prefers, or without
+    /// one where [`open`] says: the domain's, under a domain that shares one, and the runtime's own
     /// otherwise. Its draw sets are the runtime's either way. Asking an open device for another
-    /// adapter than it was opened on is an error, not a quiet second best.
-    pub fn device(&self, power: Option<Power>) -> l3i::Result<Owned<LuaGpuDevice>> {
+    /// adapter than it answers to is an error, not a quiet second best.
+    pub fn device(&self, power: Option<Power>, windows: bool) -> l3i::Result<Owned<LuaGpuDevice>> {
         let mut opened = self.0.borrow_mut();
         if let Some(device) = &*opened {
-            return same(device.gpu.as_ref(), power).map(|()| Owned(device.clone()));
+            return same(device.gpu.info(), power).map(|()| Owned(device.clone()));
         }
-        let wanted = power.unwrap_or_default();
         let gpu = crate::runtime::service::<SharedDevice>()
-            .map_or_else(|| Gpu::headless_with(wanted).map(Arc::new), |shared| shared.device(wanted))
+            .map_or_else(|| open(power, windows).map(Arc::new), |shared| shared.device(power, windows))
             .map_err(|problem| error(format!("jess.gpu.device: {problem}")))?;
         // A domain's device may have been opened by an earlier generation, on another adapter.
-        same(gpu.as_ref(), power)?;
+        same(gpu.info(), power)?;
         let device = LuaGpuDevice {
             gpu,
             sets: Arc::new(DrawSets::new()),
         };
         *opened = Some(device.clone());
         Ok(Owned(device))
+    }
+}
+
+/// A new device: on the adapter `power` prefers where a script asks for one, exactly as on any
+/// other; else, for a script that may open `windows`, where they can be presented
+/// ([`Gpu::for_windows`]); else the low-power one, without asking any display ([`Gpu::headless`]).
+fn open(power: Option<Power>, windows: bool) -> Result<Gpu, crate::gpu::GpuError> {
+    match power {
+        Some(power) => Gpu::headless_with(power),
+        None if windows => Gpu::for_windows(),
+        None => Gpu::headless(),
     }
 }
 
@@ -109,18 +121,28 @@ pub fn power(call: &Call<'_>, given: Option<ValueView<'_>>) -> l3i::Result<Optio
     })
 }
 
-/// Whether `gpu` is on the adapter `power` asks for: nothing asked is always so.
-fn same(gpu: &Gpu, power: Option<Power>) -> l3i::Result<()> {
-    let info = gpu.info();
-    match power {
-        Some(power) if power != info.power => Err(error(format!(
+/// Whether the device `info` describes is on the adapter `power` asks for: nothing asked is always
+/// so, and asking for a power is so only where the device answers to that one. Every generation
+/// of a domain checks the one device's info, so each gets the same answer.
+fn same(info: &GpuInfo, power: Option<Power>) -> l3i::Result<()> {
+    let Some(power) = power else {
+        return Ok(());
+    };
+    match info.power {
+        Some(open) if open == power => Ok(()),
+        Some(open) => Err(error(format!(
             "jess.gpu.device: the device is already open on the {}-power adapter ({}), so it can't be {}-power: \
              ask for power on the first call, before anything opens it",
-            info.power.name(),
+            open.name(),
             info.name,
             power.name()
         ))),
-        _ => Ok(()),
+        None => Err(error(format!(
+            "jess.gpu.device: the device is already open on the GPU the X server renders on ({}), which isn't \
+             the {}-power adapter: ask for power on the first call, before anything opens it",
+            info.name,
+            power.name()
+        ))),
     }
 }
 
@@ -168,7 +190,10 @@ pub fn describe(d: &mut ExtensionDescriptor) {
         .getter("kind", |this: &LuaGpuDevice| this.gpu.info().kind.name())
         .untyped();
     device
-        .getter("power", |this: &LuaGpuDevice| this.gpu.info().power.name())
+        .getter("power", |this: &LuaGpuDevice| this.gpu.info().power.map(Power::name))
+        .untyped();
+    device
+        .getter("display", |this: &LuaGpuDevice| this.gpu.info().display)
         .untyped();
     device.getter("limits", limits).untyped();
     device
@@ -262,4 +287,63 @@ fn counts(call: &Call<'_>, counts: crate::gpu::LiveCounts) -> l3i::Result<StackR
         Ok(())
     })?;
     Ok(StackResults)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::DeviceKind;
+
+    fn info(power: Option<Power>, display: bool) -> GpuInfo {
+        GpuInfo {
+            name: "adapter".to_owned(),
+            backend: "vulkan",
+            kind: DeviceKind::Discrete,
+            power,
+            display,
+            max_texture_size: 1,
+            max_texture_layers: 1,
+            max_buffer_size: 1,
+            max_workgroups: 1,
+            timestamps: false,
+            indirect_first_instance: false,
+            base_vertex: false,
+            depth_bias_clamp: false,
+        }
+    }
+
+    /// A device answers to exactly the power it reports: unasked, it is always the one; asked, only
+    /// where it reports that power, however it came to be on its adapter.
+    #[test]
+    fn a_device_is_asked_for_only_by_the_power_it_reports() {
+        let opened = [
+            (info(Some(Power::Low), false), "opened as asked, or low power unasked"),
+            (info(Some(Power::High), false), "opened as asked for high power"),
+            (
+                info(Some(Power::High), true),
+                "moved to the display's GPU, which high power chooses",
+            ),
+            (
+                info(Some(Power::Low), true),
+                "moved to the display's GPU, which low power chooses",
+            ),
+            (info(None, true), "moved to the display's GPU, which neither chooses"),
+        ];
+        for (info, how) in &opened {
+            assert!(same(info, None).is_ok(), "{how}: unasked");
+            for power in [Power::Low, Power::High] {
+                let answered = same(info, Some(power));
+                assert_eq!(answered.is_ok(), info.power == Some(power), "{how}: {}", power.name());
+            }
+        }
+        let refused = same(&info(None, true), Some(Power::Low)).unwrap_err().to_string();
+        assert!(refused.contains("the GPU the X server renders on (adapter)"), "{refused}");
+        let refused = same(&info(Some(Power::High), true), Some(Power::Low))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("already open on the high-power adapter (adapter)"),
+            "{refused}"
+        );
+    }
 }

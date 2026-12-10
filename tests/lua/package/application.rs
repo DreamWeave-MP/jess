@@ -1689,6 +1689,12 @@ fn a_restart_keeps_the_gpu_device_and_releases_what_the_old_generation_made() {
     let mut application = launch(&request(&root, "app", &[]));
     let shared = application.domain().service::<jess::lua::SharedDevice>().unwrap();
     let first = shared.opened().expect("the first generation opened the device");
+    // A target that may open no window opens what `Gpu::headless` does, without asking a display
+    // or reporting `gpu.window` denied.
+    assert_eq!(first.info().power, Some(jess::gpu::Power::Low));
+    assert!(!first.info().display);
+    let denied = application.diagnostics();
+    assert!(!denied.iter().any(|said| said.contains("gpu.window")), "{denied:?}");
     assert_eq!(
         first.live(),
         jess::gpu::LiveCounts {

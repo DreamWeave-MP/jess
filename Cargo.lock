@@ -1214,6 +1214,7 @@ dependencies = [
  "toml",
  "wgpu",
  "winit",
+ "x11rb",
 ]
 
 [[package]]
