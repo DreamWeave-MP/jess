@@ -1,0 +1,90 @@
+--!strict
+--[[
+What the row passes of @jess/tensor take on the GPU, in batch graphs of fixed shapes:
+
+  jess run tools/bench/tensor-rows.jsl [low|high]
+
+Each line is a pass and the median of 41 runs of `GpuPlan:timings`, after 5 runs that warm the GPU
+up. It can't see time before a pass starts, how hot the GPU is, or who else is using it. The driver
+isn't reported: note it with the numbers. A build without the verified toolchain is refused.
+]]
+
+local tensor = require '@jess/tensor'
+
+if not jess.bench.verified then
+  error('tensor rows bench: this jess was built without the verified toolchain: measure on a release', 0)
+end
+
+local Warm, Runs = 5, 41
+
+local asked = ...
+local device = jess.gpu.device { power = if asked == 'low' then 'low' else 'high' }
+local engine = tensor.engine(device)
+print(`{device.name} ({device.backend}), milliseconds`)
+
+--- Rows of a pattern that isn't flat, so no reduction meets only equals.
+local function rowsOf(count: number, columns: number): buffer
+  local bytes = buffer.create(count * columns * 4)
+  for index = 0, count * columns - 1 do
+    buffer.writef32(bytes, index * 4, math.sin(index * 0.618) * 4)
+  end
+
+  return bytes
+end
+
+local function measure(title: string, batch: number, columns: number, build: (graph: tensor.Graph, input: tensor.Value) -> ())
+  local graph = engine:graph { name = title, batch = batch, timed = true }
+  build(graph, graph:input('rows', columns))
+  local model = graph:compile()
+  model:write('rows', rowsOf(batch, columns))
+  local times: { [string]: { number } } = {}
+  local order: { string } = {}
+  for run = 1, Warm + Runs do
+    model:run(batch)
+    for _, timing in model.plans[1]:timings() or {} do
+      if run <= Warm then
+        continue
+      end
+
+      if not times[timing.pass] then
+        times[timing.pass] = {}
+        table.insert(order, timing.pass)
+      end
+
+      table.insert(times[timing.pass], timing.ms or 0)
+    end
+  end
+
+  for _, pass in order do
+    local spent = times[pass]
+    table.sort(spent)
+    print(string.format('%s: %s %.4f', title, pass, spent[#spent // 2 + 1]))
+  end
+end
+
+local arena = engine:arena()
+for _, shape in { { 16384, 16, 64 }, { 4096, 128, 256 } } do
+  local batch, columns, count = shape[1], shape[2], shape[3]
+  local points = arena:tensor('f32', { count, columns })
+  points.buffer:write(points.offset, rowsOf(count, columns))
+  measure(`k-means {batch}x{columns} to {count}`, batch, columns, function(graph, input)
+    local apart = graph:distance('apart', input, points)
+    graph:keep(graph:means('means', input, graph:argmin('nearest', apart), count))
+    graph:keep(graph:least('closest', apart, 8))
+  end)
+end
+
+for _, shape in { { 16384, 64 }, { 1024, 4096 } } do
+  local batch, columns = shape[1], shape[2]
+  measure(`rows {batch}x{columns}`, batch, columns, function(graph, input)
+    graph:keep(graph:softmax('softmax', input))
+    graph:keep(graph:sumRows('sum', input))
+    graph:keep(graph:transpose('turned', input))
+  end)
+end
+
+measure('sound 2048x1024', 2048, 1024, function(graph, input)
+  local spectrum = graph:spectrum('spectrum', input)
+  graph:keep(graph:flux('flux', spectrum))
+  graph:keep(graph:centroid('centroid', spectrum, 48000))
+end)
