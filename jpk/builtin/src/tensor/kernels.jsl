@@ -3272,8 +3272,12 @@ function kernels.transpose(spec: { rows: number, columns: number, counted: boole
       local column = frame.group.x * uint(Side) + across
       local counting = rowsOf(frame, rows, spec.counted)
       shader.when(shader.logicalAnd(shader.less(row, uint(rows)), shader.less(column, uint(columns))), function()
-        local value = shader.select(shader.less(row, counting), input[row * uint(columns) + column], shader.float(0))
-        shader.write(tile, down * uint(Side + 1) + across, value)
+        -- A row past the run may lie past what its buffer holds in a run of one: only read before it.
+        local place = down * uint(Side + 1) + across
+        shader.write(tile, place, shader.float(0))
+        shader.when(shader.less(row, counting), function()
+          shader.write(tile, place, input[row * uint(columns) + column])
+        end)
       end)
 
       shader.barrier()

@@ -1060,6 +1060,75 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     expect(function() graph:least('many', apart, 5) end).toThrow('groups\'s many: takes from 1 to the 4 of a row, not 5')
   end)
 
+  suite.it('turns and groups a product it does not keep, at every count, cut or not', function()
+    local width, batch = 8, 64
+    local weights = matrix('f32', width, width, 1)
+    local matrixValues: { number } = {}
+    for index = 1, width * width do
+      matrixValues[index] = buffer.readf32(weights.bytes, (index - 1) * 4)
+    end
+
+    for _, slices in { 1, 2 } do
+      local graph = engine:graph { name = 'turns', batch = batch, slices = slices }
+      local product = graph:matmul('product', graph:input('rows', width), weights.tensor)
+      graph:keep(graph:transpose('turned', product))
+      graph:keep(graph:means('groups', product, graph:argmin('nearest', product), width))
+      local model = graph:compile()
+      for _, count in { 64, 7, 1, 64 } do
+        -- Rows past the run hold what a run of all of them left: far from anything this one makes.
+        local values: { number } = {}
+        for index = 1, width * count do
+          values[index] = if count == batch then 1000 + index else math.random() * 2 - 1
+        end
+
+        local written = words(values)
+        model:write('rows', written)
+        model:run(count)
+        local turned, groups = model:read 'turned', model:read 'groups'
+        local products: { number } = {}
+        for row = 0, batch - 1 do
+          for column = 0, width - 1 do
+            local found = buffer.readf32(turned, (column * batch + row) * 4)
+            if row >= count then
+              expect(found).toBe(0)
+              continue
+            end
+
+            local sum, size = 0, 0
+            for inner = 1, width do
+              local term = matrixValues[column * width + inner] * buffer.readf32(written, (row * width + inner - 1) * 4)
+              sum += term
+              size += math.abs(term)
+            end
+
+            if not (math.abs(found - sum) <= (width + 2) * Unit * size) then
+              error(`{slices} slices, {count} rows: turned row {row}, column {column} is {found}, not {sum}`)
+            end
+
+            products[row * width + column + 1] = found
+          end
+        end
+
+        -- Groups are held to the GPU's own products: their counts exactly, and their means within a
+        -- spacing of the largest product for each row added.
+        local largest = 0
+        for _, value in products do
+          largest = math.max(largest, math.abs(value))
+        end
+
+        local wanted = oracle.means(products, width, oracle.argmin(products, width), width)
+        for index, value in wanted do
+          local found = buffer.readf32(groups, (index - 1) * 4)
+          if index % (width + 1) == 0 then
+            expect(found).toBe(value)
+          elseif not (math.abs(found - value) <= (count + 2) * Unit * largest) then
+            error(`{slices} slices, {count} rows: group number {index} is {found}, not {value}`)
+          end
+        end
+      end
+    end
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')
