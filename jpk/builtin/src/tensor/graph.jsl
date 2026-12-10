@@ -158,12 +158,13 @@ export type Graph = {
   flux: (self: Graph, name: string, input: Value) -> Value,
   --- The frequency at the center of each row of a spectrum of samples taken `rate` times a second.
   centroid: (self: Graph, name: string, input: Value, rate: number) -> Value,
-  --- `matmul` by `weights`, the vector `bias` added, then the chain step `activation`: the product
-  --- is named `{name} product`.
+  --- `matmul` by `weights`, the vector `bias` added, then the chain step `activation`. The passes it
+  --- takes and the values it makes on the way are its own business: their names begin with `name`,
+  --- and they may change.
   dense: (self: Graph, name: string, input: Value, weights: Weights, bias: Weights?, activation: string?) -> Value,
   --- The next state of a gated recurrent unit, from each row of `input` and of `state`: z and r the
-  --- sigmoids of the update and reset gates, n the tanh of the candidate, (1 - z)·n + z·state. The
-  --- values it makes on the way are named after it.
+  --- sigmoids of the update and reset gates, n the tanh of the candidate, (1 - z)·n + z·state. As
+  --- `dense`, what it makes on the way is its own business.
   gru: (self: Graph, name: string, input: Value, state: Value, weights: Recurrent) -> Value,
   --- The answer of each head, over a cache of its own.
   attention: (
@@ -288,6 +289,8 @@ local function graph(tools: Tools, options: Options): Graph
   -- The rows of the smallest matrix an index is looked up in.
   local rowsLeast = math.huge
   local compiled = false
+  -- The values of an index and the bits of a value, as argmin and least make them.
+  local indexed: { [string]: boolean } = {}
 
   local function fail(name: string, problem: string): never
     error(`@jess/tensor: {title}'s {name}: {problem}`)
@@ -343,6 +346,11 @@ local function graph(tools: Tools, options: Options): Graph
   local runCount = device:buffer(16, 'storage')
 
   local function begin(name: string)
+    -- The model holds what the graph was when it compiled: a node after it would be in neither.
+    if compiled then
+      fail(name, 'the graph is compiled, and takes no more nodes')
+    end
+
     if values[name] then
       fail(name, 'another node has its name')
     end
@@ -463,6 +471,15 @@ local function graph(tools: Tools, options: Options): Graph
 
   --- The rows a value has room for.
   local function room(value: Value): number return value.rows or if value.each then positions else 1 end
+
+  --- What rows `value` has, said.
+  local function rowsOf(value: Value): string
+    if value.rows then
+      return `{value.rows} rows of its own`
+    end
+
+    return if value.each then 'a row for each position' else 'one row'
+  end
 
   --- Plans `name`, of `columns` a row and as many rows as `like`: all of them in a run of one too,
   --- where `like` has a number of its own.
@@ -592,12 +609,12 @@ local function graph(tools: Tools, options: Options): Graph
     local bindings: { [string]: Binding } = { output = name }
     for index, input in inputs do
       check(name, input)
-      if input.columns ~= first.columns or input.each ~= first.each then
+      if input.columns ~= first.columns then
         fail(name, `{input.name} is {input.columns} a row, and {first.name} {first.columns}`)
       end
 
-      if input.rows ~= first.rows then
-        fail(name, `{input.name} has {room(input)} rows, and {first.name} {room(first)}`)
+      if input.each ~= first.each or input.rows ~= first.rows then
+        fail(name, `{input.name} has {rowsOf(input)}, and {first.name} {rowsOf(first)}`)
       end
 
       bindings[`input{index}`] = input.name
@@ -837,6 +854,7 @@ local function graph(tools: Tools, options: Options): Graph
       sized(name, input, 2)
       add(name, kernels.argmin { columns = input.columns }, input.each, { input = input.name, output = name })
       passes[#passes].rows = input.rows
+      indexed[name] = true
       return made(name, 2, input.each, input.rows)
     end,
     least = function(_: Graph, name: string, input: Value, most: number): Value
@@ -849,6 +867,7 @@ local function graph(tools: Tools, options: Options): Graph
       sized(name, input, most * 2)
       add(name, kernels.least { columns = input.columns, most = most }, input.each, { input = input.name, output = name })
       passes[#passes].rows = input.rows
+      indexed[name] = true
       return made(name, most * 2, input.each, input.rows)
     end,
     transpose = function(_: Graph, name: string, input: Value): Value
@@ -869,8 +888,13 @@ local function graph(tools: Tools, options: Options): Graph
       begin(name)
       check(name, input)
       check(name, assignment)
-      if assignment.columns ~= 2 or assignment.each ~= input.each or assignment.rows ~= input.rows then
-        fail(name, `takes an assignment of an index and bits for each row of {input.name}, as argmin gives`)
+      -- Any value of two columns has the shape of one: only what argmin made reads as indices.
+      if not indexed[assignment.name] or assignment.columns ~= 2 then
+        fail(name, `takes an assignment argmin or a least of 1 made, and {assignment.name} isn't one`)
+      end
+
+      if assignment.each ~= input.each or assignment.rows ~= input.rows then
+        fail(name, `takes an assignment for each row of {input.name}, which has {rowsOf(input)}`)
       end
 
       if groups < 1 or groups % 1 ~= 0 then
@@ -946,6 +970,11 @@ local function graph(tools: Tools, options: Options): Graph
       local problem = if activation then kernels.stepProblem(steps[1], 1) else nil
       if problem then
         fail(name, problem)
+      end
+
+      -- With nothing to add or apply, the product is all of it, and no pass copies it.
+      if not bias and not activation then
+        return self:matmul(name, input, weights)
       end
 
       return chained(name, { self:matmul(`{name} product`, input, weights) }, steps, bias)
@@ -1148,6 +1177,10 @@ local function graph(tools: Tools, options: Options): Graph
     end,
     keep = function(_: Graph, value: Value)
       check('keep', value)
+      if compiled then
+        fail('keep', 'the graph is compiled, and keeps nothing more')
+      end
+
       local described = buffers[value.name]
       if not described.kept then
         -- Counted as transient when it was made: kept, it is held all the while.
@@ -1460,6 +1493,10 @@ local function graph(tools: Tools, options: Options): Graph
 
         local looks = rowsLeast ~= math.huge
         local now: number, first = 0, position or 0
+        if batch and first ~= 0 then
+          error(`@jess/tensor: {title} is a batch, whose rows have no positions: a run starts at none, not {first}`)
+        end
+
         if type(given) == 'number' then
           if looks then
             error(`@jess/tensor: {title} looks up indices, so a run is given them, not a count`)

@@ -764,7 +764,10 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       expect(buffer.readu32(nearest, (row - 1) * 8)).toBe(place)
     end
 
-    expect(function() graph:distance('far', rows, matrix('f32', points, columns + 1, 1).tensor) end).toThrow(
+    expect(function()
+      local other = engine:graph { name = 'means', batch = 1 }
+      other:distance('far', other:input('rows', columns), matrix('f32', points, columns + 1, 1).tensor)
+    end).toThrow(
       'means\'s far: takes f32 points of 6, as rows has, not f32 of 7'
     )
   end)
@@ -1057,7 +1060,11 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       local other = engine:graph { name = 'groups', batch = 4 }
       other:matmul('wide', other:transpose('turned', other:input('rows', 4)), places.tensor)
     end).toThrow('groups\'s wide: takes the rows of a run or one, and turned has 4 of its own')
-    expect(function() graph:least('many', apart, 5) end).toThrow('groups\'s many: takes from 1 to the 4 of a row, not 5')
+
+    expect(function()
+      local other = engine:graph { name = 'groups', batch = 1 }
+      other:least('many', other:input('rows', 4), 5)
+    end).toThrow('groups\'s many: takes from 1 to the 4 of a row, not 5')
   end)
 
   suite.it('turns and groups a product it does not keep, at every count, cut or not', function()
@@ -1127,6 +1134,46 @@ suite.describe('@jess/tensor graphs on a GPU', function()
         end
       end
     end
+  end)
+
+  suite.it('refuses a batch a position, a compiled graph more nodes, and a means any assignment', function()
+    local weights = matrix('f32', 4, 4, 1)
+    local graph = engine:graph { name = 'strict', batch = 4 }
+    local rows = graph:input('rows', 4)
+    local layer = graph:dense('layer', rows, weights.tensor)
+    -- A dense layer of nothing more than its product makes nothing more, so its name is free.
+    graph:input('layer product', 4)
+    expect(function() graph:chain('mixed', { rows, graph:sumRows('sums', graph:transpose('turned', rows)) }, {}) end).toThrow(
+      'strict\'s mixed: sums is 1 a row, and rows 4'
+    )
+
+    local single = graph:last('single', rows)
+    expect(function() graph:chain('mixed', { rows, single }, {}) end).toThrow(
+      'strict\'s mixed: single has one row, and rows a row for each position'
+    )
+
+    expect(function() graph:means('groups', rows, graph:input('pairs', 2), 4) end).toThrow(
+      'strict\'s groups: takes an assignment argmin or a least of 1 made, and pairs isn\'t one'
+    )
+
+    expect(function() graph:means('groups', rows, graph:least('nearest', rows, 2), 4) end).toThrow(
+      'strict\'s groups: takes an assignment argmin or a least of 1 made, and nearest isn\'t one'
+    )
+
+    graph:keep(graph:means('groups', rows, graph:least('first', rows, 1), 4))
+    graph:keep(layer)
+    local model = graph:compile()
+    expect(function() graph:input('late', 4) end).toThrow('strict\'s late: the graph is compiled, and takes no more nodes')
+    expect(function() graph:keep(rows) end).toThrow('strict\'s keep: the graph is compiled, and keeps nothing more')
+    model:write('rows', words { 1, 2, 3, 4, 5, 6, 7, 8 })
+    model:write('layer product', words { 1, 2, 3, 4, 5, 6, 7, 8 })
+    model:write('pairs', words { 1, 2, 3, 4 })
+    expect(function() model:run(2, 2) end).toThrow(
+      'strict is a batch, whose rows have no positions: a run starts at none, not 2'
+    )
+
+    model:run(2)
+    model:run(2, 0)
   end)
 
   suite.it('refuses positions past what it has room for', function()
