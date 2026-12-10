@@ -5,6 +5,8 @@ local tensor = require '@jess/tensor'
 
 local Rate, Size, Slices, Every, Loops = 48000, 256, 4, 8, 3
 local Frames = Rate * 2
+-- How far ahead of the clock every command is stamped: more than a device period and a slow frame.
+local Lead = Rate // 4
 local Rows = Frames // Size
 
 -- Two seconds of a tone that climbs and falls, played on a loop.
@@ -24,18 +26,19 @@ model:write('samples', samples)
 
 -- Compiling takes a while on some adapters, so the tone starts once the model is ready.
 local context = audio.output { device = 'null', rate = Rate }
-local voice = context:play(audio.pcm(samples, { format = 'f32', channels = 1, rate = Rate }), { loop = true })
-local started = context:now()
+local started = context:now() + Lead
+local sound = audio.pcm(samples, { format = 'f32', channels = 1, rate = Rate })
+local voice = context:play(sound, { loop = true, at = started })
 
 local partway = false
 local scheduled = 0
 local centroids: buffer?
 local reading: GpuRead?
 
--- Pans the next loop after `now` from left to right as the tone's centroid rises, each command
--- stamped ahead of the frame it lands on, so nothing waits on this script.
+-- Pans the first loop that starts `Lead` or more ahead from left to right as the tone's centroid
+-- rises: every command lands on its frame however late in a frame this runs.
 local function schedule(found: buffer)
-  local loop = math.floor((context:now() - started) / Frames) + 1
+  local loop = math.max(math.ceil((context:now() + Lead - started) / Frames), 1)
   if loop <= scheduled or loop > Loops then
     return
   end
@@ -55,6 +58,7 @@ end
 -- One slice a frame, or one look at whether the answer is here: never a wait.
 local function update()
   if context:now() - started >= (Loops + 1) * Frames then
+    print(`late commands: {context:stats().late}`)
     application.exit(0)
     return
   end

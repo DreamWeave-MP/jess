@@ -78,8 +78,9 @@ the surest row gives its class 0.366
 
 The weights are random, so every row is unsure of everything and your numbers differ; trained weights written into the same tensors give the same graph a meaning.
 
-- **`batch` is room, not a count.** The graph is planned once for `Batch` rows, and `model:run(count)` runs as many as were written, so a short last batch costs no recompile. It refuses more rows than the last `write` gave it.
-- **`dense` is `matmul`, a bias, and an activation** in two passes: its product is a value of its own, named `{name} product`. `softmax`, `maxRows`, `sumRows`, and `meanRows` work along each row.
+- **`batch` is room, not a count.** The graph is planned once for `Batch` rows, and `model:run(count)` runs the first `count` of the rows last written, which may be fewer than were written but never more, so a short last batch costs no recompile.
+- **Read only the rows you ran.** `read` gives back the whole of a value's buffer, room for every row of the batch: past `count` are rows of earlier runs, or nothing. The loops above stop at `count` for that reason.
+- **`dense` is `matmul`, a bias, and an activation.** How it does that is its own business, and may change. `softmax`, `maxRows`, `sumRows`, and `meanRows` work along each row.
 - **Read later where there are frames.** `readLater` returns at once and `wait` or `poll` gives the bytes; `read` waits for the GPU, which is fine in a script like this one and not in an application drawing a window.
 
 The fixture is `tests/fixtures/docs/score-rows.jsl`. The [tensor reference](@/docs/api/tensor.md) lists every node a graph has.

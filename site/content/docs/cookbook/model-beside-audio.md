@@ -46,6 +46,8 @@ local tensor = require '@jess/tensor'
 
 local Rate, Size, Slices, Every, Loops = 48000, 256, 4, 8, 3
 local Frames = Rate * 2
+-- How far ahead of the clock every command is stamped: more than a device period and a slow frame.
+local Lead = Rate // 4
 local Rows = Frames // Size
 
 -- Two seconds of a tone that climbs and falls, played on a loop.
@@ -65,18 +67,19 @@ model:write('samples', samples)
 
 -- Compiling takes a while on some adapters, so the tone starts once the model is ready.
 local context = audio.output { device = 'null', rate = Rate }
-local voice = context:play(audio.pcm(samples, { format = 'f32', channels = 1, rate = Rate }), { loop = true })
-local started = context:now()
+local started = context:now() + Lead
+local sound = audio.pcm(samples, { format = 'f32', channels = 1, rate = Rate })
+local voice = context:play(sound, { loop = true, at = started })
 
 local partway = false
 local scheduled = 0
 local centroids: buffer?
 local reading: GpuRead?
 
--- Pans the next loop after `now` from left to right as the tone's centroid rises, each command
--- stamped ahead of the frame it lands on, so nothing waits on this script.
+-- Pans the first loop that starts `Lead` or more ahead from left to right as the tone's centroid
+-- rises: every command lands on its frame however late in a frame this runs.
 local function schedule(found: buffer)
-  local loop = math.floor((context:now() - started) / Frames) + 1
+  local loop = math.max(math.ceil((context:now() + Lead - started) / Frames), 1)
   if loop <= scheduled or loop > Loops then
     return
   end
@@ -96,6 +99,7 @@ end
 -- One slice a frame, or one look at whether the answer is here: never a wait.
 local function update()
   if context:now() - started >= (Loops + 1) * Frames then
+    print(`late commands: {context:stats().late}`)
     application.exit(0)
     return
   end
@@ -128,15 +132,17 @@ jess package run listen
 
 ```text
 listening
-loop 1: 47 pans, from frame 97440
-loop 2: 47 pans, from frame 193440
-loop 3: 47 pans, from frame 289440
+loop 1: 47 pans, from frame 108480
+loop 2: 47 pans, from frame 204480
+loop 3: 47 pans, from frame 300480
+late commands: 0
 ```
 
-The frames differ with the device's latency. Without `device = 'null'` it plays through your speakers, and the tone wanders from left to right as it climbs.
+The frames differ with the device and with how long the model took to compile. Without `device = 'null'` it plays through your speakers, and the tone wanders from left to right as it climbs.
 
 - **Never wait on the GPU in a frame.** `model:read` and `GpuRead:wait` block the script until the GPU is done; `readLater` and `poll` don't. The audio keeps playing either way, but nothing new reaches it while the script waits.
-- **Stamp commands ahead.** A command with an `at` lands on that frame exactly, however late in the frame the script sent it. Schedule what a result means for audio far enough ahead (here, the next pass of the loop) that a slow frame never matters, and send each batch in one `group`.
-- **Size slices to the frame.** One slice is submitted a frame, and a frame that draws waits for it. Make the graph `timed` while choosing `slices`, and read `model.plans[i]:timings()` on the adapters you care about; [Generate and keep drawing](@/docs/cookbook/generate-text.md) does the same with a window.
+- **Stamp everything ahead, the start too.** A command with an `at` lands on that frame exactly, and `now` is only the next frame the engine renders, not when a command sent now arrives: so the voice starts at a frame `Lead` ahead, and the pans go to the first loop starting `Lead` or more ahead, never the one about to begin. `Lead` must outlast the device's period and the slowest frame you expect; `stats().late` counts the commands that didn't, which ran on the next frame instead. Send each batch in one `group`.
+- **Size slices to the frame, and know what they can't do.** One slice is submitted a frame, and a frame that draws waits for it. Slices move whole passes: a graph of two passes, like this one, has at most two slices with anything in them, and no slice is cheaper than its dearest pass. Make the graph `timed` while choosing `slices`, and read `model.plans[i]:timings()` on the adapters you care about; [Generate and keep drawing](@/docs/cookbook/generate-text.md) does the same with a window.
+- **Not waiting isn't free.** Submitting a slice and starting a read are work for the CPU, and a software GPU (lavapipe, WARP) does all of it there, beside the mixer. The mixer never waits for the GPU, but a machine short of CPU can still miss audio deadlines: watch `stats().late` on the machines you ship to.
 
 The fixture is `tests/fixtures/docs/model-beside-audio`. The [tensor reference](@/docs/api/tensor.md) describes graphs and their slices, and [@jess/audio](@/docs/api/audio.md) the sample clock.
