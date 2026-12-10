@@ -437,6 +437,65 @@ suite.describe('@jess/tensor on a GPU', function()
     expect({ found[2], found[3], found[4] }).toEqual({ 0, 3, 0 })
   end)
 
+  suite.it('selects exactly: abs, relu, min, max, clamp and where keep the bits they choose', function()
+    -- Subnormals too, which a device may take for 0 in arithmetic, and so in a comparison.
+    local tiny, smallest = 2 ^ -149, 2 ^ -126
+    local specials = exactly {
+      0,
+      -0.0,
+      tiny,
+      2 * tiny,
+      -tiny,
+      -2 * tiny,
+      smallest,
+      -smallest,
+      math.huge,
+      -math.huge,
+      0 / 0,
+      1,
+      -1,
+      3,
+      3.5,
+    }
+
+    local lefts: { number }, rights: { number }, others: { number } = {}, {}, {}
+    for _, left in specials do
+      for _, right in specials do
+        table.insert(lefts, left)
+        table.insert(rights, right)
+        table.insert(others, -right)
+      end
+    end
+
+    local steps: { { number | string } } = {
+      { 'abs' },
+      { 'relu' },
+      { 'min', 2 },
+      { 'max', 2 },
+      { 'clamp', -1, 3 },
+      { 'clamp', -tiny, tiny },
+      { 'where', 2, 3 },
+    }
+
+    for _, columns in { #lefts, #lefts - 1 } do
+      for _, step in steps do
+        local kernel = tensor.kernels.chain({ columns = columns, inputs = 3, steps = { step } })
+        local output = held(nil, columns)
+        local bindings = { input1 = held(lefts), input2 = held(rights), input3 = held(others), output = output }
+        engine:bind(kernel, bindings):run(1)
+        local found = read(output, columns)
+        for index = 1, columns do
+          local given = { lefts[index], rights[index], others[index] }
+          local expected, got = oracle.chain({ step }, given), found[index]
+          local same = if expected ~= expected then got ~= got else got == expected and 1 / got == 1 / expected
+          if not same then
+            error(`{step[1]} of {given[1]} and {given[2]} is {got}, not {expected}`)
+          end
+        end
+      end
+    end
+  end)
+
   suite.it('takes zeros, infinities and NaNs as IEEE 754 does, at each step of every pair', function()
     local specials = exactly { 0, -0.0, math.huge, -math.huge, 0 / 0, -2, 2, 0.25, 1e-3, 5e3, -7.5 }
     local lefts: { number }, rights: { number }, others: { number } = {}, {}, {}
@@ -479,6 +538,11 @@ suite.describe('@jess/tensor on a GPU', function()
       { 'rsqrt' },
       { 'clamp', -1, 3 },
       { 'where', 2, 3 },
+      { 'relu' },
+      { 'sigmoid' },
+      { 'silu' },
+      { 'tanh' },
+      { 'gelu' },
     }
 
     -- One element short of whole fours, and whole fours, which a program takes as vectors.
@@ -1190,7 +1254,9 @@ suite.describe('@jess/tensor on a GPU', function()
       { { 'abs', 1 }, 'its abs takes 0 inputs and 0 numbers, not 1 of them' },
       { { 'div', 3 }, 'its div takes input 3, and there are 2' },
       { { 'min', 1.5 }, 'its min takes input 1.5, and there are 2' },
-      { { 'scale', 0 / 0 }, 'its scale takes a number, not' },
+      { { 'scale', 0 / 0 }, 'its scale takes a number a float holds, not' },
+      { { 'scale', math.huge }, 'its scale takes a number a float holds, not inf' },
+      { { 'clamp', -1e39, 1 }, 'its clamp takes a number a float holds, not -1e+39' },
     } do
       expect(function()
         tensor.kernels.chain({ columns = 4, inputs = 2, steps = { case[1] :: { number | string } } })

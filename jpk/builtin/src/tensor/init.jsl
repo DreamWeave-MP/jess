@@ -546,10 +546,19 @@ has four whole numbers a run can change without a pipeline or a bind group being
   `where` two (`{ 'where', 2, 3 }` keeps the result where input 2 is above 0, and takes input 3
   where it is 0, -0, negative, or a NaN); `scale` a number; `clamp` two, the least and the most;
   and `relu`, `silu`, `sigmoid`, `tanh`, `gelu` (its `tanh` approximation), `exp`, `log`, `abs`,
-  `sqrt`, and `rsqrt` nothing. At a zero, an infinity, or a NaN, each does what IEEE 754 says, which
-  WGSL leaves to the device: `div`, `log`, and `sqrt` as their IEEE operations, `rsqrt` of +0 +∞ and
-  of -0 -∞, `abs` only clears the sign; `min` and `max` give a NaN where either is one, and of -0 and
-  +0 `min` gives -0 and `max` +0; `clamp` is `min(max(x, least), most)`. `relu` keeps a NaN.
+  `sqrt`, and `rsqrt` nothing. Each number is one a float holds, which `chain` checks: a NaN, an
+  infinity, or anything past the largest float is refused. The edges WGSL leaves to the device are
+  settled by bits, as IEEE 754 settles them:
+  - `div`, `log`, and `sqrt` as their IEEE operations; `rsqrt` of +0 is +∞ and of -0 -∞; `exp` of
+    -∞ is +0, and of anything a float can't hold the result of, +∞.
+  - `sigmoid`, `tanh`, `silu`, and `gelu` keep a NaN and take their limits at ±∞: `silu` and `gelu`
+    of -∞ are -0. `relu` keeps a NaN and gives +0 for either zero.
+  - The selecting steps, `abs`, `relu`, `min`, `max`, `clamp`, and `where`, give back the very bits
+    they choose, subnormals included. `min` and `max` give a NaN where either is one, the first if
+    both are; of -0 and +0 `min` gives -0 and `max` +0; `clamp` is `min(max(x, least), most)`.
+  - The arithmetic steps may take a subnormal for 0, as WGSL lets a device do, so `div` by one is
+    ±∞ on some devices and not others.
+
   `tensor.kernels.stepProblem(step, inputs)` says what is wrong with a step, as `chain` refuses it.
   With `bias`, `chain` adds the vector `bias` to every row of its first input before its steps.
 - `distances` gives the squared distance from each row to each row of `points`, a sum of squared
@@ -727,8 +736,10 @@ Every kernel is tested against a slow reference in Luau. Whole numbers are exact
 bits are read exactly, and an index always is. Floats are as close as rounding allows: WGSL says
 neither how an operation rounds nor in which order a sum is taken, so a sum of `n` products may be
 off by about `n` times 2^-23 times the sum of their sizes, in any order.
-Of a chain's steps, `abs`, `min`, `max`, `clamp`, and `where` are exact; `div` is within 2.5 of the
-result's spacings (2^-23 of its size each) where the divisor is between 2^-126 and 2^126, `rsqrt`
-within 2, `sqrt` as close as 1 over `rsqrt`, `log` within 3, or 2^-21 where its input is between
-0.5 and 2, and `exp` within 3 + 2|x|: what WGSL promises.
+Of a chain's steps, `abs`, `relu`, `min`, `max`, `clamp`, and `where` are exact; `div` is within
+2.5 of the result's spacings (2^-23 of its size each) where the divisor is between 2^-126 and
+2^126, `rsqrt` within 2, `sqrt` as close as 1 over `rsqrt`, `log` within 3, or 2^-21 where its input
+is between 0.5 and 2, and `exp` within 3 + 2|x|: what WGSL promises. `sigmoid`, `silu`, `tanh`, and
+`gelu` are as close as the `exp` and `tanh` they are made of. The reference, `@jess/tensor/oracle`,
+rounds each step to a float as the program does, so a step that overflows overflows in both.
 ]========]

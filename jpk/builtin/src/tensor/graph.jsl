@@ -924,7 +924,7 @@ local function graph(tools: Tools, options: Options): Graph
     centroid = function(_: Graph, name: string, input: Value, rate: number): Value
       begin(name)
       check(name, input)
-      if not (rate > 0 and rate < math.huge) then
+      if not (rate > 0 and kernels.single(rate) < math.huge) then
         fail(name, `takes a rate above 0, not {rate}`)
       end
 

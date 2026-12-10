@@ -1511,13 +1511,30 @@ end
 
 local function isNegative(bits: ShaderExpr): ShaderExpr return shader.greaterEqual(bits, uint(Sign)) end
 
+--- The bits of a float as a key whole numbers order as the floats do: a negative one's bits turned,
+--- another's with the top bit set, -0 as +0, and a NaN past every other. Made by adding and taking
+--- away, not by masks: a driver that sees a float's sign set or cleared may do it as a float, and
+--- flush a subnormal to 0 on the way.
+local function keyOf(bits: ShaderExpr): ShaderExpr
+  local unnumbered = shader.logicalAnd(
+    shader.greater(bits, uint(Infinity)),
+    shader.logicalOr(shader.less(bits, uint(Sign)), shader.greater(bits, uint(Sign + Infinity)))
+  )
+
+  local negative = shader.greater(bits, uint(Sign))
+  -- -0 is past what top bit adding sets: its remainder is +0's.
+  local key = shader.select(negative, uint(0xffffffff) - bits, bits % uint(Sign) + uint(Sign))
+  return shader.select(unnumbered, uint(0xffffffff), key)
+end
+
 --- The lesser of two floats, or with `greater` the greater: a NaN if either is one, the first
 --- NaN, and of two zeros -0 for the lesser and +0 for the greater. Judged by bits, since a driver
---- may take a float for never a NaN.
+--- may take a float for never a NaN, or a subnormal for 0.
 local function extreme(one: ShaderExpr, other: ShaderExpr, greater: boolean): ShaderExpr
   local left, right = floatBits(one), floatBits(other)
-  local first = if greater then shader.greater(one, other) else shader.less(one, other)
-  local second = if greater then shader.less(one, other) else shader.greater(one, other)
+  local leftKey, rightKey = keyOf(left), keyOf(right)
+  local first = if greater then shader.greater(leftKey, rightKey) else shader.less(leftKey, rightKey)
+  local second = if greater then shader.less(leftKey, rightKey) else shader.greater(leftKey, rightKey)
   -- Equals have the same bits, but for zeros: either sign makes -0 lesser, and both +0 greater.
   local tied = if greater then shader.bitAnd(left, right) else shader.bitOr(left, right)
   local chosen = shader.select(first, left, shader.select(second, right, tied))
@@ -1549,6 +1566,25 @@ end
 --- here, as IEEE 754 decides it.
 type Elementwise = (parts: { ShaderExpr }, numbers: { number }) -> ShaderExpr
 
+--- e to `value`, with what WGSL leaves to the device settled: a NaN kept, -∞ to +0, and +∞ and
+--- whatever overflows the largest float to +∞.
+local function exp(value: ShaderExpr): ShaderExpr
+  local bits = floatBits(value)
+  local overflows = shader.greaterEqual(value, shader.float(88.72283935546875))
+  local result = shader.select(overflows, float(Infinity), shader.exp(value))
+  result = shader.select(shader.equal(bits, uint(Sign + Infinity)), shader.float(0), result)
+  return shader.select(isNaN(bits), value, result)
+end
+
+--- The hyperbolic tangent of `value`, a NaN kept: ±1 past ±10, where the float rounds to ±1
+--- anyway and a device's own may overflow on the way.
+local function tanh(value: ShaderExpr): ShaderExpr
+  local bits = floatBits(value)
+  local unit = float(shader.bitOr(shader.bitAnd(bits, uint(Sign)), uint(0x3f800000)))
+  local result = shader.select(shader.greater(shader.abs(value), shader.float(10)), unit, shader.tanh(value))
+  return shader.select(isNaN(bits), value, result)
+end
+
 local Elementwise: { [string]: Elementwise } = {
   -- What is negative made 0, and a NaN kept: what gave it is wrong, and 0 would say otherwise.
   relu = function(parts)
@@ -1557,19 +1593,26 @@ local Elementwise: { [string]: Elementwise } = {
     local negative = shader.less(bits - uint(Sign), uint(0x7f800001))
     return float(shader.select(negative, uint(0), bits))
   end,
-  silu = function(parts) return parts[1] / (shader.exp(-parts[1]) + 1) end,
-  sigmoid = function(parts) return (parts[1] * 0 + 1) / (shader.exp(-parts[1]) + 1) end,
-  tanh = function(parts) return shader.tanh(parts[1]) end,
+  silu = function(parts)
+    local value = parts[1]
+    -- -∞ times a sigmoid of 0 is -0, where the quotient would be ∞ over ∞.
+    local negativeInfinity = shader.equal(floatBits(value), uint(Sign + Infinity))
+    return shader.select(negativeInfinity, float(Sign), value / (exp(-value) + 1))
+  end,
+  sigmoid = function(parts)
+    local value = parts[1]
+    return shader.select(isNaN(floatBits(value)), value, 1 / (exp(-value) + 1))
+  end,
+  tanh = function(parts) return tanh(parts[1]) end,
   gelu = function(parts)
     local value = parts[1]
     local cubed = value * value * value * 0.044715
-    return value * 0.5 * (shader.tanh((value + cubed) * math.sqrt(2 / math.pi)) + 1)
+    local result = value * 0.5 * (tanh((value + cubed) * math.sqrt(2 / math.pi)) + 1)
+    -- Toward -∞ it is -0, where -∞ times 0 would be a NaN.
+    return shader.select(shader.equal(floatBits(value), uint(Sign + Infinity)), float(Sign), result)
   end,
   abs = function(parts) return float(shader.bitAnd(floatBits(parts[1]), uint(0x7fffffff))) end,
-  exp = function(parts)
-    local value = parts[1]
-    return shader.select(isNaN(floatBits(value)), value, shader.exp(value))
-  end,
+  exp = function(parts) return exp(parts[1]) end,
   log = function(parts)
     local value = parts[1]
     local bits = floatBits(value)
@@ -1647,6 +1690,13 @@ kernels.steps = table.freeze({
   rsqrt = { inputs = 0, numbers = 0 },
 } :: { [string]: StepShape })
 
+--- `value` as the nearest float holds it: what a program takes a number in a step as.
+function kernels.single(value: number): number
+  local bytes = buffer.create(4)
+  buffer.writef32(bytes, 0, value)
+  return buffer.readf32(bytes, 0)
+end
+
 --- What is wrong with `step` in a chain of `inputs` inputs, if anything.
 function kernels.stepProblem(step: Step, inputs: number): string?
   local name = step[1]
@@ -1669,8 +1719,9 @@ function kernels.stepProblem(step: Step, inputs: number): string?
 
   for place = 2 + shape.inputs, #step do
     local operand = step[place]
-    if type(operand) ~= 'number' or operand ~= operand then
-      return `its {name} takes a number, not {operand}`
+    -- The program holds it as a float, which a number past the largest of them would make ±∞.
+    if type(operand) ~= 'number' or not (math.abs(kernels.single(operand)) < math.huge) then
+      return `its {name} takes a number a float holds, not {operand}`
     end
   end
 
@@ -2838,15 +2889,6 @@ local function nothing(): ShaderExpr
   return shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
 end
 
---- The bits of a float as a key whole numbers order as the floats do: a negative one's bits turned,
---- another's with the top bit set, -0 as +0, and a NaN past every other.
-local function keyOf(bits: ShaderExpr): ShaderExpr
-  local unnumbered = shader.greater(shader.bitAnd(bits, uint(0x7fffffff)), uint(0x7f800000))
-  local negative = shader.greater(bits, uint(0x80000000))
-  local key = shader.select(negative, shader.bitNot(bits), shader.bitOr(bits, uint(0x80000000)))
-  return shader.select(unnumbered, uint(0xffffffff), key)
-end
-
 --- The bits a key was made of: a NaN's as one NaN, and -0's as +0's.
 local function bitsOf(key: ShaderExpr): ShaderExpr
   return shader.select(shader.greaterEqual(key, uint(0x80000000)), shader.bitXor(key, uint(0x80000000)), shader.bitNot(key))
@@ -3207,7 +3249,7 @@ end
 function kernels.centroid(spec: { columns: number, rate: number, subgroup: number? }): Kernel
   local columns, rate = spec.columns, spec.rate
   positive('centroid', { columns = columns })
-  if not (rate > 0 and rate < math.huge) then
+  if not (rate > 0 and kernels.single(rate) < math.huge) then
     error(`@jess/tensor: centroid takes a rate above 0, not {rate}`)
   end
 

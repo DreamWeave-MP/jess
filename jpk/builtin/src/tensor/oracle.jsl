@@ -161,8 +161,16 @@ local function extreme(one: number, other: number, greater: boolean): number
   return if (one > other) == greater then one else other
 end
 
+--- `value` as the nearest float holds it.
+local function single(value: number): number
+  local bytes = buffer.create(4)
+  buffer.writef32(bytes, 0, value)
+  return buffer.readf32(bytes, 0)
+end
+
 --- One element of a chain of `steps`, over the elements of its inputs. The activations' formulas,
---- and IEEE 754 at every zero, infinity and NaN.
+--- and IEEE 754 at every zero, infinity and NaN. Each step's result is rounded to a float, as the
+--- program holds it: exp then log of 100 is ∞, as it is on the GPU, and not 100.
 function oracle.chain(steps: { { number | string } }, values: { number }): number
   local result = values[1]
   for _, step in steps do
@@ -175,24 +183,27 @@ function oracle.chain(steps: { { number | string } }, values: { number }): numbe
     elseif name == 'mul' then
       result *= other
     elseif name == 'scale' then
-      result *= operand :: number
+      result *= single(operand :: number)
     elseif name == 'relu' then
-      result = if result < 0 then 0 else result
+      -- Both zeros give +0.
+      result = if result <= 0 then 0 else result
     elseif name == 'silu' then
-      result /= 1 + math.exp(-result)
+      result = if result == -math.huge then -0.0 else result / (1 + math.exp(-result))
     elseif name == 'sigmoid' then
       result = 1 / (1 + math.exp(-result))
     elseif name == 'tanh' then
       result = math.tanh(result)
     elseif name == 'gelu' then
-      -- The tanh form, 0.5x(1 + tanh(√(2/π)(x + 0.044715x³))).
-      result *= 0.5 * (1 + math.tanh(math.sqrt(2 / math.pi) * (result + 0.044715 * result ^ 3)))
+      -- The tanh form, 0.5x(1 + tanh(√(2/π)(x + 0.044715x³))), which is -0 toward -∞.
+      local inner = math.tanh(math.sqrt(2 / math.pi) * (result + 0.044715 * result ^ 3))
+      result = if result == -math.huge then -0.0 else result * 0.5 * (1 + inner)
     elseif name == 'div' then
       result /= other
     elseif name == 'min' or name == 'max' then
       result = extreme(result, other, name == 'max')
     elseif name == 'clamp' then
-      result = extreme(extreme(result, operand :: number, true), step[3] :: number, false)
+      local least, most = single(operand :: number), single(step[3] :: number)
+      result = extreme(extreme(result, least, true), most, false)
     elseif name == 'where' then
       -- A condition above 0 keeps the result; NaN, either zero and a negative take the other.
       if not (other > 0) then
@@ -211,6 +222,8 @@ function oracle.chain(steps: { { number | string } }, values: { number }): numbe
     else
       error(`@jess/tensor: no step is called {name}`)
     end
+
+    result = single(result)
   end
 
   return result
