@@ -1041,7 +1041,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       expect(closest[(place - 1) * 2 + 1]).toBe(expected)
     end
 
-    -- Counts exactly; means of at most 33 numbers of under 2, added in order, within a spacing of 2
+    -- Counts exactly; means of at most 33 numbers of under 2, added in any order, within a spacing of 2
     -- for each, and one for the division.
     local wanted = oracle.means(values, columns, assigned, points)
     local found, scaled = floats('means', #wanted), floats('scaled', #wanted)
@@ -1229,12 +1229,13 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local model = graph:compile()
     model:run({ 0, 1 }, 0)
     device:commit()
-    -- Room for the run's four buffers, and not for its workgroups. What fills it makes nothing on
-    -- the GPU: tens of thousands of writes leave a driver of some machines stuck.
+    -- Room for the run's three buffers (its indices, first position and last row), and not for its
+    -- workgroups. What fills it makes nothing on the GPU: tens of thousands of writes leave a driver
+    -- of some machines stuck.
     local filler = engine:graph { positions = 1, capacity = 1 }
     filler:keep(filler:lookup('rows', embedding.tensor))
     local plan = filler:compile().plans[1]
-    while device.room.changes > 4 do
+    while device.room.changes > 3 do
       plan:setWorkgroups(plan.order[1], 1)
     end
 

@@ -491,7 +491,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps`, `halves`, `floats` | `input1` and on | `output`, `halves` | |
 | `norm` | `columns`, `epsilon`, `center`, `subgroup`, `halves`, `floats` | `input`, `weight`, `bias` | `output`, `halves` | |
-| `softmax` | `columns`, `heads`, `causal`, `subgroup` | | `values` | first position |
+| `softmax` | `columns`, `heads`, `causal`, `from`, `subgroup` | `input` with `from` | `values` | first position |
 | `rows` | `columns`, `reduce`, `subgroup` | `input` | `output` | |
 | `distances` | `columns`, `points` | `input`, `points` | `output` | |
 | `argmin` | `columns` | `input` | `output` | |
@@ -564,12 +564,14 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - `distances` gives the squared distance from each row to each row of `points`, a sum of squared
   differences in column order, without the cancellation of expanding it. `argmin` gives the least of
   each row as `top` does its largest, an index and the bits of its value: any NaN first, then the
-  least, the first of equals first.
-- `least` gives the `most` least of each row the same way, least first, a round of the workgroup
-  each. `transpose` turns `rows` rows into columns through tiles in workgroup memory; `means` gives
-  the mean of each of `groups` groups of rows, those whose `assignment` row names it, added in order,
-  and then how many they are, a workgroup a group and no atomics, so it is the same every run. With
-  `counted`, both take the rows before what `count` holds, and `transpose` writes 0 for the rest.
+  least, the first of equals first. It is `least` of 1.
+- `least` gives the `most` least of each row the same way, least first: a workgroup as wide as the
+  row (to 256) takes it, in `most` rounds that each pass over the row, so `most` is at most 64.
+  `transpose` turns `rows` rows into columns through tiles in workgroup memory; `means` gives the
+  mean of each of `groups` groups of rows, those whose `assignment` row names it, and then how many
+  they are: a workgroup a column of a group, whose invocations add in a fixed tree with no atomics,
+  so it is the same every run, though not added in the order of the rows. With `counted`, both
+  take the rows before what `count` holds, and `transpose` writes 0 for the rest.
   A sum is a float's: where it overflows, the mean of `means` and of `rows` is ±∞, though the mean
   itself would fit, so a mean of numbers near the largest float is ±∞.
 - `spectrum` gives the magnitude of each frequency of each row of `size` samples, a power of two:

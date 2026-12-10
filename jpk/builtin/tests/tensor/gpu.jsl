@@ -771,6 +771,9 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(function() tensor.kernels.least { columns = 4, most = 5 } end).toThrow(
       'least takes at most the 4 of a row, not 5'
     )
+    expect(function() tensor.kernels.least { columns = 100, most = 65 } end).toThrow(
+      'least finds at most 64 a row, not 65: sort for more'
+    )
   end)
 
   suite.it('multiplies several matrices by one position in one pass', function()

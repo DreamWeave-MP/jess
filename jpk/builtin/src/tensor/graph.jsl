@@ -26,7 +26,10 @@ export type Options = {
   --- attention.
   batch: number?,
   --- How many parts a run is cut into, each a plan and a submission of its own: 1 by default. What
-  --- goes from one part to another shares no memory, so more parts hold more.
+  --- goes from one part to another shares no memory, so more parts hold more. A part holds whole
+  --- passes, cut by the bytes of weights they read, a pass that reads none as 64 KiB: a pass of much
+  --- work and no weights, a `spectrum` say, weighs as little, and no part is cheaper than its
+  --- dearest pass. Time the plans to choose.
   slices: number?,
   --- How many parts a run of one position is cut into: `slices` by default. Its plans are its own,
   --- and hold one position, so more of them cost little memory, and the GPU starts on the first
@@ -1004,12 +1007,8 @@ local function graph(tools: Tools, options: Options): Graph
       begin(name)
       check(name, input)
       sized(name, input, input.columns)
-      -- The kernel makes probabilities of what it is given in place, so of a copy of the input.
-      local copy = kernels.chain { columns = input.columns, inputs = 1, steps = {} }
-      add(`{name} copy`, copy, input.each, { input1 = input.name, output = name })
-      passes[#passes].rows = input.rows
-      local kernel = kernels.softmax { columns = input.columns, subgroup = tools.subgroup }
-      add(name, kernel, input.each, { values = name })
+      local kernel = kernels.softmax { columns = input.columns, from = true, subgroup = tools.subgroup }
+      add(name, kernel, input.each, { input = input.name, values = name })
       passes[#passes].rows = input.rows
       return made(name, input.columns, input.each, input.rows)
     end,
@@ -1227,10 +1226,11 @@ local function graph(tools: Tools, options: Options): Graph
       -- A pass is in the slice its place among the bytes of weights read says. A pass that reads
       -- none costs as much as a small matrix.
       local total, smallest = 0, 2 ^ 16
-      local several = false
+      local several, counts = false, false
       for _, pass in passes do
         total += math.max(pass.cost, smallest)
         several = several or pass.single ~= nil or pass.alone == true
+        counts = counts or pass.bindings.count == runCount
       end
 
       -- What goes from one slice to another, in either cut, is in a buffer the plans share.
@@ -1538,12 +1538,18 @@ local function graph(tools: Tools, options: Options): Graph
           indices:write(0, indexNumbers, 0, now * 4)
         end
 
-        buffer.writeu32(stepNumbers, 0, first)
-        buffer.writeu32(finalNumbers, 4, now - 1)
-        step:write(0, stepNumbers)
-        final:write(0, finalNumbers)
-        buffer.writeu32(countNumbers, 0, now)
-        runCount:write(0, countNumbers)
+        -- A batch has no positions, and only a pass that counts its rows reads how many there are.
+        if not batch then
+          buffer.writeu32(stepNumbers, 0, first)
+          buffer.writeu32(finalNumbers, 4, now - 1)
+          step:write(0, stepNumbers)
+          final:write(0, finalNumbers)
+        end
+
+        if counts then
+          buffer.writeu32(countNumbers, 0, now)
+          runCount:write(0, countNumbers)
+        end
         running = if now == 1 then single else full
         for _, one in running.moving do
           local workgroups = one.kernel.workgroups(now, first + now)
