@@ -1499,6 +1499,14 @@ local function float(bits: ShaderExpr | number): ShaderExpr
   return shader.bitcastFloat(if type(bits) == 'number' then uint(bits) else bits)
 end
 
+--- A number as the float nearest it, made from its bits: a compiler may flush a subnormal literal
+--- to 0, and never a bit pattern.
+local function constant(value: number): ShaderExpr
+  local bytes = buffer.create(4)
+  buffer.writef32(bytes, 0, value)
+  return float(buffer.readu32(bytes, 0))
+end
+
 local function isNaN(bits: ShaderExpr): ShaderExpr
   return shader.greater(shader.bitAnd(bits, uint(0x7fffffff)), uint(Infinity))
 end
@@ -1582,7 +1590,8 @@ local function tanh(value: ShaderExpr): ShaderExpr
   local bits = floatBits(value)
   local unit = float(shader.bitOr(shader.bitAnd(bits, uint(Sign)), uint(0x3f800000)))
   local result = shader.select(shader.greater(shader.abs(value), shader.float(10)), unit, shader.tanh(value))
-  return shader.select(isNaN(bits), value, result)
+  -- A zero and a NaN are their own: some compilers take -0 for +0.
+  return shader.select(shader.logicalOr(isZero(bits), isNaN(bits)), value, result)
 end
 
 local Elementwise: { [string]: Elementwise } = {
@@ -1596,8 +1605,10 @@ local Elementwise: { [string]: Elementwise } = {
   silu = function(parts)
     local value = parts[1]
     -- -∞ times a sigmoid of 0 is -0, where the quotient would be ∞ over ∞.
-    local negativeInfinity = shader.equal(floatBits(value), uint(Sign + Infinity))
-    return shader.select(negativeInfinity, float(Sign), value / (exp(-value) + 1))
+    local bits = floatBits(value)
+    local result = shader.select(shader.equal(bits, uint(Sign + Infinity)), float(Sign), value / (exp(-value) + 1))
+    -- A zero is its own, which some compilers would make +0.
+    return shader.select(isZero(bits), value, result)
   end,
   sigmoid = function(parts)
     local value = parts[1]
@@ -1608,8 +1619,10 @@ local Elementwise: { [string]: Elementwise } = {
     local value = parts[1]
     local cubed = value * value * value * 0.044715
     local result = value * 0.5 * (tanh((value + cubed) * math.sqrt(2 / math.pi)) + 1)
-    -- Toward -∞ it is -0, where -∞ times 0 would be a NaN.
-    return shader.select(shader.equal(floatBits(value), uint(Sign + Infinity)), float(Sign), result)
+    -- Toward -∞ it is -0, where -∞ times 0 would be a NaN, and a zero is its own.
+    local bits = floatBits(value)
+    result = shader.select(shader.equal(bits, uint(Sign + Infinity)), float(Sign), result)
+    return shader.select(isZero(bits), value, result)
   end,
   abs = function(parts) return float(shader.bitAnd(floatBits(parts[1]), uint(0x7fffffff))) end,
   exp = function(parts) return exp(parts[1]) end,
@@ -1657,7 +1670,7 @@ local Elementwise: { [string]: Elementwise } = {
   min = function(parts) return extreme(parts[1], parts[2], false) end,
   max = function(parts) return extreme(parts[1], parts[2], true) end,
   clamp = function(parts, numbers)
-    return extreme(extreme(parts[1], shader.float(numbers[1]), true), shader.float(numbers[2]), false)
+    return extreme(extreme(parts[1], constant(numbers[1]), true), constant(numbers[2]), false)
   end,
   -- A condition above 0 keeps the result; 0, -0, a negative and a NaN take `other`. Above 0 is
   -- from 1 to the bits of +∞, which taking 1 away wraps 0 out of.
