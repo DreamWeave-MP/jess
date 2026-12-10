@@ -152,7 +152,7 @@ export type Graph = {
   --- rows. Of a value of a run, the positions past the run's are 0.
   transpose: (self: Graph, name: string, input: Value) -> Value,
   --- The mean of each of `groups` groups of the rows of `input`, a row each: of the rows whose row of
-  --- `assignment`, as `argmin` gives, names the group, added in order, and then how many they are.
+  --- `assignment`, as `argmin` gives, names the group, added in a fixed tree, and then how many they are.
   means: (self: Graph, name: string, input: Value, assignment: Value, groups: number) -> Value,
   --- The magnitude of each frequency of each row of samples, a power of two of them: half as many
   --- and 1 a row.
@@ -846,8 +846,13 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       sized(name, input, count)
-      local kernel = kernels.distances { columns = columns, points = count }
-      add(name, kernel, input.each, { input = input.name, points = bound(name, points), output = name })
+      local kernel = kernels.distances { rows = room(input), columns = columns, points = count, counted = input.each }
+      local bindings: { [string]: Binding } = { input = input.name, points = bound(name, points), output = name }
+      if input.each then
+        bindings.count = runCount
+      end
+
+      add(name, kernel, input.each, bindings)
       passes[#passes].rows = input.rows
       return made(name, count, input.each, input.rows)
     end,

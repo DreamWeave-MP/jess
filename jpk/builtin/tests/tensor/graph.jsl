@@ -1096,6 +1096,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       local product = graph:matmul('product', graph:input('rows', width), weights.tensor)
       graph:keep(graph:transpose('turned', product))
       graph:keep(graph:means('groups', product, graph:argmin('nearest', product), width))
+      graph:keep(graph:distance('apart', product, weights.tensor))
       local model = graph:compile()
       for _, count in { 64, 7, 1, 64 } do
         -- Rows past the run hold what a run of all of them left: far from anything this one makes.
@@ -1146,6 +1147,17 @@ suite.describe('@jess/tensor graphs on a GPU', function()
             expect(found).toBe(value)
           elseif not (math.abs(found - value) <= (count + 2) * Unit * largest) then
             error(`{slices} slices, {count} rows: group number {index} is {found}, not {value}`)
+          end
+        end
+
+        -- Distances from the run's products to the rows of the weights, a square of up to twice the
+        -- largest of either for each column.
+        local apart = model:read 'apart'
+        local spread = math.max(largest, 1)
+        for index, value in oracle.distances(products, width, matrixValues) do
+          local found = buffer.readf32(apart, (index - 1) * 4)
+          if not (math.abs(found - value) <= (width + 4) * Unit * 4 * spread * spread * width) then
+            error(`{slices} slices, {count} rows: distance number {index} is {found}, not {value}`)
           end
         end
       end

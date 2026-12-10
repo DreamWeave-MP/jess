@@ -3095,32 +3095,76 @@ function kernels.topRounds(total: number, count: number): { number }
   return rounds
 end
 
---- The squared distance from each row of `columns` to each of `points` rows of `points`, the sum
---- of each difference's square in the order of the columns: no cancellation, as there would be in
---- |x|² - 2x·p + |p|². An invocation takes a point of a row.
-function kernels.distances(spec: { columns: number, points: number }): Kernel
-  local columns, count = spec.columns, spec.points
-  positive('distances', { columns = columns, points = count })
+--- The rows that count: the run's, which `count` holds, or with `counted` false all `rows`.
+local function rowsOf(frame: Frame, rows: number, counted: boolean?): ShaderExpr
+  if counted then
+    return shader.min(frame.pass.count[uint(0)], uint(rows))
+  end
+
+  return uint(rows)
+end
+
+--- The squared distance from each of `rows` rows of `columns` to each of `points` rows of `points`,
+--- the sum of each difference's square in the order of the columns: no cancellation, as there would
+--- be in |x|² - 2x·p + |p|². A workgroup takes 16 rows by 16 points, 16 columns at a time through
+--- the memory it shares, so a row and a point are each read once for every 16 of the others. With
+--- `counted`, only the rows before what `count` holds are read or written.
+function kernels.distances(spec: { rows: number, columns: number, points: number, counted: boolean? }): Kernel
+  local rows, columns, count = spec.rows, spec.columns, spec.points
+  positive('distances', { rows = rows, columns = columns, points = count })
+  local reads: { [string]: ShaderType } = { input = shader.float, points = shader.float }
+  if spec.counted then
+    reads.count = shader.uint
+  end
+
   return compute(
-    `distances {columns} to {count}`,
-    { WorkgroupSize },
+    `distances {rows} by {columns} to {count}{if spec.counted then ' counted' else ''}`,
+    { Side * Side },
     false,
-    { input = shader.float, points = shader.float },
+    reads,
     { output = shader.float },
     function(frame)
-      local point, row = frame.id.x, frame.id.y
-      shader.when(shader.less(point, uint(count)), function()
-        local input, points = frame.pass.input, frame.pass.points
-        local sum = shader.var(shader.float(0))
-        shader.loop(columns, function(column)
-          local apart = input[row * uint(columns) + column] - points[point * uint(columns) + column]
-          sum:set(sum.value + apart * apart)
+      local index, input, points = frame.index, frame.pass.input, frame.pass.points
+      local across, down = index % uint(Side), index / uint(Side)
+      local firstRow, firstPoint = frame.group.y * uint(Side), frame.group.x * uint(Side)
+      local point = firstPoint + across
+      local counting = rowsOf(frame, rows, spec.counted)
+      -- A column more than the tile, so a column of it falls in every bank.
+      local rowTile = shader.shared(shader.float, Side * (Side + 1))
+      local pointTile = shader.shared(shader.float, Side * (Side + 1))
+      local sum = shader.var(shader.float(0))
+      shader.loop(math.ceil(columns / Side), function(chunk)
+        -- Each invocation loads a column of a row and of a point, neighbours reading neighbours;
+        -- what lies past the rows, the points, or the columns is 0, which adds nothing.
+        local column = chunk * uint(Side) + across
+        local loadRow, loadPoint = firstRow + down, firstPoint + down
+        local place = down * uint(Side + 1) + across
+        shader.write(rowTile, place, shader.float(0))
+        shader.write(pointTile, place, shader.float(0))
+        shader.when(shader.logicalAnd(shader.less(loadRow, counting), shader.less(column, uint(columns))), function()
+          shader.write(rowTile, place, input[loadRow * uint(columns) + column])
         end)
 
-        shader.write(frame.pass.output, row * uint(count) + point, sum.value)
+        shader.when(shader.logicalAnd(shader.less(loadPoint, uint(count)), shader.less(column, uint(columns))), function()
+          shader.write(pointTile, place, points[loadPoint * uint(columns) + column])
+        end)
+
+        shader.barrier()
+        for offset = 0, Side - 1 do
+          local apart = rowTile[down * uint(Side + 1) + uint(offset)] - pointTile[across * uint(Side + 1) + uint(offset)]
+          sum:set(sum.value + apart * apart)
+        end
+
+        -- Every invocation is done with the tiles before the next chunk writes over them.
+        shader.barrier()
+      end)
+
+      local outputRow = firstRow + down
+      shader.when(shader.logicalAnd(shader.less(outputRow, counting), shader.less(point, uint(count))), function()
+        shader.write(frame.pass.output, outputRow * uint(count) + point, sum.value)
       end)
     end,
-    function(positions) return { groups(count), positions } end
+    function(positions) return { math.ceil(count / Side), math.ceil(positions / Side) } end
   )
 end
 
@@ -3278,15 +3322,6 @@ function kernels.centroid(spec: { columns: number, rate: number, subgroup: numbe
     end,
     function(positions) return { 1, positions } end
   )
-end
-
---- The rows that count: the run's, which `count` holds, or with `counted` false all `rows`.
-local function rowsOf(frame: Frame, rows: number, counted: boolean?): ShaderExpr
-  if counted then
-    return shader.min(frame.pass.count[uint(0)], uint(rows))
-  end
-
-  return uint(rows)
 end
 
 --- `rows` rows of `columns` as `columns` rows of `rows`, a tile of 16 by 16 at a time through the

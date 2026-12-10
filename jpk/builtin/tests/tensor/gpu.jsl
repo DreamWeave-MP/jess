@@ -702,15 +702,18 @@ suite.describe('@jess/tensor on a GPU', function()
   end)
 
   suite.it('finds the squared distance from each row to each point', function()
-    local columns, points, rows = 5, 7, 3
-    local input, places = random(rows * columns, 3), random(points * columns, 3)
-    local output = held(nil, rows * points)
-    local kernel = tensor.kernels.distances { columns = columns, points = points }
-    engine:bind(kernel, { input = held(input), points = held(places), output = output }):run(rows)
-    -- Each square is at most 36, so the sum at most 180, a few spacings off at each addition.
-    within('distances', read(output, rows * points), oracle.distances(input, columns, places), function()
-      return (columns + 4) * Unit * 180
-    end)
+    -- Within a tile, and past several in every direction.
+    for _, shape in { { 5, 7, 3 }, { 37, 21, 40 } } do
+      local columns, points, rows = shape[1], shape[2], shape[3]
+      local input, places = random(rows * columns, 3), random(points * columns, 3)
+      local output = held(nil, rows * points)
+      local kernel = tensor.kernels.distances { rows = rows, columns = columns, points = points }
+      engine:bind(kernel, { input = held(input), points = held(places), output = output }):run(rows)
+      -- Each square is at most 36, so the sum at most 36 a column, a few spacings off at each addition.
+      within('distances', read(output, rows * points), oracle.distances(input, columns, places), function()
+        return (columns + 4) * Unit * 36 * columns
+      end)
+    end
   end)
 
   suite.it('finds the least of each row, a NaN first and the first of equals', function()

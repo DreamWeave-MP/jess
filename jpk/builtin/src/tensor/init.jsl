@@ -493,7 +493,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `norm` | `columns`, `epsilon`, `center`, `subgroup`, `halves`, `floats` | `input`, `weight`, `bias` | `output`, `halves` | |
 | `softmax` | `columns`, `heads`, `causal`, `from`, `subgroup` | `input` with `from` | `values` | first position |
 | `rows` | `columns`, `reduce`, `subgroup` | `input` | `output` | |
-| `distances` | `columns`, `points` | `input`, `points` | `output` | |
+| `distances` | `rows`, `columns`, `points`, `counted` | `input`, `points`, `count` | `output` | |
 | `argmin` | `columns` | `input` | `output` | |
 | `least` | `columns`, `most` | `input` | `output` | |
 | `transpose` | `rows`, `columns`, `counted` | `input`, `count` | `output` | |
