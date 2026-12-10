@@ -251,6 +251,72 @@ function oracle.distances(input: { number }, columns: number, points: { number }
   return output
 end
 
+--- The places from 0 of the `most` least of each row of `columns`, least first: any NaN first, then
+--- the least, the first of equals first.
+function oracle.least(input: { number }, columns: number, most: number): { number }
+  local output: { number } = {}
+  for first = 0, #input - 1, columns do
+    local places: { number } = {}
+    for column = 0, columns - 1 do
+      places[column + 1] = column
+    end
+
+    table.sort(places, function(left: number, right: number): boolean
+      local one, other = input[first + left + 1], input[first + right + 1]
+      if (one ~= one) ~= (other ~= other) then
+        return one ~= one
+      end
+
+      if one ~= one or one == other then
+        return left < right
+      end
+
+      return one < other
+    end)
+
+    table.move(places, 1, most, #output + 1, output)
+  end
+
+  return output
+end
+
+--- Rows of `columns` as columns.
+function oracle.transpose(input: { number }, columns: number): { number }
+  local rows, output = #input // columns, {}
+  for column = 1, columns do
+    for row = 0, rows - 1 do
+      table.insert(output, input[row * columns + column])
+    end
+  end
+
+  return output
+end
+
+--- The mean of the rows of `columns` that `assignment` gives each of `groups`, added in order, then
+--- how many they are; 0 for a group of none.
+function oracle.means(input: { number }, columns: number, assignment: { number }, groups: number): { number }
+  local output: { number } = {}
+  for group = 0, groups - 1 do
+    local sums, taken = table.create(columns, 0), 0
+    for row, chosen in assignment do
+      if chosen == group then
+        taken += 1
+        for column = 1, columns do
+          sums[column] += input[(row - 1) * columns + column]
+        end
+      end
+    end
+
+    for column = 1, columns do
+      table.insert(output, if taken > 0 then sums[column] / taken else 0)
+    end
+
+    table.insert(output, taken)
+  end
+
+  return output
+end
+
 --- The place from 0 of the least of each row of `columns`, any NaN first, the first of equals.
 function oracle.argmin(input: { number }, columns: number): { number }
   local output: { number } = {}

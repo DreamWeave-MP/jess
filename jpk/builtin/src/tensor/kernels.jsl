@@ -3238,4 +3238,166 @@ function kernels.centroid(spec: { columns: number, rate: number, subgroup: numbe
   )
 end
 
+--- The rows that count: the run's, which `count` holds, or with `counted` false all `rows`.
+local function rowsOf(frame: Frame, rows: number, counted: boolean?): ShaderExpr
+  if counted then
+    return shader.min(frame.pass.count[uint(0)], uint(rows))
+  end
+
+  return uint(rows)
+end
+
+--- `rows` rows of `columns` as `columns` rows of `rows`, a tile of 16 by 16 at a time through the
+--- memory a workgroup shares. With `counted`, the rows from what `count` holds on are written as 0.
+function kernels.transpose(spec: { rows: number, columns: number, counted: boolean? }): Kernel
+  local rows, columns = spec.rows, spec.columns
+  positive('transpose', { rows = rows, columns = columns })
+  local reads: { [string]: ShaderType } = { input = shader.float }
+  if spec.counted then
+    reads.count = shader.uint
+  end
+
+  return compute(
+    `transpose {rows} by {columns}{if spec.counted then ' counted' else ''}`,
+    { Side * Side },
+    false,
+    reads,
+    { output = shader.float },
+    function(frame)
+      local index, input = frame.index, frame.pass.input
+      -- A column more than the tile, so a column of it falls in every bank.
+      local tile = shader.shared(shader.float, Side * (Side + 1))
+      local across, down = index % uint(Side), index / uint(Side)
+      local row = frame.group.y * uint(Side) + down
+      local column = frame.group.x * uint(Side) + across
+      local counting = rowsOf(frame, rows, spec.counted)
+      shader.when(shader.logicalAnd(shader.less(row, uint(rows)), shader.less(column, uint(columns))), function()
+        local value = shader.select(shader.less(row, counting), input[row * uint(columns) + column], shader.float(0))
+        shader.write(tile, down * uint(Side + 1) + across, value)
+      end)
+
+      shader.barrier()
+      local outputRow = frame.group.x * uint(Side) + down
+      local outputColumn = frame.group.y * uint(Side) + across
+      local inside = shader.logicalAnd(shader.less(outputRow, uint(columns)), shader.less(outputColumn, uint(rows)))
+      shader.when(inside, function()
+        shader.write(frame.pass.output, outputRow * uint(rows) + outputColumn, tile[across * uint(Side + 1) + down])
+      end)
+    end,
+    function() return { math.ceil(columns / Side), math.ceil(rows / Side) } end
+  )
+end
+
+--- The mean of each of `groups` groups of rows of `columns`, a group a row: those of the rows that
+--- count, as `transpose` says, whose `assignment` row, an index and bits as `argmin` gives, names
+--- it, added in their order, and in a last column how many they are. A group of none is 0. A
+--- workgroup takes a group, and reads every row.
+function kernels.means(spec: { rows: number, columns: number, groups: number, counted: boolean? }): Kernel
+  local rows, columns, groups = spec.rows, spec.columns, spec.groups
+  positive('means', { rows = rows, columns = columns, groups = groups })
+  local reads: { [string]: ShaderType } = { input = shader.float, assignment = shader.uint }
+  if spec.counted then
+    reads.count = shader.uint
+  end
+
+  return compute(
+    `means {groups} of {rows} by {columns}{if spec.counted then ' counted' else ''}`,
+    { Wide },
+    false,
+    reads,
+    { output = shader.float },
+    function(frame)
+      local input, assignment, group = frame.pass.input, frame.pass.assignment, frame.group.y
+      local counting = rowsOf(frame, rows, spec.counted)
+      local first = group * uint(columns + 1)
+      strided(columns + 1, frame.index, function(place)
+        local sum, taken = shader.var(shader.float(0)), shader.var(uint(0))
+        shader.loop(counting, function(row)
+          local mine = shader.equal(assignment[row * uint(2)], group)
+          local value = input[row * uint(columns) + shader.min(place, uint(columns - 1))]
+          sum:set(sum.value + shader.select(mine, value, shader.float(0)))
+          taken:set(taken.value + shader.select(mine, uint(1), uint(0)))
+        end)
+
+        local count = shader.float(taken.value)
+        local mean = shader.select(shader.greater(taken.value, uint(0)), sum.value / count, shader.float(0))
+        shader.write(frame.pass.output, first + place, shader.select(shader.equal(place, uint(columns)), count, mean))
+      end)
+    end,
+    function() return { 1, groups } end
+  )
+end
+
+--- The `most` least of each row of `columns`, least first, each an index and the bits of its value as
+--- `argmin` gives them: any NaN first, then the least, the first of equals first. A workgroup takes a
+--- row, in `most` rounds, each finding the least of what is past the last round's.
+function kernels.least(spec: { columns: number, most: number }): Kernel
+  local columns, most = spec.columns, spec.most
+  positive('least', { columns = columns, most = most })
+  if most > columns then
+    error(`@jess/tensor: least takes at most the {columns} of a row, not {most}`)
+  end
+
+  return compute(
+    `least {most} of {columns}`,
+    { Wide },
+    false,
+    { input = shader.float },
+    { output = shader.vec2u },
+    function(frame)
+      local input, index, row = frame.pass.input, frame.index, frame.group.y
+      local first = row * uint(columns)
+      local keys, places = shader.shared(shader.uint, Wide), shader.shared(shader.uint, Wide)
+      local function key(value: ShaderExpr): ShaderExpr
+        return shader.select(notNumber(value), uint(0), keyOf(shader.bitcastUint(value)))
+      end
+
+      -- Whether (key, place) comes before (otherKey, otherPlace).
+      local function before(left: ShaderExpr, at: ShaderExpr, right: ShaderExpr, other: ShaderExpr): ShaderExpr
+        return shader.logicalOr(shader.less(left, right), shader.logicalAnd(shader.equal(left, right), shader.less(at, other)))
+      end
+
+      local lastKey, lastPlace = shader.var(uint(0)), shader.var(uint(0))
+      shader.loop(most, function(round)
+        -- Past every key, +∞ included, until a place of the row is found.
+        local bestKey, bestPlace = shader.var(uint(0xffffffff)), shader.var(uint(0xffffffff))
+        strided(columns, index, function(place)
+          local found = shader.var(key(input[first + place])).value
+          local past = shader.logicalOr(shader.equal(round, uint(0)), before(lastKey.value, lastPlace.value, found, place))
+          local better = shader.logicalAnd(past, before(found, place, bestKey.value, bestPlace.value))
+          bestKey:set(shader.select(better, found, bestKey.value))
+          bestPlace:set(shader.select(better, place, bestPlace.value))
+        end)
+
+        shader.write(keys, index, bestKey.value)
+        shader.write(places, index, bestPlace.value)
+        local remaining = Wide
+        while remaining > 1 do
+          remaining //= 2
+          shader.barrier()
+          shader.when(shader.less(index, uint(remaining)), function()
+            local otherKey, otherPlace = keys[index + uint(remaining)], places[index + uint(remaining)]
+            shader.when(before(otherKey, otherPlace, keys[index], places[index]), function()
+              shader.write(keys, index, otherKey)
+              shader.write(places, index, otherPlace)
+            end)
+          end)
+        end
+
+        shader.barrier()
+        local place = places[uint(0)]
+        lastKey:set(keys[uint(0)])
+        lastPlace:set(place)
+        shader.when(shader.equal(index, uint(0)), function()
+          shader.write(frame.pass.output, row * uint(most) + round, shader.vec2u(place, shader.bitcastUint(input[first + place])))
+        end)
+
+        -- Every invocation has read the least before the next round writes over it.
+        shader.barrier()
+      end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
 return table.freeze(kernels)

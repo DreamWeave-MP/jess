@@ -559,6 +559,33 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(oracle.argmin(flat, 4)).toEqual { 1, 1, 0, 0, 3 }
   end)
 
+  suite.it('finds the least few of each row, NaNs first and the first of equals first', function()
+    local nan, infinity = 0 / 0, math.huge
+    local cases: { { columns: number, most: number, values: { number } } } = {
+      {
+        columns = 5,
+        most = 3,
+        values = { 3, -1, -1, 2, nan, 1, nan, -5, nan, 0, 0, -0.0, 5, -infinity, 0, -infinity, -infinity, 1, 1, 0 },
+      },
+      { columns = 600, most = 7, values = random(600 * 2, 4) },
+    }
+
+    for _, case in cases do
+      local rows = #case.values // case.columns
+      local output = arena:tensor('u32', { rows * case.most * 2 })
+      local kernel = tensor.kernels.least { columns = case.columns, most = case.most }
+      engine:bind(kernel, { input = held(case.values), output = output }):run(rows)
+      local bytes = output.buffer:read(output.offset, rows * case.most * 8)
+      for place, expected in oracle.least(case.values, case.columns, case.most) do
+        expect(buffer.readu32(bytes, (place - 1) * 8)).toBe(expected)
+      end
+    end
+
+    expect(function() tensor.kernels.least { columns = 4, most = 5 } end).toThrow(
+      'least takes at most the 4 of a row, not 5'
+    )
+  end)
+
   suite.it('multiplies several matrices by one position in one pass', function()
     local columns = 256
     local input = random(columns, 1)

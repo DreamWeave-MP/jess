@@ -10,7 +10,9 @@ local formats = require './formats'
 local kernels = require './kernels'
 
 --- A run of rows an operation gives: one for each position, or one alone.
-export type Value = { read name: string, read columns: number, read each: boolean }
+--- A value of a graph: `columns` numbers a row, and a row for each position of a run where `each`
+--- holds, `rows` of them where it has them, or one.
+export type Value = { read name: string, read columns: number, read each: boolean, read rows: number? }
 
 export type Limits = { nodes: number?, passes: number?, bytes: number? }
 
@@ -141,6 +143,14 @@ export type Graph = {
   --- The least of each row: its index and the bits of its value, any NaN first, then the least, the
   --- first of equals first.
   argmin: (self: Graph, name: string, input: Value) -> Value,
+  --- The `most` least of each row, least first, as `argmin` finds the least: an index and bits each.
+  least: (self: Graph, name: string, input: Value, most: number) -> Value,
+  --- The rows of `input` as columns: as many rows as it has columns, each of a number for each of its
+  --- rows. Of a value of a run, the positions past the run's are 0.
+  transpose: (self: Graph, name: string, input: Value) -> Value,
+  --- The mean of each of `groups` groups of the rows of `input`, a row each: of the rows whose row of
+  --- `assignment`, as `argmin` gives, names the group, added in order, and then how many they are.
+  means: (self: Graph, name: string, input: Value, assignment: Value, groups: number) -> Value,
   --- The magnitude of each frequency of each row of samples, a power of two of them: half as many
   --- and 1 a row.
   spectrum: (self: Graph, name: string, input: Value) -> Value,
@@ -203,6 +213,8 @@ type Pass = {
   halves: kernels.HalvesSpec?,
   --- Its kernel, writing its output as halves to `halves` too, or only there, where it has one.
   halving: ((floats: boolean) -> kernels.Kernel)?,
+  --- The rows it takes, where its input has a number of its own of them.
+  rows: number?,
   --- It writes halves, and only them where no other pass of a run of several reads its output.
   halved: boolean?,
 }
@@ -341,8 +353,8 @@ local function graph(tools: Tools, options: Options): Graph
     end
   end
 
-  local function made(name: string, columns: number, each: boolean): Value
-    local value: Value = table.freeze { name = name, columns = columns, each = each }
+  local function made(name: string, columns: number, each: boolean, rows: number?): Value
+    local value: Value = table.freeze { name = name, columns = columns, each = each, rows = rows }
     values[name] = value
     return value
   end
@@ -350,6 +362,14 @@ local function graph(tools: Tools, options: Options): Graph
   local function check(name: string, value: Value)
     if values[value.name] ~= value then
       fail(name, `{value.name} isn't a value of this graph`)
+    end
+  end
+
+  --- Refuses a value of a number of rows of its own, which only nodes that take a row at a time take.
+  local function ofRun(name: string, value: Value)
+    check(name, value)
+    if value.rows then
+      fail(name, `takes the rows of a run or one, and {value.name} has {value.rows} of its own`)
     end
   end
 
@@ -442,7 +462,13 @@ local function graph(tools: Tools, options: Options): Graph
   end
 
   --- The rows a value has room for.
-  local function room(value: Value): number return if value.each then positions else 1 end
+  local function room(value: Value): number return value.rows or if value.each then positions else 1 end
+
+  --- Plans `name`, of `columns` a row and as many rows as `like`: all of them in a run of one too,
+  --- where `like` has a number of its own.
+  local function sized(name: string, like: Value, columns: number): string
+    return plan(name, room(like) * columns, (like.rows or 1) * columns)
+  end
 
   --- The name `input` has as halves.
   local function asHalves(input: Value): string
@@ -570,6 +596,10 @@ local function graph(tools: Tools, options: Options): Graph
         fail(name, `{input.name} is {input.columns} a row, and {first.name} {first.columns}`)
       end
 
+      if input.rows ~= first.rows then
+        fail(name, `{input.name} has {room(input)} rows, and {first.name} {room(first)}`)
+      end
+
       bindings[`input{index}`] = input.name
     end
 
@@ -580,7 +610,7 @@ local function graph(tools: Tools, options: Options): Graph
       end
     end
 
-    plan(name, room(first) * first.columns, first.columns)
+    sized(name, first, first.columns)
     if bias then
       bindings.bias = vector(name, bias, first.columns)
     end
@@ -588,6 +618,7 @@ local function graph(tools: Tools, options: Options): Graph
     local biased = bias ~= nil
     local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps, bias = biased }
     add(name, kernel, first.each, bindings)
+    passes[#passes].rows = first.rows
     if first.each and first.columns % 4 == 0 then
       passes[#passes].halving = function(floats)
         return kernels.chain {
@@ -601,7 +632,7 @@ local function graph(tools: Tools, options: Options): Graph
       end
     end
 
-    return made(name, first.columns, first.each)
+    return made(name, first.columns, first.each, first.rows)
   end
 
   --- Root mean square normalization, or with a `bias` layer normalization.
@@ -622,7 +653,7 @@ local function graph(tools: Tools, options: Options): Graph
       bindings.bias = vector(name, bias, input.columns)
     end
 
-    plan(name, room(input) * input.columns, input.columns)
+    sized(name, input, input.columns)
     local kernel = kernels.norm {
       columns = input.columns,
       epsilon = epsilon,
@@ -630,6 +661,7 @@ local function graph(tools: Tools, options: Options): Graph
       subgroup = tools.subgroup,
     }
     add(name, kernel, input.each, bindings)
+    passes[#passes].rows = input.rows
     if input.each and input.columns % 4 == 0 then
       passes[#passes].halving = function(floats)
         return kernels.norm {
@@ -643,17 +675,18 @@ local function graph(tools: Tools, options: Options): Graph
       end
     end
 
-    return made(name, input.columns, input.each)
+    return made(name, input.columns, input.each, input.rows)
   end
 
   --- One number for each row of `input`, as `kernels.rows` reduces it.
   local function reduced(name: string, input: Value, reduce: string): Value
     begin(name)
     check(name, input)
-    plan(name, room(input), 1)
+    sized(name, input, 1)
     local kernel = kernels.rows { columns = input.columns, reduce = reduce, subgroup = tools.subgroup }
     add(name, kernel, input.each, { input = input.name, output = name })
-    return made(name, 1, input.each)
+    passes[#passes].rows = input.rows
+    return made(name, 1, input.each, input.rows)
   end
 
   return {
@@ -689,14 +722,14 @@ local function graph(tools: Tools, options: Options): Graph
     end,
     matmul = function(_: Graph, name: string, input: Value, matrix: Weights, added: Value?): Value
       begin(name)
-      check(name, input)
+      ofRun(name, input)
       local rows, columns = shape(name, matrix)
       if columns ~= input.columns then
         fail(name, `a matrix of {rows}×{columns} can't multiply {input.name}, {input.columns} a row`)
       end
 
       if added then
-        check(name, added)
+        ofRun(name, added)
         if added.columns ~= rows or added.each ~= input.each then
           fail(name, `{added.name} isn't a value of {rows} a row for each row of {input.name}`)
         end
@@ -792,17 +825,69 @@ local function graph(tools: Tools, options: Options): Graph
         fail(name, `takes f32 points of {input.columns}, as {input.name} has, not {points.format} of {columns}`)
       end
 
-      plan(name, room(input) * count, count)
+      sized(name, input, count)
       local kernel = kernels.distances { columns = columns, points = count }
       add(name, kernel, input.each, { input = input.name, points = bound(name, points), output = name })
-      return made(name, count, input.each)
+      passes[#passes].rows = input.rows
+      return made(name, count, input.each, input.rows)
     end,
     argmin = function(_: Graph, name: string, input: Value): Value
       begin(name)
       check(name, input)
-      plan(name, room(input) * 2, 2)
+      sized(name, input, 2)
       add(name, kernels.argmin { columns = input.columns }, input.each, { input = input.name, output = name })
-      return made(name, 2, input.each)
+      passes[#passes].rows = input.rows
+      return made(name, 2, input.each, input.rows)
+    end,
+    least = function(_: Graph, name: string, input: Value, most: number): Value
+      begin(name)
+      check(name, input)
+      if most < 1 or most % 1 ~= 0 or most > input.columns then
+        fail(name, `takes from 1 to the {input.columns} of a row, not {most}`)
+      end
+
+      sized(name, input, most * 2)
+      add(name, kernels.least { columns = input.columns, most = most }, input.each, { input = input.name, output = name })
+      passes[#passes].rows = input.rows
+      return made(name, most * 2, input.each, input.rows)
+    end,
+    transpose = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      local rows = room(input)
+      plan(name, rows * input.columns, rows * input.columns)
+      local kernel = kernels.transpose { rows = rows, columns = input.columns, counted = input.each }
+      local bindings: { [string]: Binding } = { input = input.name, output = name }
+      if input.each then
+        bindings.count = runCount
+      end
+
+      add(name, kernel, false, bindings)
+      return made(name, rows, false, input.columns)
+    end,
+    means = function(_: Graph, name: string, input: Value, assignment: Value, groups: number): Value
+      begin(name)
+      check(name, input)
+      check(name, assignment)
+      if assignment.columns ~= 2 or assignment.each ~= input.each or assignment.rows ~= input.rows then
+        fail(name, `takes an assignment of an index and bits for each row of {input.name}, as argmin gives`)
+      end
+
+      if groups < 1 or groups % 1 ~= 0 then
+        fail(name, `takes 1 or more whole groups, not {groups}`)
+      end
+
+      local rows = room(input)
+      plan(name, groups * (input.columns + 1), groups * (input.columns + 1))
+      local spec: { rows: number, columns: number, groups: number, counted: boolean? } =
+        { rows = rows, columns = input.columns, groups = groups, counted = input.each }
+      local bindings: { [string]: Binding } = { input = input.name, assignment = assignment.name, output = name }
+      if input.each then
+        bindings.count = runCount
+      end
+
+      add(name, kernels.means(spec), false, bindings)
+      return made(name, input.columns + 1, false, groups)
     end,
     spectrum = function(_: Graph, name: string, input: Value): Value
       begin(name)
@@ -817,22 +902,24 @@ local function graph(tools: Tools, options: Options): Graph
       end
 
       local frequencies = size // 2 + 1
-      plan(name, room(input) * frequencies, frequencies)
+      sized(name, input, frequencies)
       -- The angles it turns by, made once and kept with the graph.
       local twiddles = device:buffer(size * 4, 'storage')
       twiddles:write(0, kernels.twiddles(size))
       count(`{name} twiddles`, size * 4)
       local bindings = { input = input.name, twiddles = twiddles, output = name }
       add(name, kernels.spectrum { size = size }, input.each, bindings)
-      return made(name, frequencies, input.each)
+      passes[#passes].rows = input.rows
+      return made(name, frequencies, input.each, input.rows)
     end,
     flux = function(_: Graph, name: string, input: Value): Value
       begin(name)
       check(name, input)
-      plan(name, room(input), 1)
+      sized(name, input, 1)
       local kernel = kernels.flux { columns = input.columns, subgroup = tools.subgroup }
       add(name, kernel, input.each, { input = input.name, output = name })
-      return made(name, 1, input.each)
+      passes[#passes].rows = input.rows
+      return made(name, 1, input.each, input.rows)
     end,
     centroid = function(_: Graph, name: string, input: Value, rate: number): Value
       begin(name)
@@ -841,10 +928,11 @@ local function graph(tools: Tools, options: Options): Graph
         fail(name, `takes a rate above 0, not {rate}`)
       end
 
-      plan(name, room(input), 1)
+      sized(name, input, 1)
       local kernel = kernels.centroid { columns = input.columns, rate = rate, subgroup = tools.subgroup }
       add(name, kernel, input.each, { input = input.name, output = name })
-      return made(name, 1, input.each)
+      passes[#passes].rows = input.rows
+      return made(name, 1, input.each, input.rows)
     end,
     dense = function(
       self: Graph,
@@ -886,13 +974,15 @@ local function graph(tools: Tools, options: Options): Graph
     softmax = function(_: Graph, name: string, input: Value): Value
       begin(name)
       check(name, input)
-      plan(name, room(input) * input.columns, input.columns)
+      sized(name, input, input.columns)
       -- The kernel makes probabilities of what it is given in place, so of a copy of the input.
       local copy = kernels.chain { columns = input.columns, inputs = 1, steps = {} }
       add(`{name} copy`, copy, input.each, { input1 = input.name, output = name })
+      passes[#passes].rows = input.rows
       local kernel = kernels.softmax { columns = input.columns, subgroup = tools.subgroup }
       add(name, kernel, input.each, { values = name })
-      return made(name, input.columns, input.each)
+      passes[#passes].rows = input.rows
+      return made(name, input.columns, input.each, input.rows)
     end,
     attention = function(
       _: Graph,
@@ -915,7 +1005,7 @@ local function graph(tools: Tools, options: Options): Graph
 
       for _, part in { { query, heads * dimensions }, { key, held }, { value, held } } do
         local given, columns = part[1] :: Value, part[2] :: number
-        check(name, given)
+        ofRun(name, given)
         if given.columns ~= columns or not given.each then
           fail(name, `{given.name} is {given.columns} a row, and it takes {columns} a position`)
         end
@@ -1022,7 +1112,7 @@ local function graph(tools: Tools, options: Options): Graph
     end,
     last = function(_: Graph, name: string, input: Value): Value
       begin(name)
-      check(name, input)
+      ofRun(name, input)
       if not input.each then
         fail(name, `{input.name} is one row already`)
       end
@@ -1034,7 +1124,7 @@ local function graph(tools: Tools, options: Options): Graph
     end,
     top = function(_: Graph, name: string, input: Value, most: number): Value
       begin(name)
-      check(name, input)
+      ofRun(name, input)
       if input.each then
         fail(name, `takes one row, and {input.name} is one for each position`)
       end
@@ -1263,7 +1353,7 @@ local function graph(tools: Tools, options: Options): Graph
           pass = bound,
           reads = reads,
           storage = storage,
-          workgroups = kernel.workgroups(if pass.each and not alone then positions else 1, capacity),
+          workgroups = kernel.workgroups(pass.rows or if pass.each and not alone then positions else 1, capacity),
         }
       end
 

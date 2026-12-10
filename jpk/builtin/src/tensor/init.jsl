@@ -495,6 +495,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
 | `rows` | `columns`, `reduce`, `subgroup` | `input` | `output` | |
 | `distances` | `columns`, `points` | `input`, `points` | `output` | |
 | `argmin` | `columns` | `input` | `output` | |
+| `least` | `columns`, `most` | `input` | `output` | |
+| `transpose` | `rows`, `columns`, `counted` | `input`, `count` | `output` | |
+| `means` | `rows`, `columns`, `groups`, `counted` | `input`, `assignment`, `count` | `output` | |
 | `spectrum` | `size` | `input`, `twiddles` | `output` | |
 | `flux` | `columns`, `subgroup` | `input` | `output` | |
 | `centroid` | `columns`, `rate`, `subgroup` | `input` | `output` | |
@@ -553,6 +556,11 @@ has four whole numbers a run can change without a pipeline or a bind group being
   differences in column order, without the cancellation of expanding it. `argmin` gives the least of
   each row as `top` does its largest, an index and the bits of its value: any NaN first, then the
   least, the first of equals first.
+- `least` gives the `most` least of each row the same way, least first, a round of the workgroup
+  each. `transpose` turns `rows` rows into columns through tiles in workgroup memory; `means` gives
+  the mean of each of `groups` groups of rows, those whose `assignment` row names it, added in order,
+  and then how many they are, a workgroup a group and no atomics, so it is the same every run. With
+  `counted`, both take the rows before what `count` holds, and `transpose` writes 0 for the rest.
 - `spectrum` gives the magnitude of each frequency of each row of `size` samples, a power of two:
   `size` / 2 + 1 of them, by a fast Fourier transform in the memory a workgroup shares, 8 bytes a
   sample, which a device's `workgroupMemory` bounds (2048 samples on every device). `twiddles`
@@ -631,6 +639,14 @@ the next write. A graph that looks nothing up runs `model:run(count, position)` 
 rows written, from `position` or 0, and refuses more than were written to any input. A graph
 made with `batch` instead of `positions` and `capacity` holds that many rows, each apart from the
 others: no position, no cache, and no attention, which it refuses.
+
+Most values have a row for each position of a run, or one row. `transpose` and `means` make values
+with a number of rows of their own: the columns of what they were given, or the groups. Those go on
+through every node that takes a row at a time (`chain`, the norms, `softmax`, the row reductions,
+`distance`, `argmin`, `least`, `spectrum`, `flux`, and `centroid`), and `matmul`, attention,
+`last`, and `top` refuse them. `distance`, `argmin`, `means`, and `least` are the steps of k-means
+and of nearest neighbours: ties go to the lowest index, and nothing depends on the order the GPU
+runs in.
 
 A graph composes small layers of its own nodes: `graph:dense(name, input, weights, bias, activation)`
 is a `matmul`, its product named `{name} product`, then a chain adding `bias` and applying the step

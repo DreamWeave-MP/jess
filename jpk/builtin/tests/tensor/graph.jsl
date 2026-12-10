@@ -967,6 +967,99 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     )
   end)
 
+  suite.it('steps k-means, finds each row\'s nearest few, and turns rows into columns', function()
+    local columns, batch, count, points = 5, 40, 33, 4
+    local places = matrix('f32', points, columns, 8)
+    local graph = engine:graph { name = 'groups', batch = batch }
+    local rows = graph:input('rows', columns)
+    local apart = graph:distance('apart', rows, places.tensor)
+    local nearest = graph:argmin('nearest', apart)
+    local means = graph:means('means', rows, nearest, points)
+    local turned = graph:transpose('turned', rows)
+    graph:keep(apart)
+    graph:keep(nearest)
+    graph:keep(means)
+    graph:keep(graph:least('closest', apart, 3))
+    graph:keep(turned)
+    -- A value of rows of its own goes on through the nodes that take a row at a time.
+    graph:keep(graph:sumRows('totals', turned))
+    graph:keep(graph:chain('scaled', { means }, { { 'scale', 2 } }))
+    local model = graph:compile()
+    local values: { number } = {}
+    for index = 1, columns * count do
+      values[index] = math.random() * 4 - 2
+    end
+
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    model:write('rows', written)
+    model:run(count)
+    local function floats(name: string, length: number): { number }
+      local bytes, found = model:read(name), table.create(length, 0)
+      for index = 1, length do
+        found[index] = buffer.readf32(bytes, (index - 1) * 4)
+      end
+
+      return found
+    end
+
+    local function words(name: string, length: number): { number }
+      local bytes, found = model:read(name), table.create(length, 0)
+      for index = 1, length do
+        found[index] = buffer.readu32(bytes, (index - 1) * 4)
+      end
+
+      return found
+    end
+
+    -- Assignments are held to the GPU's own distances, which are the reference's within rounding.
+    local distances = floats('apart', count * points)
+    local assigned = oracle.argmin(distances, points)
+    local nearestWords = words('nearest', count * 2)
+    for row, place in assigned do
+      expect(nearestWords[(row - 1) * 2 + 1]).toBe(place)
+    end
+
+    local closest = words('closest', count * 6)
+    for place, expected in oracle.least(distances, points, 3) do
+      expect(closest[(place - 1) * 2 + 1]).toBe(expected)
+    end
+
+    -- Means of at most 33 numbers of under 2, added in order: a few spacings of 66.
+    local wanted = oracle.means(values, columns, assigned, points)
+    local found, scaled = floats('means', #wanted), floats('scaled', #wanted)
+    for index, value in wanted do
+      expect(math.abs(found[index] - value) <= 40 * Unit * 66).toBe(true)
+      expect(scaled[index]).toBe(found[index] * 2)
+    end
+
+    -- The batch's rows past the run's are 0.
+    local padded = table.clone(values)
+    for index = #values + 1, columns * batch do
+      padded[index] = 0
+    end
+
+    expect(floats('turned', columns * batch)).toEqual(oracle.transpose(padded, columns))
+    local totals = floats('totals', columns)
+    for column = 1, columns do
+      local sum = 0
+      for row = 0, count - 1 do
+        sum += values[row * columns + column]
+      end
+
+      expect(math.abs(totals[column] - sum) <= 40 * Unit * 66).toBe(true)
+    end
+
+    expect(function()
+      local other = engine:graph { name = 'groups', batch = 4 }
+      other:matmul('wide', other:transpose('turned', other:input('rows', 4)), places.tensor)
+    end).toThrow('groups\'s wide: takes the rows of a run or one, and turned has 4 of its own')
+    expect(function() graph:least('many', apart, 5) end).toThrow('groups\'s many: takes from 1 to the 4 of a row, not 5')
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')
