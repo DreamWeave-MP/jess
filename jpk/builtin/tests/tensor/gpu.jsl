@@ -584,6 +584,123 @@ suite.describe('@jess/tensor on a GPU', function()
     )
   end)
 
+  suite.it('finds the spectrum of silence, a constant, an impulse, Nyquist and a pure tone', function()
+    local size = 64
+    local frequencies = size // 2 + 1
+    local rows: { { values: { number }, expected: { number } } } = {}
+    local function row(sample: (index: number) -> number, expected: (frequency: number) -> number)
+      local values: { number }, wanted: { number } = {}, {}
+      for index = 0, size - 1 do
+        values[index + 1] = sample(index)
+      end
+
+      for frequency = 0, size // 2 do
+        wanted[frequency + 1] = expected(frequency)
+      end
+
+      table.insert(rows, { values = values, expected = wanted })
+    end
+
+    row(function() return 0 end, function() return 0 end)
+    row(function() return 1 end, function(frequency) return if frequency == 0 then size else 0 end)
+    row(function(index) return if index == 0 then 1 else 0 end, function() return 1 end)
+    row(function(index) return if index % 2 == 0 then 1 else -1 end, function(frequency)
+      return if frequency == size // 2 then size else 0
+    end)
+
+    row(function(index) return math.cos(2 * math.pi * 5 * index / size) end, function(frequency)
+      return if frequency == 5 then size / 2 else 0
+    end)
+
+    -- Magnitudes whose squares would overflow, or underflow, a float.
+    row(function(index) return if index == 0 then 1e20 else 0 end, function() return 1e20 end)
+    row(function(index) return if index == 0 then 1e-30 else 0 end, function() return 1e-30 end)
+    local input: { number } = {}
+    for _, each in rows do
+      table.move(each.values, 1, size, #input + 1, input)
+    end
+
+    local twiddles = arena:tensor('f32', { size })
+    twiddles.buffer:write(twiddles.offset, tensor.kernels.twiddles(size))
+    local output = held(nil, frequencies * #rows)
+    local bindings = { input = held(input), twiddles = twiddles, output = output }
+    engine:bind(tensor.kernels.spectrum { size = size }, bindings):run(#rows)
+    local found = read(output, frequencies * #rows)
+    for number, each in rows do
+      -- What a few spacings of a stage's rounding allows, of the row's largest magnitude.
+      local largest = 0
+      for _, value in each.expected do
+        largest = math.max(largest, value)
+      end
+
+      for frequency, value in each.expected do
+        local got = found[(number - 1) * frequencies + frequency]
+        if not (math.abs(got - value) <= (math.log(size, 2) + 2) * Unit * largest) then
+          error(`row {number}, frequency {frequency - 1}: {got}, not {value}`)
+        end
+      end
+    end
+  end)
+
+  suite.it('sums a group as floats, so a mean whose sum overflows is infinite', function()
+    local input = held { 3e38, 3e38, 1 }
+    local assignment = arena:tensor('u32', { 6 })
+    local bytes = buffer.create(24)
+    buffer.writeu32(bytes, 0, 0)
+    buffer.writeu32(bytes, 8, 0)
+    buffer.writeu32(bytes, 16, 1)
+    assignment.buffer:write(assignment.offset, bytes)
+    local output = held(nil, 4)
+    local kernel = tensor.kernels.means { rows = 3, columns = 1, groups = 2 }
+    engine:bind(kernel, { input = input, assignment = assignment, output = output }):run(1)
+    expect(read(output, 4)).toEqual { math.huge, 2, 1, 1 }
+  end)
+
+  suite.it('makes mel filters that peak at 1 at their centers, evenly spaced in mels', function()
+    local size, bands, rate = 512, 10, 16000
+    local frequencies = size // 2 + 1
+    local filters = tensor.filterbank(size, bands, rate)
+    local function mel(frequency: number): number return 2595 * math.log10(1 + frequency / 700) end
+    local centers: { number } = {}
+    for band = 0, bands - 1 do
+      local peak, at, first, last = 0, 0, math.huge, -1
+      for column = 0, frequencies - 1 do
+        local weight = buffer.readf32(filters, (band * frequencies + column) * 4)
+        expect(weight >= 0 and weight <= 1).toBe(true)
+        if weight > 0 then
+          first, last = math.min(first, column), math.max(last, column)
+        end
+
+        if weight > peak then
+          peak, at = weight, column
+        end
+      end
+
+      -- Its peak is the column nearest its center, which is a column's spacing wide at most.
+      expect(peak > 0.9).toBe(true)
+      expect(first < at and at < last).toBe(true)
+      centers[band + 1] = mel(at * rate / size)
+    end
+
+    -- Centers a mel spacing apart, within the column the peak was rounded to.
+    local spacing = mel(rate / 2) / (bands + 1)
+    for band = 2, bands do
+      local apart = centers[band] - centers[band - 1]
+      expect(math.abs(apart - spacing) <= mel(rate / size) * 2).toBe(true)
+    end
+
+    -- The column nearest the fifth band's center is in it, and perhaps a neighbour, and no other.
+    local center = math.floor(700 * (10 ^ (spacing * 5 / 2595) - 1) * size / rate + 0.5)
+    for band = 0, bands - 1 do
+      local energy = buffer.readf32(filters, (band * frequencies + center) * 4)
+      if band == 4 then
+        expect(energy > 0.9).toBe(true)
+      elseif band < 3 or band > 5 then
+        expect(energy).toBe(0)
+      end
+    end
+  end)
+
   suite.it('finds the squared distance from each row to each point', function()
     local columns, points, rows = 5, 7, 3
     local input, places = random(rows * columns, 3), random(points * columns, 3)
@@ -614,10 +731,11 @@ suite.describe('@jess/tensor on a GPU', function()
     local output = arena:tensor('u32', { #input * 2 })
     engine:bind(tensor.kernels.argmin { columns = 4 }, { input = held(flat), output = output }):run(#input)
     local bytes = output.buffer:read(output.offset, #input * 8)
+    -- The very bits written of the value each index names, -0 as -0.
+    local written = floats(flat)
     for row, place in oracle.argmin(flat, 4) do
       expect(buffer.readu32(bytes, (row - 1) * 8)).toBe(place)
-      local value, expected = buffer.readf32(bytes, (row - 1) * 8 + 4), input[row][place + 1]
-      expect(if expected ~= expected then value ~= value else value == expected).toBe(true)
+      expect(buffer.readu32(bytes, (row - 1) * 8 + 4)).toBe(buffer.readu32(written, ((row - 1) * 4 + place) * 4))
     end
 
     expect(oracle.argmin(flat, 4)).toEqual { 1, 1, 0, 0, 3 }
@@ -640,8 +758,13 @@ suite.describe('@jess/tensor on a GPU', function()
       local kernel = tensor.kernels.least { columns = case.columns, most = case.most }
       engine:bind(kernel, { input = held(case.values), output = output }):run(rows)
       local bytes = output.buffer:read(output.offset, rows * case.most * 8)
+      -- Each index, and the very bits written of the value it names: -0 as -0, a NaN as it was.
+      local written = floats(case.values)
       for place, expected in oracle.least(case.values, case.columns, case.most) do
         expect(buffer.readu32(bytes, (place - 1) * 8)).toBe(expected)
+        local row = (place - 1) // case.most
+        local bits = buffer.readu32(written, (row * case.columns + expected) * 4)
+        expect(buffer.readu32(bytes, (place - 1) * 8 + 4)).toBe(bits)
       end
     end
 

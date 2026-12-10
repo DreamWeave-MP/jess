@@ -3207,7 +3207,11 @@ function kernels.spectrum(spec: { size: number }): Kernel
       shader.barrier()
       strided(frequencies, index, function(frequency)
         local realValue, imaginaryValue = real[frequency], imaginary[frequency]
-        local magnitude = shader.sqrt(realValue * realValue + imaginaryValue * imaginaryValue)
+        -- Scaled by the larger part, so no square overflows or underflows where the magnitude fits.
+        local larger = shader.var(shader.max(shader.abs(realValue), shader.abs(imaginaryValue))).value
+        local ratio = shader.min(shader.abs(realValue), shader.abs(imaginaryValue)) / larger
+        local scaled = larger * shader.sqrt(ratio * ratio + 1)
+        local magnitude = shader.select(shader.greater(larger, shader.float(0)), scaled, shader.float(0))
         shader.write(frame.pass.output, row * uint(frequencies) + frequency, magnitude)
       end)
     end,

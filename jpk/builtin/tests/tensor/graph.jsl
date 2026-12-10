@@ -1020,6 +1020,16 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     -- Assignments are held to the GPU's own distances, which are the reference's within rounding.
     local distances = floats('apart', count * points)
+    local centers: { number } = {}
+    for index = 1, points * columns do
+      centers[index] = buffer.readf32(places.bytes, (index - 1) * 4)
+    end
+
+    -- Squares of differences of at most 10, five of them: a few spacings of 500.
+    for index, value in oracle.distances(values, columns, centers) do
+      expect(math.abs(distances[index] - value) <= (columns + 4) * Unit * 500).toBe(true)
+    end
+
     local assigned = oracle.argmin(distances, points)
     local nearestWords = words('nearest', count * 2)
     for row, place in assigned do
@@ -1031,11 +1041,17 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       expect(closest[(place - 1) * 2 + 1]).toBe(expected)
     end
 
-    -- Means of at most 33 numbers of under 2, added in order: a few spacings of 66.
+    -- Counts exactly; means of at most 33 numbers of under 2, added in order, within a spacing of 2
+    -- for each, and one for the division.
     local wanted = oracle.means(values, columns, assigned, points)
     local found, scaled = floats('means', #wanted), floats('scaled', #wanted)
     for index, value in wanted do
-      expect(math.abs(found[index] - value) <= 40 * Unit * 66).toBe(true)
+      if index % (columns + 1) == 0 then
+        expect(found[index]).toBe(value)
+      else
+        expect(math.abs(found[index] - value) <= (count + 2) * Unit * 2).toBe(true)
+      end
+
       expect(scaled[index]).toBe(found[index] * 2)
     end
 

@@ -570,6 +570,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   the mean of each of `groups` groups of rows, those whose `assignment` row names it, added in order,
   and then how many they are, a workgroup a group and no atomics, so it is the same every run. With
   `counted`, both take the rows before what `count` holds, and `transpose` writes 0 for the rest.
+  A sum is a float's: where it overflows, the mean of `means` and of `rows` is ±∞, though the mean
+  itself would fit, so a mean of numbers near the largest float is ±∞.
 - `spectrum` gives the magnitude of each frequency of each row of `size` samples, a power of two:
   `size` / 2 + 1 of them, by a fast Fourier transform in the memory a workgroup shares, 8 bytes a
   sample, which a device's `workgroupMemory` bounds (2048 samples on every device). `twiddles`
