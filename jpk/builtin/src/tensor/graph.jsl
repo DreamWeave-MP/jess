@@ -145,14 +145,16 @@ export type Graph = {
   distance: (self: Graph, name: string, input: Value, points: Weights) -> Value,
   --- The least of each row: its index and the bits of its value, any NaN first, then the least, the
   --- first of equals first.
-  argmin: (self: Graph, name: string, input: Value) -> Value,
-  --- The `most` least of each row, least first, as `argmin` finds the least: an index and bits each.
-  least: (self: Graph, name: string, input: Value, most: number) -> Value,
+  argminRows: (self: Graph, name: string, input: Value) -> Value,
+  --- The `most` least of each row, least first, as `argminRows` finds the least: an index and bits
+  --- each.
+  topRows: (self: Graph, name: string, input: Value, most: number) -> Value,
   --- The rows of `input` as columns: as many rows as it has columns, each of a number for each of its
   --- rows. Of a value of a run, the positions past the run's are 0.
   transpose: (self: Graph, name: string, input: Value) -> Value,
   --- The mean of each of `groups` groups of the rows of `input`, a row each: of the rows whose row of
-  --- `assignment`, as `argmin` gives, names the group, added in a fixed tree, and then how many they are.
+  --- `assignment`, as `argminRows` gives, names the group, added in a fixed tree, and then how many
+  --- they are.
   means: (self: Graph, name: string, input: Value, assignment: Value, groups: number) -> Value,
   --- The magnitude of each frequency of each row of samples, a power of two of them: half as many
   --- and 1 a row.
@@ -856,7 +858,7 @@ local function graph(tools: Tools, options: Options): Graph
       passes[#passes].rows = input.rows
       return made(name, count, input.each, input.rows)
     end,
-    argmin = function(_: Graph, name: string, input: Value): Value
+    argminRows = function(_: Graph, name: string, input: Value): Value
       begin(name)
       check(name, input)
       sized(name, input, 2)
@@ -865,7 +867,7 @@ local function graph(tools: Tools, options: Options): Graph
       indexed[name] = true
       return made(name, 2, input.each, input.rows)
     end,
-    least = function(_: Graph, name: string, input: Value, most: number): Value
+    topRows = function(_: Graph, name: string, input: Value, most: number): Value
       begin(name)
       check(name, input)
       if most < 1 or most % 1 ~= 0 or most > input.columns then
@@ -896,9 +898,9 @@ local function graph(tools: Tools, options: Options): Graph
       begin(name)
       check(name, input)
       check(name, assignment)
-      -- Any value of two columns has the shape of one: only what argmin made reads as indices.
+      -- Any value of two columns has the shape of one: only what argminRows made reads as indices.
       if not indexed[assignment.name] or assignment.columns ~= 2 then
-        fail(name, `takes an assignment argmin or a least of 1 made, and {assignment.name} isn't one`)
+        fail(name, `takes an assignment argminRows or a topRows of 1 made, and {assignment.name} isn't one`)
       end
 
       if assignment.each ~= input.each or assignment.rows ~= input.rows then

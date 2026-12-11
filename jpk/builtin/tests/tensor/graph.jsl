@@ -729,7 +729,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local rows = graph:input('rows', columns)
     local apart = graph:distance('apart', rows, places.tensor)
     graph:keep(apart)
-    graph:keep(graph:argmin('nearest', apart))
+    graph:keep(graph:argminRows('nearest', apart))
     local model = graph:compile()
     local values: { number } = {}
     for index = 1, columns * count do
@@ -976,13 +976,13 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local graph = engine:graph { name = 'groups', batch = batch }
     local rows = graph:input('rows', columns)
     local apart = graph:distance('apart', rows, places.tensor)
-    local nearest = graph:argmin('nearest', apart)
+    local nearest = graph:argminRows('nearest', apart)
     local means = graph:means('means', rows, nearest, points)
     local turned = graph:transpose('turned', rows)
     graph:keep(apart)
     graph:keep(nearest)
     graph:keep(means)
-    graph:keep(graph:least('closest', apart, 3))
+    graph:keep(graph:topRows('closest', apart, 3))
     graph:keep(turned)
     -- A value of rows of its own goes on through the nodes that take a row at a time.
     graph:keep(graph:sumRows('totals', turned))
@@ -1079,7 +1079,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     expect(function()
       local other = engine:graph { name = 'groups', batch = 1 }
-      other:least('many', other:input('rows', 4), 5)
+      other:topRows('many', other:input('rows', 4), 5)
     end).toThrow('groups\'s many: takes from 1 to the 4 of a row, not 5')
   end)
 
@@ -1095,7 +1095,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       local graph = engine:graph { name = 'turns', batch = batch, slices = slices }
       local product = graph:matmul('product', graph:input('rows', width), weights.tensor)
       graph:keep(graph:transpose('turned', product))
-      graph:keep(graph:means('groups', product, graph:argmin('nearest', product), width))
+      graph:keep(graph:means('groups', product, graph:argminRows('nearest', product), width))
       graph:keep(graph:distance('apart', product, weights.tensor))
       local model = graph:compile()
       for _, count in { 64, 7, 1, 64 } do
@@ -1181,14 +1181,14 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     )
 
     expect(function() graph:means('groups', rows, graph:input('pairs', 2), 4) end).toThrow(
-      'strict\'s groups: takes an assignment argmin or a least of 1 made, and pairs isn\'t one'
+      'strict\'s groups: takes an assignment argminRows or a topRows of 1 made, and pairs isn\'t one'
     )
 
-    expect(function() graph:means('groups', rows, graph:least('nearest', rows, 2), 4) end).toThrow(
-      'strict\'s groups: takes an assignment argmin or a least of 1 made, and nearest isn\'t one'
+    expect(function() graph:means('groups', rows, graph:topRows('nearest', rows, 2), 4) end).toThrow(
+      'strict\'s groups: takes an assignment argminRows or a topRows of 1 made, and nearest isn\'t one'
     )
 
-    graph:keep(graph:means('groups', rows, graph:least('first', rows, 1), 4))
+    graph:keep(graph:means('groups', rows, graph:topRows('first', rows, 1), 4))
     graph:keep(layer)
     local model = graph:compile()
     expect(function() graph:input('late', 4) end).toThrow('strict\'s late: the graph is compiled, and takes no more nodes')

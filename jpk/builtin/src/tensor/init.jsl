@@ -659,11 +659,11 @@ too. A graph takes no node, and keeps no value, once it is compiled.
 Most values have a row for each position of a run, or one row. `transpose` and `means` make values
 with a number of rows of their own: the columns of what they were given, or the groups. Those go on
 through every node that takes a row at a time (`chain`, the norms, `softmax`, the row reductions,
-`distance`, `argmin`, `least`, `spectrum`, `flux`, and `centroid`), and `matmul`, attention,
-`last`, and `top` refuse them. `distance`, `argmin`, `means`, and `least` are the steps of k-means
-and of nearest neighbours: `means` takes its assignment only from `argmin` or a `least` of 1, since
-any value of two columns has the shape of one. Ties go to the lowest index, and nothing depends on
-the order the GPU runs in.
+`distance`, `argminRows`, `topRows`, `spectrum`, `flux`, and `centroid`), and `matmul`, attention,
+`last`, and `top` refuse them. `distance`, `argminRows`, `means`, and `topRows` are the steps of
+k-means and of nearest neighbours: `means` takes its assignment only from `argminRows` or a
+`topRows` of 1, since any value of two columns has the shape of one. Ties go to the lowest index,
+and nothing depends on the order the GPU runs in.
 
 A graph composes small layers of its own nodes: `graph:dense(name, input, weights, bias, activation)`
 is a `matmul` by `weights` with `bias` added and the chain step `activation` applied, and

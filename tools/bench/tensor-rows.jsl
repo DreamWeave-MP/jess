@@ -69,8 +69,8 @@ for _, shape in { { 16384, 16, 64 }, { 4096, 128, 256 } } do
   points.buffer:write(points.offset, rowsOf(count, columns))
   measure(`k-means {batch}x{columns} to {count}`, batch, columns, function(graph, input)
     local apart = graph:distance('apart', input, points)
-    graph:keep(graph:means('means', input, graph:argmin('nearest', apart), count))
-    graph:keep(graph:least('closest', apart, 8))
+    graph:keep(graph:means('means', input, graph:argminRows('nearest', apart), count))
+    graph:keep(graph:topRows('closest', apart, 8))
   end)
 end
 
