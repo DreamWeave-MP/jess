@@ -194,9 +194,10 @@ function oracle.chain(steps: { { number | string } }, values: { number }): numbe
     elseif name == 'tanh' then
       result = math.tanh(result)
     elseif name == 'gelu' then
-      -- The tanh form, 0.5x(1 + tanh(√(2/π)(x + 0.044715x³))), which is -0 toward -∞.
-      local inner = math.tanh(math.sqrt(2 / math.pi) * (result + 0.044715 * result ^ 3))
-      result = if result == -math.huge then -0.0 else result * 0.5 * (1 + inner)
+      -- The tanh form, 0.5x(1 + tanh(√(2/π)(x + 0.044715x³))): -0 where the tanh's argument is
+      -- below -10, as the GPU's, whose tanh is -1 there, and so toward -∞.
+      local inner = math.sqrt(2 / math.pi) * (result + 0.044715 * result ^ 3)
+      result = if inner < -10 then -0.0 else result * 0.5 * (1 + math.tanh(inner))
     elseif name == 'div' then
       result /= other
     elseif name == 'min' or name == 'max' then

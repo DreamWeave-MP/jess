@@ -552,7 +552,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   - `div`, `log`, and `sqrt` as their IEEE operations; `rsqrt` of +0 is +∞ and of -0 -∞; `exp` of
     -∞ is +0, and of anything a float can't hold the result of, +∞.
   - `sigmoid`, `tanh`, `silu`, and `gelu` keep a NaN and take their limits at ±∞: `silu` and `gelu`
-    of -∞ are -0. `relu` keeps a NaN and gives +0 for either zero.
+    of -∞ are -0. `tanh`, `silu`, and `gelu` give back a zero as it is, `tanh` is ±1 past ±10, and
+    `gelu` is -0 wherever its `tanh` is -1. `relu` keeps a NaN and gives +0 for either zero.
   - The selecting steps, `abs`, `relu`, `min`, `max`, `clamp`, and `where`, give back the very bits
     they choose, subnormals included. `min` and `max` give a NaN where either is one, the first if
     both are; of -0 and +0 `min` gives -0 and `max` +0; `clamp` is `min(max(x, least), most)`.

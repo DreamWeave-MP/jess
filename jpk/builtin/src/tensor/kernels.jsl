@@ -1618,10 +1618,12 @@ local Elementwise: { [string]: Elementwise } = {
   gelu = function(parts)
     local value = parts[1]
     local cubed = value * value * value * 0.044715
-    local result = value * 0.5 * (tanh((value + cubed) * math.sqrt(2 / math.pi)) + 1)
-    -- Toward -∞ it is -0, where -∞ times 0 would be a NaN, and a zero is its own.
+    local inner = shader.var((value + cubed) * math.sqrt(2 / math.pi)).value
+    local result = value * 0.5 * (tanh(inner) + 1)
+    -- Where tanh is -1, it is -0: so said, since a compiler may part the product and cancel its
+    -- halves to +0, and since toward -∞ the product would be a NaN. A zero is its own.
     local bits = floatBits(value)
-    result = shader.select(shader.equal(bits, uint(Sign + Infinity)), float(Sign), result)
+    result = shader.select(shader.less(inner, shader.float(-10)), float(Sign), result)
     return shader.select(isZero(bits), value, result)
   end,
   abs = function(parts) return float(shader.bitAnd(floatBits(parts[1]), uint(0x7fffffff))) end,
