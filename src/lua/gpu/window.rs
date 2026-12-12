@@ -28,12 +28,13 @@ unsafe impl Userdata for LuaGpuWindow {
     const NAME: &'static str = "jess.gpu.Window";
 }
 
-const WINDOW_KEYS: [&str; 9] = [
+const WINDOW_KEYS: [&str; 10] = [
     "closes",
     "format",
     "fullscreen",
     "height",
     "key",
+    "maximized",
     "resizable",
     "title",
     "vsync",
@@ -80,66 +81,77 @@ pub fn monitors(call: &Call<'_>) -> l3i::Result<StackResults> {
 
 const AREA_KEYS: [&str; 4] = ["height", "width", "x", "y"];
 
-/// `jess.gpu.window(device, { title, width, height, resizable, vsync, format })`.
+/// `jess.gpu.window(device, { title, width, height, maximized, resizable, vsync, format })`.
 pub fn open(call: &Call<'_>, device: ValueView<'_>, desc: Option<ValueView<'_>>) -> l3i::Result<Owned<LuaGpuWindow>> {
     const FUNCTION: &str = "jess.gpu.window";
     let Some(device) = receiver::<LuaGpuDevice>(device) else {
         return Err(error(format!("{FUNCTION} takes a GpuDevice, not {}", kind(device))));
     };
-    let mut wanted = WindowDesc::default();
-    if let Some(desc) = desc.filter(|desc| !desc.is_nil()) {
-        call.with_frame(|frame| {
-            let fields = options(frame, FUNCTION, "the window", desc, &WINDOW_KEYS)?;
-            let title = fields.raw_get(frame, "title")?;
-            if !title.is_nil() {
-                if !title.is_string() {
-                    return Err(error(format!("{FUNCTION}: the title is a string, not {}", kind(title))));
-                }
-                title.read::<&str>()?.clone_into(&mut wanted.title);
-            }
-            wanted.width = whole(
-                FUNCTION,
-                "the width",
-                Some(fields.raw_get(frame, "width")?),
-                Some(wanted.width),
-            )?;
-            wanted.height = whole(
-                FUNCTION,
-                "the height",
-                Some(fields.raw_get(frame, "height")?),
-                Some(wanted.height),
-            )?;
-            wanted.resizable = flag(frame, FUNCTION, &fields, "resizable", true)?;
-            wanted.closes = flag(frame, FUNCTION, &fields, "closes", true)?;
-            let fullscreen = fields.raw_get(frame, "fullscreen")?;
-            if !fullscreen.is_nil() {
-                wanted.fullscreen = fullscreen_of(FUNCTION, fullscreen)?;
-            }
-            let key = fields.raw_get(frame, "key")?;
-            if key.is_string() {
-                wanted.key = Some(key.read::<&str>()?.to_owned());
-            } else if !key.is_nil() {
-                return Err(error(format!("{FUNCTION}: the key is a string, not {}", kind(key))));
-            }
-            wanted.present = if flag(frame, FUNCTION, &fields, "vsync", true)? {
-                PresentMode::Vsync
-            } else {
-                PresentMode::Immediate
-            };
-            let format = fields.raw_get(frame, "format")?;
-            if format.is_string() {
-                wanted.format = Some(format_of(FUNCTION, format.read::<&str>()?)?);
-            } else if !format.is_nil() {
-                return Err(error(format!(
-                    "{FUNCTION}: the format is a format's name, not {}",
-                    kind(format)
-                )));
-            }
-            Ok(())
-        })?;
-    }
+    let wanted = match desc {
+        Some(desc) => call.with_frame(|frame| described(frame, desc))?,
+        None => WindowDesc::default(),
+    };
     let window = crate::window::open(&device.gpu, &wanted).map_err(|problem| error(format!("{FUNCTION}: {problem}")))?;
     Ok(Owned(LuaGpuWindow { window }))
+}
+
+/// The window `jess.gpu.window`'s descriptor asks for, checked whole before anything opens; nil
+/// asks for the defaults.
+fn described(frame: &Frame<'_>, desc: ValueView<'_>) -> l3i::Result<WindowDesc> {
+    const FUNCTION: &str = "jess.gpu.window";
+    let mut wanted = WindowDesc::default();
+    if desc.is_nil() {
+        return Ok(wanted);
+    }
+    let fields = options(frame, FUNCTION, "the window", desc, &WINDOW_KEYS)?;
+    let title = fields.raw_get(frame, "title")?;
+    if !title.is_nil() {
+        if !title.is_string() {
+            return Err(error(format!("{FUNCTION}: the title is a string, not {}", kind(title))));
+        }
+        title.read::<&str>()?.clone_into(&mut wanted.title);
+    }
+    wanted.width = whole(
+        FUNCTION,
+        "the width",
+        Some(fields.raw_get(frame, "width")?),
+        Some(wanted.width),
+    )?;
+    wanted.height = whole(
+        FUNCTION,
+        "the height",
+        Some(fields.raw_get(frame, "height")?),
+        Some(wanted.height),
+    )?;
+    wanted.resizable = flag(frame, FUNCTION, &fields, "resizable", true)?;
+    wanted.closes = flag(frame, FUNCTION, &fields, "closes", true)?;
+    // Kept as asked even beside a fullscreen, which `crate::window` lets win.
+    wanted.maximized = flag(frame, FUNCTION, &fields, "maximized", false)?;
+    let fullscreen = fields.raw_get(frame, "fullscreen")?;
+    if !fullscreen.is_nil() {
+        wanted.fullscreen = fullscreen_of(FUNCTION, fullscreen)?;
+    }
+    let key = fields.raw_get(frame, "key")?;
+    if key.is_string() {
+        wanted.key = Some(key.read::<&str>()?.to_owned());
+    } else if !key.is_nil() {
+        return Err(error(format!("{FUNCTION}: the key is a string, not {}", kind(key))));
+    }
+    wanted.present = if flag(frame, FUNCTION, &fields, "vsync", true)? {
+        PresentMode::Vsync
+    } else {
+        PresentMode::Immediate
+    };
+    let format = fields.raw_get(frame, "format")?;
+    if format.is_string() {
+        wanted.format = Some(format_of(FUNCTION, format.read::<&str>()?)?);
+    } else if !format.is_nil() {
+        return Err(error(format!(
+            "{FUNCTION}: the format is a format's name, not {}",
+            kind(format)
+        )));
+    }
+    Ok(wanted)
 }
 
 /// The longest `jess.gpu.pump` waits for the presenter: a window that never comes ready (covered,
@@ -481,6 +493,75 @@ fn event_fields(frame: &Frame<'_>, table: &TableView<'_>, event: &WindowEvent) -
             table.raw_set_value(frame, "control", &held.control)?;
             table.raw_set_value(frame, "alt", &held.alt)?;
             table.raw_set_value(frame, "meta", &held.meta)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use l3i::Runtime;
+    use l3i::convert::Push;
+
+    use super::*;
+
+    /// What `described` makes of `{ maximized = maximized, fullscreen = fullscreen }`, with a
+    /// field that is `None` left out.
+    fn describe<T: Push + ?Sized>(maximized: Option<&T>, fullscreen: Option<&str>) -> l3i::Result<WindowDesc> {
+        let runtime = Runtime::new()?;
+        let stack = runtime.stack();
+        let frame = stack.frame();
+        let table = frame.push_table(0, 2)?;
+        if let Some(maximized) = maximized {
+            table.raw_set_value(&frame, "maximized", maximized)?;
+        }
+        if let Some(fullscreen) = fullscreen {
+            table.raw_set_value(&frame, "fullscreen", fullscreen)?;
+        }
+        described(&frame, table.value())
+    }
+
+    #[test]
+    fn a_window_asks_to_open_maximized_only_with_true() {
+        let runtime = Runtime::new().unwrap();
+        let stack = runtime.stack();
+        let frame = stack.frame();
+        let defaults = described(&frame, frame.push(&()).unwrap()).unwrap();
+        assert!(!defaults.maximized, "a nil descriptor asks for the defaults");
+        assert_eq!(defaults.fullscreen, Fullscreen::Windowed);
+
+        assert!(!describe::<bool>(None, None).unwrap().maximized, "left out");
+        assert!(!describe(Some(&()), None).unwrap().maximized, "nil");
+        assert!(!describe(Some(&false), None).unwrap().maximized, "false");
+        assert!(describe(Some(&true), None).unwrap().maximized, "true");
+    }
+
+    #[test]
+    fn maximized_is_a_boolean() {
+        for (refusal, shown) in [
+            (describe(Some("yes"), None), "\"yes\""),
+            (describe(Some("true"), None), "\"true\""),
+            (describe(Some(&1.0), None), "1"),
+            (describe(Some(&0.0), None), "0"),
+        ] {
+            let refusal = refusal.unwrap_err().to_string();
+            assert!(
+                refusal.contains(&format!("jess.gpu.window: maximized is a boolean, not {shown}")),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// Both are kept as asked: which one the window system is asked for is `crate::window`'s.
+    #[test]
+    fn a_fullscreen_window_keeps_the_maximized_it_asked_for() {
+        for (name, fullscreen) in [
+            ("windowed", Fullscreen::Windowed),
+            ("borderless", Fullscreen::Borderless),
+            ("exclusive", Fullscreen::Exclusive),
+        ] {
+            let desc = describe(Some(&true), Some(name)).unwrap();
+            assert!(desc.maximized, "{name}");
+            assert_eq!(desc.fullscreen, fullscreen, "{name}");
         }
     }
 }
