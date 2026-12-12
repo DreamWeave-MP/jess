@@ -982,7 +982,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     graph:keep(apart)
     graph:keep(nearest)
     graph:keep(means)
-    graph:keep(graph:topRows('closest', apart, 3))
+    graph:keep(graph:leastRows('closest', apart, 3))
     graph:keep(turned)
     -- A value of rows of its own goes on through the nodes that take a row at a time.
     graph:keep(graph:sumRows('totals', turned))
@@ -1079,7 +1079,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     expect(function()
       local other = engine:graph { name = 'groups', batch = 1 }
-      other:topRows('many', other:input('rows', 4), 5)
+      other:leastRows('many', other:input('rows', 4), 5)
     end).toThrow('groups\'s many: takes from 1 to the 4 of a row, not 5')
   end)
 
@@ -1181,14 +1181,14 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     )
 
     expect(function() graph:means('groups', rows, graph:input('pairs', 2), 4) end).toThrow(
-      'strict\'s groups: takes an assignment argminRows or a topRows of 1 made, and pairs isn\'t one'
+      'strict\'s groups: takes an assignment argminRows or a leastRows of 1 made, and pairs isn\'t one'
     )
 
-    expect(function() graph:means('groups', rows, graph:topRows('nearest', rows, 2), 4) end).toThrow(
-      'strict\'s groups: takes an assignment argminRows or a topRows of 1 made, and nearest isn\'t one'
+    expect(function() graph:means('groups', rows, graph:leastRows('nearest', rows, 2), 4) end).toThrow(
+      'strict\'s groups: takes an assignment argminRows or a leastRows of 1 made, and nearest isn\'t one'
     )
 
-    graph:keep(graph:means('groups', rows, graph:topRows('first', rows, 1), 4))
+    graph:keep(graph:means('groups', rows, graph:leastRows('first', rows, 1), 4))
     graph:keep(layer)
     local model = graph:compile()
     expect(function() graph:input('late', 4) end).toThrow('strict\'s late: the graph is compiled, and takes no more nodes')

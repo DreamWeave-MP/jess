@@ -148,7 +148,7 @@ export type Graph = {
   argminRows: (self: Graph, name: string, input: Value) -> Value,
   --- The `most` least of each row, least first, as `argminRows` finds the least: an index and bits
   --- each.
-  topRows: (self: Graph, name: string, input: Value, most: number) -> Value,
+  leastRows: (self: Graph, name: string, input: Value, most: number) -> Value,
   --- The rows of `input` as columns: as many rows as it has columns, each of a number for each of its
   --- rows. Of a value of a run, the positions past the run's are 0.
   transpose: (self: Graph, name: string, input: Value) -> Value,
@@ -867,7 +867,7 @@ local function graph(tools: Tools, options: Options): Graph
       indexed[name] = true
       return made(name, 2, input.each, input.rows)
     end,
-    topRows = function(_: Graph, name: string, input: Value, most: number): Value
+    leastRows = function(_: Graph, name: string, input: Value, most: number): Value
       begin(name)
       check(name, input)
       if most < 1 or most % 1 ~= 0 or most > input.columns then
@@ -900,7 +900,7 @@ local function graph(tools: Tools, options: Options): Graph
       check(name, assignment)
       -- Any value of two columns has the shape of one: only what argminRows made reads as indices.
       if not indexed[assignment.name] or assignment.columns ~= 2 then
-        fail(name, `takes an assignment argminRows or a topRows of 1 made, and {assignment.name} isn't one`)
+        fail(name, `takes an assignment argminRows or a leastRows of 1 made, and {assignment.name} isn't one`)
       end
 
       if assignment.each ~= input.each or assignment.rows ~= input.rows then
