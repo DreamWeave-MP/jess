@@ -1,6 +1,6 @@
 # Dense layers and recurrent units of @jess/tensor, in passes of their own and fused
 
-Verified Jess 0.4.1 release of `602408a`, Linux, Intel Core i7-10870H. Adapter: NVIDIA GeForce RTX 2070 Super, driver 620.73.04, Vulkan. One process measured both, one after the other, twice: each figure is the mean of the two medians. The fused side was a prototype of `kernels.multiply`'s `finish`, whose shaders do the same work as the ones committed.
+Verified Jess 0.4.1 release of `602408a`, Linux, Intel Core i7-10870H. Adapter: NVIDIA GeForce RTX 2070 Super, driver 620.73.04, Vulkan. One process measured both, one after the other, twice: each figure is the mean of the two medians. The fused side was a prototype of `kernels.multiply`'s `finish`, which the code committed in `ba21bdf` was then checked against: in a verified release of it every `gpu` figure below was within 0.01 ms of the fused one.
 
 `tools/bench/tensor-layers.jsl` measures what is there now, the same way. `gpu` is the median of 41 runs of `GpuPlan:timings`, summed over the passes; `run` is that of 201 runs from `Model:run` to a read of one number per row, in a graph that isn't timed. Milliseconds. The weights are `f32`, and there are biases.
 
