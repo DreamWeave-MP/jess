@@ -20,6 +20,7 @@ mod cache;
 mod commit;
 mod compute;
 mod contained;
+mod display;
 mod draw_set;
 mod gate;
 mod live;
@@ -29,6 +30,7 @@ mod pipeline;
 mod plan;
 mod read;
 mod sampler;
+mod select;
 #[cfg(feature = "window")]
 mod surface;
 mod texture;
@@ -159,8 +161,14 @@ pub struct GpuInfo {
     pub backend: &'static str,
     /// What kind of device it is.
     pub kind: DeviceKind,
-    /// The adapter it was asked for: low power or high performance.
-    pub power: Power,
+    /// The preference it answers to: asking for a device of this power again gets this one, and
+    /// asking for the other is refused. Where it was asked for one, that one. `None` only for a
+    /// device [`Gpu::for_windows`] moved to the GPU an X server renders on that neither
+    /// preference chooses here, since wgpu's preferences only sort adapters.
+    pub power: Option<Power>,
+    /// Whether [`Gpu::for_windows`] moved it off the adapter [`Gpu::headless`] would have opened,
+    /// onto the GPU the X server renders on.
+    pub display: bool,
     /// The widest or tallest a 2D texture may be.
     pub max_texture_size: u32,
     /// The most layers an array texture may have.
@@ -339,7 +347,7 @@ impl Gpu {
     ///
     /// No adapter at all, or one that opens no device.
     pub fn headless() -> Result<Gpu, GpuError> {
-        Gpu::open(false, Power::Low, false)
+        Gpu::open(false, Power::Low, false, None)
     }
 
     /// As [`Gpu::headless`], on the adapter `power` prefers.
@@ -348,7 +356,7 @@ impl Gpu {
     ///
     /// As [`Gpu::headless`].
     pub fn headless_with(power: Power) -> Result<Gpu, GpuError> {
-        Gpu::open(false, power, false)
+        Gpu::open(false, power, false, None)
     }
 
     /// As [`Gpu::headless_with`], with matrix multiplication where the adapter has it. wgpu calls
@@ -358,7 +366,7 @@ impl Gpu {
     ///
     /// As [`Gpu::headless`].
     pub fn headless_with_matrices(power: Power) -> Result<Gpu, GpuError> {
-        Gpu::open(false, power, true)
+        Gpu::open(false, power, true, None)
     }
 
     /// As [`Gpu::headless`], on the same adapter, with everything a device may lack left off: it
@@ -371,88 +379,71 @@ impl Gpu {
     /// As [`Gpu::headless`].
     #[doc(hidden)]
     pub fn headless_plain() -> Result<Gpu, GpuError> {
-        Gpu::open(true, Power::Low, false)
+        Gpu::open(true, Power::Low, false, None)
+    }
+
+    /// As [`Gpu::headless`], for a device that will present to windows: where they would open on
+    /// an X server that renders on another GPU than the low-power one, the device opens on that
+    /// GPU instead. An X server presents a window through its own GPU, and a driver on another may
+    /// fail to present to it at all: Mesa's Vulkan driver on an integrated GPU, beside an X server
+    /// rendering on a discrete one, fails with `Surface::configure: Invalid surface`.
+    ///
+    /// Only an X server on Linux, with the `window` feature, reached by its local socket, and no
+    /// Wayland compositor beside it, is asked; asking takes at most two seconds, all of it, and
+    /// any GPU nothing else opens on is never touched. Where the answer is unknown, late, or names
+    /// a GPU whose device won't open, this opens what [`Gpu::headless`] does. Wayland, Windows, and
+    /// macOS present from any GPU, so nothing changes there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::headless`].
+    pub fn for_windows() -> Result<Gpu, GpuError> {
+        // Asked before OPENING is taken, so an X server that is slow to answer stalls no one else.
+        let display = display::x11_render_device();
+        Gpu::open(false, Power::Low, false, display.as_ref())
+    }
+
+    /// As [`Gpu::for_windows`], with matrix multiplication where the adapter has it, as
+    /// [`Gpu::headless_with_matrices`] says.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::headless`].
+    pub fn for_windows_with_matrices() -> Result<Gpu, GpuError> {
+        let display = display::x11_render_device();
+        Gpu::open(false, Power::Low, true, display.as_ref())
     }
 
     /// A device on whatever adapter the machine has that `power` prefers, with what it offers of
-    /// what jess uses, or none of it for a `plain` one.
+    /// what jess uses, or none of it for a `plain` one, moved to the hardware adapter at `display`
+    /// if it opens there. `display` is given only with low power. `matrices` asks for matrix
+    /// multiplication where the adapter it opens on has it.
     #[allow(clippy::too_many_lines)] // One device, opened in order.
-    fn open(plain: bool, power: Power, matrices: bool) -> Result<Gpu, GpuError> {
+    fn open(plain: bool, power: Power, matrices: bool, display: Option<&select::PciAddress>) -> Result<Gpu, GpuError> {
         let wanted = if plain {
             wgpu::Features::empty()
         } else {
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::INDIRECT_FIRST_INSTANCE | wgpu::Features::SUBGROUP
         };
         let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut found = None;
-        'search: for (instance, backends) in [(&PRIMARY, wgpu::Backends::PRIMARY), (&FALLBACK, wgpu::Backends::GL)] {
-            // Every adapter wgpu finds on OpenGL shares the instance's one context, which only
-            // one thread at a time may make current.
-            if backends == wgpu::Backends::GL {
-                gate::keep();
-            }
-            let _entered = gate::enter();
-            let instance: &'static wgpu::Instance = instance.get_or_init(|| self::instance(backends));
-            for force_fallback_adapter in [false, true] {
-                let options = wgpu::RequestAdapterOptions {
-                    power_preference: match power {
-                        Power::Low => wgpu::PowerPreference::LowPower,
-                        Power::High => wgpu::PowerPreference::HighPerformance,
-                    },
-                    force_fallback_adapter,
-                    compatible_surface: None,
-                    ..Default::default()
-                };
-                if let Ok(adapter) = block_on(instance.request_adapter(&options)) {
-                    found = Some((instance, adapter));
-                    break 'search;
-                }
-            }
-        }
-        let (instance, adapter) = found.ok_or(GpuError::NoAdapter)?;
-        let matrices_asked = matrices;
-        let matrices = matrices && multiplies_matrices(&adapter);
-        let wanted = if matrices {
-            wanted | wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
-        } else {
-            wanted
+        let (instance, adapter, hardware) = find(power).ok_or(GpuError::NoAdapter)?;
+        // Only a primary backend's hardware adapter has an address; OpenGL's and a software one don't.
+        let (preferred, reported) = match display {
+            Some(display) if hardware => at_display(instance, &adapter, display),
+            _ => (None, None),
         };
-        let features = adapter.features() & wanted;
-        // Named limits rather than everything the adapter offers: only what holds a large tensor, and
-        // what a workgroup shares, grows, and nothing about drawing changes from one machine to the
-        // next.
-        let mut required_limits = wgpu::Limits::default();
-        if !plain {
-            let offered = adapter.limits();
-            let wanted = &mut required_limits;
-            wanted.max_buffer_size = wanted.max_buffer_size.max(offered.max_buffer_size);
-            wanted.max_storage_buffer_binding_size = wanted
-                .max_storage_buffer_binding_size
-                .max(offered.max_storage_buffer_binding_size);
-            wanted.max_storage_buffers_per_shader_stage = wanted
-                .max_storage_buffers_per_shader_stage
-                .max(offered.max_storage_buffers_per_shader_stage);
-            wanted.max_compute_workgroup_storage_size = wanted
-                .max_compute_workgroup_storage_size
-                .max(offered.max_compute_workgroup_storage_size);
-            // wgpu counts a stage's buffers of every kind against this too.
-            wanted.max_buffers_and_acceleration_structures_per_shader_stage = wanted
-                .max_buffers_and_acceleration_structures_per_shader_stage
-                .max(offered.max_buffers_and_acceleration_structures_per_shader_stage);
-        }
-        let descriptor = wgpu::DeviceDescriptor {
-            required_features: features,
-            required_limits,
-            experimental_features: if matrices {
-                // SAFETY: wgpu asks only that whoever enables these knows they may have bugs. A
-                // script asks for them by name, and the documentation says what it accepts.
-                unsafe { wgpu::ExperimentalFeatures::enabled() }
-            } else {
-                wgpu::ExperimentalFeatures::disabled()
-            },
-            ..wgpu::DeviceDescriptor::default()
-        };
-        let (device, queue) = request_device(&adapter, &descriptor, plain)?;
+        let chosen = select::open_preferred(adapter, preferred, |adapter| open_device(adapter, wanted, plain, matrices))?;
+        let select::Chosen {
+            adapter,
+            device: opened,
+            moved,
+        } = chosen;
+        let OpenedDevice {
+            device,
+            queue,
+            features,
+            matrices: has_matrices,
+        } = opened;
         // An error no scope catches would panic in wgpu's default handler; every call here opens a
         // scope, so this only ever sees what slips past one, and drops it rather than abort.
         device.on_uncaptured_error(Arc::new(|_| {}));
@@ -462,14 +453,9 @@ impl Gpu {
         let info = GpuInfo {
             name: adapter_info.name,
             backend: backend_name(adapter_info.backend),
-            kind: match adapter_info.device_type {
-                wgpu::DeviceType::DiscreteGpu => DeviceKind::Discrete,
-                wgpu::DeviceType::IntegratedGpu => DeviceKind::Integrated,
-                wgpu::DeviceType::VirtualGpu => DeviceKind::Virtual,
-                wgpu::DeviceType::Cpu => DeviceKind::Cpu,
-                wgpu::DeviceType::Other => DeviceKind::Other,
-            },
-            power,
+            kind: device_kind(adapter_info.device_type),
+            power: if moved { reported } else { Some(power) },
+            display: moved,
             max_texture_size: limits.max_texture_dimension_2d,
             max_texture_layers: limits.max_texture_array_layers,
             max_buffer_size: limits.max_buffer_size,
@@ -504,8 +490,8 @@ impl Gpu {
                     .get_downlevel_capabilities()
                     .flags
                     .contains(wgpu::DownlevelFlags::SHADER_F16_IN_F32),
-            matrices,
-            matrices_asked,
+            matrices: has_matrices,
+            matrices_asked: matrices,
             subgroups: features.contains(wgpu::Features::SUBGROUP),
             subgroup_sizes,
         };
@@ -684,6 +670,154 @@ fn backend_name(backend: wgpu::Backend) -> &'static str {
         wgpu::Backend::BrowserWebGpu => "webgpu",
         wgpu::Backend::Noop => "none",
     }
+}
+
+fn device_kind(device_type: wgpu::DeviceType) -> DeviceKind {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => DeviceKind::Discrete,
+        wgpu::DeviceType::IntegratedGpu => DeviceKind::Integrated,
+        wgpu::DeviceType::VirtualGpu => DeviceKind::Virtual,
+        wgpu::DeviceType::Cpu => DeviceKind::Cpu,
+        wgpu::DeviceType::Other => DeviceKind::Other,
+    }
+}
+
+/// A device opened on an adapter, and what it was opened with.
+struct OpenedDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    features: wgpu::Features,
+    /// Whether it multiplies matrices: it was asked to, and its adapter does.
+    matrices: bool,
+}
+
+/// Opens a device on `adapter` with what it offers of `wanted`, of matrices where `matrices` asks
+/// for them, and of the limits jess uses, or with WebGPU's defaults alone for a `plain` one.
+fn open_device(
+    adapter: &wgpu::Adapter,
+    wanted: wgpu::Features,
+    plain: bool,
+    matrices: bool,
+) -> Result<OpenedDevice, GpuError> {
+    let matrices = matrices && multiplies_matrices(adapter);
+    let wanted = if matrices {
+        wanted | wgpu::Features::SHADER_F16 | wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
+    } else {
+        wanted
+    };
+    let features = adapter.features() & wanted;
+    // Named limits rather than everything the adapter offers: only what holds a large tensor, and
+    // what a workgroup shares, grows, and nothing about drawing changes from one machine to the
+    // next.
+    let mut required_limits = wgpu::Limits::default();
+    if !plain {
+        let offered = adapter.limits();
+        let wanted = &mut required_limits;
+        wanted.max_buffer_size = wanted.max_buffer_size.max(offered.max_buffer_size);
+        wanted.max_storage_buffer_binding_size = wanted
+            .max_storage_buffer_binding_size
+            .max(offered.max_storage_buffer_binding_size);
+        wanted.max_storage_buffers_per_shader_stage = wanted
+            .max_storage_buffers_per_shader_stage
+            .max(offered.max_storage_buffers_per_shader_stage);
+        wanted.max_compute_workgroup_storage_size = wanted
+            .max_compute_workgroup_storage_size
+            .max(offered.max_compute_workgroup_storage_size);
+        // wgpu counts a stage's buffers of every kind against this too.
+        wanted.max_buffers_and_acceleration_structures_per_shader_stage = wanted
+            .max_buffers_and_acceleration_structures_per_shader_stage
+            .max(offered.max_buffers_and_acceleration_structures_per_shader_stage);
+    }
+    let descriptor = wgpu::DeviceDescriptor {
+        required_features: features,
+        required_limits,
+        experimental_features: if matrices {
+            // SAFETY: wgpu asks only that whoever enables these knows they may have bugs. A
+            // script asks for them by name, and the documentation says what it accepts.
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        },
+        ..wgpu::DeviceDescriptor::default()
+    };
+    let (device, queue) = request_device(adapter, &descriptor, plain)?;
+    Ok(OpenedDevice {
+        device,
+        queue,
+        features,
+        matrices,
+    })
+}
+
+/// The adapter `power` prefers, and its instance: a primary backend's hardware one where there is
+/// one (`true`), else a software or OpenGL one.
+fn find(power: Power) -> Option<(&'static wgpu::Instance, wgpu::Adapter, bool)> {
+    for (instance, backends) in [(&PRIMARY, wgpu::Backends::PRIMARY), (&FALLBACK, wgpu::Backends::GL)] {
+        // Every adapter wgpu finds on OpenGL shares the instance's one context, which only one
+        // thread at a time may make current.
+        if backends == wgpu::Backends::GL {
+            gate::keep();
+        }
+        let _entered = gate::enter();
+        let instance: &'static wgpu::Instance = instance.get_or_init(|| self::instance(backends));
+        for force_fallback_adapter in [false, true] {
+            let options = wgpu::RequestAdapterOptions {
+                power_preference: match power {
+                    Power::Low => wgpu::PowerPreference::LowPower,
+                    Power::High => wgpu::PowerPreference::HighPerformance,
+                },
+                force_fallback_adapter,
+                compatible_surface: None,
+                ..Default::default()
+            };
+            if let Ok(adapter) = block_on(instance.request_adapter(&options)) {
+                let hardware = backends == wgpu::Backends::PRIMARY && !force_fallback_adapter;
+                return Some((instance, adapter, hardware));
+            }
+        }
+    }
+    None
+}
+
+/// What tells `info`'s adapter from another.
+fn key(info: &wgpu::AdapterInfo) -> select::AdapterKey {
+    let backend = backend_name(info.backend);
+    select::PciAddress::parse(&info.device_pci_bus_id).map_or_else(
+        || select::AdapterKey::Described {
+            backend,
+            vendor: info.vendor,
+            device: info.device,
+            name: info.name.clone(),
+            kind: device_kind(info.device_type),
+        },
+        |address| select::AdapterKey::Pci { backend, address },
+    )
+}
+
+/// The adapter of `instance`'s at `display`, where it isn't `low`, the low-power one, and the
+/// preference that chooses it here, if either does.
+fn at_display(
+    instance: &wgpu::Instance,
+    low: &wgpu::Adapter,
+    display: &select::PciAddress,
+) -> (Option<wgpu::Adapter>, Option<Power>) {
+    let low = key(&low.get_info());
+    let mut adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let keys: Vec<_> = adapters.iter().map(|adapter| key(&adapter.get_info())).collect();
+    let Some(index) = select::display_candidate(display, &low, &keys) else {
+        return (None, None);
+    };
+    let options = wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        ..Default::default()
+    };
+    let high = block_on(instance.request_adapter(&options))
+        .ok()
+        .map(|high| key(&high.get_info()));
+    let reported = select::reported(&keys[index], &low, high.as_ref());
+    (Some(adapters.swap_remove(index)), reported)
 }
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {

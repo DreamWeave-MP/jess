@@ -145,6 +145,17 @@ pub struct WindowDesc {
     pub key: Option<String>,
     /// Whether it opens over a whole display, and how.
     pub fullscreen: Fullscreen,
+    /// Whether it asks to open maximized: a window among windows, as large as the window system
+    /// lets one be.
+    ///
+    /// A request made once, as the window opens, and not a state it keeps: the window system may
+    /// decline (one may not maximize a window that isn't [`resizable`](Self::resizable)), and the
+    /// person may restore it to [`width`](Self::width) by [`height`](Self::height), which is the
+    /// size it asks for otherwise. [`Window::size`] says what it got. Only a
+    /// [`Fullscreen::Windowed`] window asks: a fullscreen one asks for its display instead. A key
+    /// that hands back a kept window doesn't ask again, so a window reclaimed across generations
+    /// keeps the size it has.
+    pub maximized: bool,
 }
 
 /// How much of a display a window takes.
@@ -489,6 +500,7 @@ impl Default for WindowDesc {
             closes: true,
             key: None,
             fullscreen: Fullscreen::Windowed,
+            maximized: false,
         }
     }
 }
@@ -960,6 +972,16 @@ fn close(state: &mut State) {
     state.raw = None;
 }
 
+/// What the window system is asked to open for `desc`. A fullscreen is asked for once the window
+/// is open, so a fullscreen window asks for no maximized window first.
+fn attributes(desc: &WindowDesc) -> WindowAttributes {
+    WindowAttributes::default()
+        .with_title(desc.title.clone())
+        .with_inner_size(PhysicalSize::new(desc.width.max(1), desc.height.max(1)))
+        .with_resizable(desc.resizable)
+        .with_maximized(desc.maximized && desc.fullscreen == Fullscreen::Windowed)
+}
+
 /// Opens a window on `gpu` as `desc` describes, making the event loop on this thread if it is the
 /// first.
 ///
@@ -980,13 +1002,9 @@ pub fn open(gpu: &Arc<Gpu>, desc: &WindowDesc) -> Result<Window, WindowError> {
         {
             return Ok(window);
         }
-        let attributes = WindowAttributes::default()
-            .with_title(desc.title.clone())
-            .with_inner_size(PhysicalSize::new(desc.width.max(1), desc.height.max(1)))
-            .with_resizable(desc.resizable);
         let mut handler = Handler {
             windows: &system.windows,
-            opening: Some(attributes),
+            opening: Some(attributes(desc)),
             opened: None,
             listing: false,
             listed: None,
@@ -2165,6 +2183,47 @@ const fn key(code: KeyCode) -> Option<Key> {
 mod tests {
     use super::*;
 
+    /// Only a windowed window asks to open maximized, and asking leaves the rest as described:
+    /// the size it asks for otherwise, whether it may be resized, its title.
+    #[test]
+    fn only_a_windowed_window_asks_to_open_maximized() {
+        let plain = attributes(&WindowDesc::default());
+        assert!(!plain.maximized && plain.resizable && plain.fullscreen.is_none());
+        assert_eq!(plain.inner_size, Some(PhysicalSize::new(800, 600).into()));
+
+        for resizable in [true, false] {
+            let desc = WindowDesc {
+                title: "asks".to_owned(),
+                width: 640,
+                height: 0,
+                resizable,
+                maximized: true,
+                ..WindowDesc::default()
+            };
+            let asked = attributes(&desc);
+            assert!(asked.maximized, "resizable: {resizable}");
+            assert_eq!(asked.resizable, resizable);
+            assert_eq!(asked.title, "asks");
+            assert_eq!(asked.inner_size, Some(PhysicalSize::new(640, 1).into()));
+            assert!(asked.fullscreen.is_none(), "a fullscreen is asked for once it is open");
+        }
+
+        for fullscreen in [Fullscreen::Borderless, Fullscreen::Exclusive] {
+            let desc = WindowDesc {
+                fullscreen,
+                maximized: true,
+                ..WindowDesc::default()
+            };
+            assert!(!attributes(&desc).maximized, "{fullscreen:?} wins");
+        }
+        let windowed = WindowDesc {
+            fullscreen: Fullscreen::Windowed,
+            maximized: false,
+            ..WindowDesc::default()
+        };
+        assert!(!attributes(&windowed).maximized);
+    }
+
     #[test]
     fn a_window_system_that_failed_to_start_can_be_started_again() {
         let made = AtomicBool::new(false);
@@ -2184,7 +2243,7 @@ mod tests {
             eprintln!("SKIPPED a_lost_surface_is_made_again_on_its_window: set JESS_WINDOW_TESTS on a desktop");
             return;
         }
-        let gpu = Arc::new(Gpu::headless().expect("a device"));
+        let gpu = Arc::new(Gpu::for_windows().expect("a device"));
         let window = open(&gpu, &WindowDesc::default()).expect("a window");
         let state = window.state.borrow();
         let mut screen = state.shared.screen();

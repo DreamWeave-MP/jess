@@ -466,6 +466,17 @@ pub(crate) fn guard_granted(granted: bool, function: &str, capability: &str) -> 
     Err(l3i::Error::denied(function, capability))
 }
 
+/// Whether the calling script holds `capability`, asked as [`guard`] decides it but without
+/// refusing anything or reporting a denial: for a function that behaves differently, not that
+/// fails, where it isn't held.
+#[cfg(feature = "gpu")]
+pub(crate) fn holds(jess: &Jess, capability: &str) -> bool {
+    crate::runtime::current_authority().map_or_else(
+        || jess.granted.iter().any(|held| held == capability),
+        |authority| authority.capabilities().contains_name(capability),
+    )
+}
+
 /// The `Value` on top of `scope` after `build` pushed it, pinned.
 pub(crate) fn stored(scope: &impl Scope, build: impl FnOnce(&Frame<'_>) -> l3i::Result<()>) -> l3i::Result<Value> {
     scope.with_frame(|frame| {

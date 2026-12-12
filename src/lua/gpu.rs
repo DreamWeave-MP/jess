@@ -44,6 +44,7 @@ pub fn module(runtime: &Runtime, jess: &Rc<Jess>) -> l3i::Result<Table> {
             #[cfg(feature = "gpu")]
             return opened.device(
                 device::wanted(call, given)?,
+                crate::lua::holds(&state, WINDOW_CAPABILITY),
                 crate::lua::granted(&state, l3i::fs::READ_CAPABILITY),
             );
             #[cfg(not(feature = "gpu"))]
