@@ -4,8 +4,9 @@
 //! which window system made the window. Each frame takes the surface's next image as a jess
 //! [`Texture`], which a pass or a plan draws into like any target, and presents it.
 
+use super::contained::Contained;
 use super::texture::{TextureDesc, TextureShape, TextureUsage};
-use super::{Gpu, GpuError, Texture};
+use super::{Gpu, GpuError, Texture, guarded};
 use crate::render::TextureFormat;
 
 /// When a presented image reaches the screen.
@@ -31,7 +32,7 @@ const FORMATS: [TextureFormat; 4] = [
 pub struct Surface {
     /// None between losing the surface and making it again, which is tried every frame until it
     /// works.
-    raw: Option<wgpu::Surface<'static>>,
+    raw: Option<Contained<wgpu::Surface<'static>>>,
     config: wgpu::SurfaceConfiguration,
     format: TextureFormat,
     /// The present modes the surface offers, as it said when it was made.
@@ -86,6 +87,8 @@ impl Gpu {
     where
         W: Into<wgpu::SurfaceTarget<'static>> + Clone + Send + 'static,
     {
+        // OpenGL makes its context current for a surface and what it offers.
+        let _entered = super::gate::enter();
         let raw = self.raw_surface(window.clone().into())?;
         let capabilities = raw.get_capabilities(&self.adapter);
         if capabilities.formats.is_empty() {
@@ -121,7 +124,7 @@ impl Gpu {
         };
         self.checked(|| raw.configure(&self.device, &config))?;
         Ok(Surface {
-            raw: Some(raw),
+            raw: Some(Contained::new(raw)),
             config,
             format: chosen,
             modes: capabilities.present_modes,
@@ -137,7 +140,8 @@ impl Gpu {
 
     /// Presents `frame`: what was drawn into it reaches the window.
     pub fn present(&self, frame: SurfaceFrame) {
-        self.queue.present(frame.raw);
+        // A frame that can't be shown is the next one's error.
+        drop(guarded(&self.device, || self.queue.present(frame.raw)));
     }
 }
 
@@ -216,7 +220,7 @@ impl Surface {
             self.remake(gpu)?;
             return Ok(None);
         };
-        let raw = match surface.get_current_texture() {
+        let raw = match guarded(&gpu.device, || surface.get_current_texture())? {
             wgpu::CurrentSurfaceTexture::Success(raw) | wgpu::CurrentSurfaceTexture::Suboptimal(raw) => raw,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
             wgpu::CurrentSurfaceTexture::Outdated => {
@@ -259,7 +263,7 @@ impl Surface {
             |problem: GpuError| GpuError::Device(format!("the window's surface was lost and isn't back yet: {problem}"));
         let raw = gpu.raw_surface((self.window)()).map_err(lost)?;
         gpu.checked(|| raw.configure(&gpu.device, &self.config)).map_err(lost)?;
-        self.raw = Some(raw);
+        self.raw = Some(Contained::new(raw));
         Ok(())
     }
 }

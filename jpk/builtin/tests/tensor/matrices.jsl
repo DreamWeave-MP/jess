@@ -1,0 +1,914 @@
+--!strict
+-- @jess/tensor's multiply by a device's own matrices, and what `jess.shader` refuses of them. Run by
+-- jess's own tests (tests/lua/tensor.rs) on the adapter that draws fastest, which may have none:
+-- then a program that multiplies matrices is refused, and that is what is tested.
+local oracle = require '../../src/tensor/oracle'
+local tensor = require '@jess/tensor'
+local test = require '@jess/test'
+local expect = test.expect
+local shader = jess.shader
+local suite = test.new()
+
+-- Weights and activations are each rounded to a half, and what is too small for one is off by up to
+-- 2^-25. The rest is what rounding the floats allows, as gpu.jsl says.
+local Unit, Half, Least = 2 ^ -23, 2 ^ -11, 2 ^ -24
+local device = jess.gpu.device { power = 'high', matrices = true }
+local engine = tensor.engine(device)
+
+-- The rows a graph looks up.
+local Indices = 24
+
+local function floats(values: { number }): GpuBuffer
+  local bytes = buffer.create(#values * 4)
+  for index, value in values do
+    buffer.writef32(bytes, (index - 1) * 4, value)
+  end
+
+  local made = device:buffer(buffer.len(bytes), 'storage')
+  made:write(0, bytes)
+  return made
+end
+
+--- Random blocks of `format`, q4_K or q6_K, whose scales are at most a half.
+local function weights(format: string, rows: number, columns: number): buffer
+  local size = oracle.bytes(format, rows * columns)
+  local bytes = buffer.create(math.ceil(size / 16) * 16)
+  for index = 0, size - 1 do
+    buffer.writeu8(bytes, index, math.random(0, 255))
+  end
+
+  if format == 'q6_K' then
+    for base = 0, size - 1, 210 do
+      buffer.writeu16(bytes, base + 208, math.random(0, 0x3800))
+    end
+
+    return bytes
+  end
+
+  for base = 0, size - 1, 144 do
+    buffer.writeu16(bytes, base, math.random(0, 0x3800))
+    buffer.writeu16(bytes, base + 2, math.random(0, 0x3800))
+  end
+
+  return bytes
+end
+
+--- A program that multiplies one matrix of `length` halves by `input` into `output`.
+local function program(size: number, length: number, first: number): ShaderProgram
+  return shader.compute {
+    workgroupSize = { size },
+    pass = {
+      at = shader.vec4u,
+      input = shader.storage(shader.uint),
+      output = shader.storage(shader.float, 'readWrite'),
+    },
+    compute = function(input)
+      local pass, index = input.pass, input.builtin.localInvocationIndex
+      local left = shader.halves(length)
+      shader.when(shader.less(index, shader.uint(16)), function()
+        left:write(index * shader.uint(17), 1)
+      end)
+      shader.barrier()
+      local sum = shader.matrix()
+      sum:add(left, first, 16, pass.input, pass.at.x, pass.at.y)
+      sum:write(pass.output, pass.at.z, pass.at.w)
+    end,
+  }
+end
+
+suite.describe('matrices', function()
+  math.randomseed(20261202)
+
+  -- Only made, so on any device.
+  suite.it('take factors as they are made to', function()
+    local function body(use: (ShaderMatrix, ShaderFactor, ShaderFactor, ShaderHalves, ShaderExpr) -> ()): () -> ()
+      return function()
+        shader.compute {
+          workgroupSize = { 32 },
+          pass = { input = shader.storage(shader.uint), output = shader.storage(shader.float, 'readWrite') },
+          compute = function(input)
+            local halves = shader.halves(256)
+            use(shader.matrix(), shader.factor 'left', shader.factor 'right', halves, input.pass.output)
+          end,
+        }
+      end
+    end
+
+    expect(function() shader.factor(('up' :: unknown) :: 'left') end).toThrow("shader.factor takes 'left' or 'right', not 'up'")
+    expect(body(function(sum, left, right) sum:addProduct(right, left) end))
+      .toThrow("a matrix's product takes a left shader.factor first")
+    expect(body(function(sum, left) sum:addProduct(left, left) end))
+      .toThrow("a matrix's product takes a right shader.factor second")
+    expect(body(function(sum, left) sum:addProduct(left, (sum :: unknown) :: ShaderFactor) end))
+      .toThrow('ShaderMatrix:addProduct takes two shader.factors, not a shader.matrix')
+    expect(body(function(_, left) left:load(shader.uint(0), 0, 16) end))
+      .toThrow('ShaderFactor:load takes shader.halves or a storage buffer')
+    expect(body(function(_, left, _, halves) left:load(halves, 8, 16) end))
+      .toThrow('half 263 is past the end of 256 shared halves')
+    expect(body(function(_, _, right, _, output) right:load(output, 0, 16) end)).toThrow('output')
+  end)
+
+  if not device.matrices then
+    suite.it('are refused where the device has none', function()
+      expect(function() device:pipeline(program(32, 256, 0)) end).toThrow('reports matrices as false')
+    end)
+
+    return
+  end
+
+  -- A q6_K block takes 105 halves, so a row of one starts in the middle of a word every other row.
+  -- The fourth of a shape is how many subgroups split a workgroup where every subgroup is 32 wide,
+  -- and a fifth that its sums are halves, as many positions a workgroup as the sixth, or 256.
+  local splitting = device.limits.leastSubgroup == 32 and device.limits.mostSubgroup == 32
+  local shapes = {
+    { 'q4_K', 32, 256, 1 },
+    { 'q4_K', 96, 512, 1 },
+    { 'q6_K', 32, 256, 1 },
+    { 'q6_K', 96, 512, 1 },
+    { 'q4_K', 64, 512, 2 },
+    { 'q6_K', 128, 256, 2 },
+    { 'q4_K', 128, 512, 4 },
+    { 'q6_K', 256, 256, 4 },
+    { 'q4_K', 128, 512, 4, true },
+    { 'q6_K', 256, 256, 4, true },
+    { 'q4_K', 128, 512, 4, true, 128 },
+  }
+
+  for _, shape in shapes do
+    local format, rows, columns = shape[1] :: string, shape[2] :: number, shape[3] :: number
+    local split = if splitting then shape[4] :: number else 1
+    local halfSums = shape[5] == true
+    local widest = if halfSums then (shape[6] or 256) :: number else nil
+    local named = `{if split > 1 then ` split {split}` else ''}{if halfSums then ` half sums by {widest}` else ''}`
+    suite.it(`multiply {format} {rows}×{columns}{named}`, function()
+      -- A matrix of 96 or 256 rows adds a value to what it writes, as a residual sum does.
+      local adding = rows == 96 or rows == 256
+      -- 80 positions are held 32 at a time where a matrix has few rows, so the last workgroup holds 16.
+      -- A split one holds a whole matrix a subgroup at least, and then 128 more, or its widest.
+      local counts = if widest
+        then { 16 * split, 16 * split + widest }
+        elseif split > 1 then { 16 * split, 16 * split + 128 }
+        elseif columns == 256 then { 16, 80, 144 }
+        else { 64 }
+      for _, positions in counts do
+        for _, now in { 1, positions - 15, positions } do
+          local bytes = weights(format, rows, columns)
+          local values: { number } = {}
+          for index = 1, positions * columns do
+            values[index] = math.random(-1024, 1024) / 1000
+          end
+
+          local held = floats(values)
+          local exact = held:read(0, positions * columns * 4)
+          for index in values do
+            values[index] = buffer.readf32(exact, (index - 1) * 4)
+          end
+
+          local expected, sizes = oracle.multiply(format, bytes, 0, rows, columns, values)
+          local kernel = tensor.kernels.multiplyHalves {
+            format = format,
+            rows = rows,
+            columns = columns,
+            -- Four more rows before and after, as another window of the matrix would be.
+            total = rows + 8,
+            phase = 0,
+            positions = positions,
+            packed = device.packedHalves,
+            added = adding,
+            split = split,
+            halfSums = halfSums,
+            widest = widest,
+          }
+
+          local halves = device:buffer(positions * columns * 2, 'storage')
+          local convert = engine:bind(tensor.kernels.halves { columns = columns }, {
+            input = held,
+            output = halves,
+          })
+
+          convert:run(positions)
+          local total = rows + 8
+          local output = floats(table.create(positions * total, 7))
+          local count = device:buffer(16, 'storage')
+          local counted = buffer.create(16)
+          buffer.writeu32(counted, 0, now)
+          count:write(0, counted)
+          local addedValues = table.create(positions * total, 0)
+          for index in addedValues do
+            addedValues[index] = math.random(-1024, 1024) / 256
+          end
+
+          local matrix = device:buffer(buffer.len(bytes), 'storage')
+          matrix:write(0, bytes)
+          local bound = engine:bind(kernel, {
+            halves = halves,
+            weights = matrix,
+            count = count,
+            output = output,
+            added = if adding then floats(addedValues) else nil,
+          })
+
+          bound:at { 0, 4 }
+          bound:run(now)
+          local found = output:read(0, positions * total * 4)
+          for position = 0, positions - 1 do
+            -- A matrix holds sixteen positions, so a shorter run writes to the end of its last.
+            local ran = position < math.ceil(now / 16) * 16
+            for row = 0, total - 1 do
+              local value = buffer.readf32(found, (position * total + row) * 4)
+              if not ran or row < 4 or row >= rows + 4 then
+                expect(value).toBe(7)
+                continue
+              end
+
+              local index = position * rows + row - 3
+              local size = sizes[index]
+              -- What it adds, it adds only to the run's own positions.
+              local plus = if adding and position < now then addedValues[position * total + row + 1] else 0
+              -- Sums kept as halves round as a half does at every addition.
+              local summing = if halfSums then Half else Unit
+              local allowed = (size + math.abs(plus)) * (2 * Half + Half * Half + (columns + 8) * summing)
+                + columns * Least * 8
+              local off = math.abs(value - expected[index] - plus)
+              if not (off <= allowed) then
+                error(`{rows}×{columns}, {now} of {positions}: {value}, not {expected[index]} within {allowed}`)
+              end
+            end
+          end
+        end
+      end
+    end)
+  end
+
+  -- Three matrices of one input in one pass, the second's weights four words into what holds them
+  -- and the third's eight, each whole and its own: as each alone, or split, or with half sums.
+  for _, case in { { 1, false }, { 2, false }, { 4, true } } do
+    local split, halfSums = case[1] :: number, case[2] :: boolean
+    local named = `{if split > 1 then ` split {split}` else ''}{if halfSums then ' half sums' else ''}`
+    suite.it(`multiply three matrices of one input in one pass{named}`, function()
+      if split > 1 and not splitting then
+        return
+      end
+
+      local columns, tall = 256, 32 * split
+      local positions = if halfSums then 16 * split + 256 else 64
+      local shapes = { { 'q4_K', tall * 2, 0 }, { 'q6_K', tall, 4 }, { 'q4_K', tall, 8 } }
+      local values: { number } = {}
+      for index = 1, positions * columns do
+        values[index] = math.random(-1024, 1024) / 1024
+      end
+
+      local halves = device:buffer(positions * columns * 2, 'storage')
+      engine:bind(tensor.kernels.halves { columns = columns }, { input = floats(values), output = halves }):run(positions)
+      local spec: tensor.HalvesSpec = {
+        format = shapes[1][1] :: string,
+        rows = shapes[1][2] :: number,
+        columns = columns,
+        total = shapes[1][2] :: number,
+        phase = 0,
+        positions = positions,
+        packed = device.packedHalves,
+        split = split,
+        halfSums = halfSums or nil,
+        widest = if halfSums then 256 else nil,
+        joined = {
+          { format = shapes[2][1] :: string, rows = shapes[2][2] :: number, phase = 0 },
+          { format = shapes[3][1] :: string, rows = shapes[3][2] :: number, phase = 0 },
+        },
+      }
+
+      expect(tensor.kernels.multipliesHalves(spec)).toBe(true)
+      local count = device:buffer(16, 'storage')
+      local counted = buffer.create(16)
+      buffer.writeu32(counted, 0, positions - 5)
+      count:write(0, counted)
+      local bindings: { [string]: tensor.Bindable } = { halves = halves, count = count }
+      local made: { { bytes: buffer, output: GpuBuffer } } = {}
+      for number, shape in shapes do
+        local format, rows, words = shape[1] :: string, shape[2] :: number, shape[3] :: number
+        local bytes = weights(format, rows, columns)
+        local held = device:buffer(buffer.len(bytes) + words * 4, 'storage')
+        held:write(words * 4, bytes)
+        local suffix = if number == 1 then '' else tostring(number)
+        local output = floats(table.create(positions * rows, 7))
+        bindings[`weights{suffix}`], bindings[`output{suffix}`] = held, output
+        made[number] = { bytes = bytes, output = output }
+      end
+
+      local bound = engine:bind(tensor.kernels.multiplyHalves(spec), bindings)
+      bound:at { 0, 0, 4, 8 }
+      bound:run(positions - 5)
+      local exact = floats(values):read(0, positions * columns * 4)
+      for index in values do
+        values[index] = buffer.readf32(exact, (index - 1) * 4)
+      end
+
+      for number, shape in shapes do
+        local format, rows = shape[1] :: string, shape[2] :: number
+        local expected, sizes = oracle.multiply(format, made[number].bytes, 0, rows, columns, values)
+        local found = made[number].output:read(0, positions * rows * 4)
+        for position = 0, positions - 1 do
+          -- A run writes up to the end of its last sixteen positions.
+          local ran = position < math.ceil((positions - 5) / 16) * 16
+          for row = 0, rows - 1 do
+            local value = buffer.readf32(found, (position * rows + row) * 4)
+            if not ran then
+              expect(value).toBe(7)
+              continue
+            end
+
+            local index = position * rows + row + 1
+            local summing = if halfSums then Half else Unit
+            local allowed = sizes[index] * (2 * Half + Half * Half + (columns + 8) * summing) + columns * Least * 8
+            if not (math.abs(value - expected[index]) <= allowed) then
+              error(`{format} {number}, {position}, {row}: {value}, not {expected[index]} within {allowed}`)
+            end
+          end
+        end
+      end
+    end)
+  end
+
+  -- Queries, keys, and values in 512ths up to 2 are exact halves, so what is rounded is each
+  -- chance, to a half, and an answer is off by that much of the largest value, and a float's
+  -- rounding of the sums. A run of one only fills the cache, so the next starts past its first row.
+  -- With `halfCache` the cache holds the halves this would have rounded the keys and values to anyway.
+  local cases = { { 4, 2, 32, { 1, 16, 48 }, false }, { 8, 4, 128, { 32, 1, 16 }, false }, { 4, 2, 32, { 1, 16, 48 }, true } }
+  for _, case in cases do
+    local heads, sharing, dimensions = case[1] :: number, case[2] :: number, case[3] :: number
+    local halfCache = case[5] :: boolean
+    local named = if halfCache then ', from a cache of halves' else ''
+    suite.it(`attend sixteen positions at a time, {sharing} heads of {dimensions} a key head{named}`, function()
+      if not splitting then
+        return
+      end
+
+      local capacity = 70
+      local spec: tensor.Attention =
+        { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity, halfCache = halfCache }
+      expect(tensor.kernels.flashesHalves(spec)).toBe(true)
+      local shared = heads // sharing
+      -- Zero words hold zero halves.
+      local held = capacity * shared * dimensions // (if halfCache then 2 else 1)
+      local keys, values = floats(table.create(held, 0)), floats(table.create(held, 0))
+      local rows: { { number } }, answers: { { number } } = {}, {}
+      local position = 0
+      local function random(count: number): { number }
+        local made = table.create(count, 0)
+        for index in made do
+          made[index] = math.random(-1024, 1024) / 512
+        end
+
+        return made
+      end
+
+      for _, positions in case[4] :: { number } do
+        local key, value = random(positions * shared * dimensions), random(positions * shared * dimensions)
+        local query = random(positions * heads * dimensions)
+        for row = 0, positions * shared - 1 do
+          table.insert(rows, table.move(key, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
+          table.insert(answers, table.move(value, row * dimensions + 1, (row + 1) * dimensions, 1, {}))
+        end
+
+        if halfCache then
+          local remember = tensor.kernels.remember { heads = shared, dimensions = dimensions, turned = false, halfCache = true }
+          local bound = engine:bind(remember, { key = floats(key), value = floats(value), keys = keys, values = values })
+          bound:at { position }
+          bound:run(positions)
+        else
+          local store = tensor.kernels.store { columns = shared * dimensions }
+          for _, pair in { { floats(key), keys }, { floats(value), values } } do
+            local bound = engine:bind(store, { input = pair[1], cache = pair[2] })
+            bound:at { position }
+            bound:run(positions)
+          end
+        end
+
+        if positions == 1 then
+          position += 1
+          continue
+        end
+
+        local output = floats(table.create(positions * heads * dimensions, 7))
+        local kernel = tensor.kernels.flashHalves(spec)
+        local bound = engine:bind(kernel, { query = floats(query), keys = keys, values = values, output = output })
+        bound:at { position }
+        bound:run(positions)
+        local found = output:read(0, positions * heads * dimensions * 4)
+        for row = 0, positions * heads - 1 do
+          local seen, group = position + row // heads + 1, row % heads // sharing
+          local asked = table.move(query, row * dimensions + 1, (row + 1) * dimensions, 1, {})
+          local known, told: { { number } } = {}, {}
+          for index = 0, seen - 1 do
+            known[index + 1] = rows[index * shared + group + 1]
+            told[index + 1] = answers[index * shared + group + 1]
+          end
+
+          for at, expected in oracle.attend(asked, known, told) do
+            local answer = buffer.readf32(found, (row * dimensions + at - 1) * 4)
+            local allowed = 2 * 2 * Half + 64 * Unit
+            if not (math.abs(answer - expected) <= allowed) then
+              error(`{kernel.key} at {position}, row {row}, {at}: {answer}, not {expected} within {allowed}`)
+            end
+          end
+        end
+
+        position += positions
+      end
+    end)
+  end
+
+  -- Each subgroup multiplies its own block by the identity and writes it where its own goes, but the
+  -- second, which a condition on its index keeps from writing.
+  suite.it('belong each to its subgroup', function()
+    local blocks = 4
+    local made = shader.compute {
+      workgroupSize = { 64 },
+      pass = {
+        input = shader.storage(shader.uint),
+        output = shader.storage(shader.float, 'readWrite'),
+      },
+      compute = function(input)
+        local pass, builtin = input.pass, input.builtin
+        local index = builtin.localInvocationIndex
+        local identity = shader.halves(256)
+        shader.when(shader.less(index, shader.uint(16)), function()
+          identity:write(index * shader.uint(17), 1)
+        end)
+        shader.barrier()
+        local first = builtin.subgroupId * shader.uint(256)
+        local sum, left, right = shader.matrix(), shader.factor 'left', shader.factor 'right'
+        left:load(identity, 0, 16)
+        right:load(pass.input, first, 16)
+        sum:addProduct(left, right)
+
+        -- The second subgroup alone writes nothing.
+        shader.when(shader.notEqual(builtin.subgroupId, shader.uint(1)), function()
+          sum:write(pass.output, first, 16)
+        end)
+
+        shader.when(shader.equal(index, shader.uint(0)), function()
+          shader.write(pass.output, shader.uint(blocks * 256), shader.float(builtin.numSubgroups))
+        end)
+      end,
+    }
+
+    -- Whole numbers a half holds exactly, a different one at each place.
+    local bytes = buffer.create(blocks * 256 * 2)
+    local function halfOf(value: number): number
+      local exponent = math.floor(math.log(value, 2))
+      return (exponent + 15) * 1024 + math.floor((value / 2 ^ exponent - 1) * 1024)
+    end
+
+    for place = 0, blocks * 256 - 1 do
+      buffer.writeu16(bytes, place * 2, halfOf(place % 1000 + 1))
+    end
+
+    local held = device:buffer(buffer.len(bytes), 'storage')
+    held:write(0, bytes)
+    local output = floats(table.create(blocks * 256 + 4, 7))
+    local kernel: tensor.Kernel = {
+      key = 'subgroup matrices',
+      build = function() return made end,
+      at = false,
+      reads = { 'input' },
+      writes = { 'output' },
+      workgroups = function() return { 1 } end,
+    }
+    engine:bind(kernel, { input = held, output = output }):run(1)
+    local found = output:read(0, (blocks * 256 + 1) * 4)
+    local subgroups = buffer.readf32(found, blocks * 256 * 4)
+    expect(subgroups >= 1 and subgroups <= blocks).toBe(true)
+    for place = 0, blocks * 256 - 1 do
+      local written = place < subgroups * 256 and place // 256 ~= 1
+      local want = if written then place % 1000 + 1 else 7
+      expect(buffer.readf32(found, place * 4)).toBe(want)
+    end
+  end)
+
+  -- A block added three times over into sums kept as halves, which round past 2048 and overflow past
+  -- 65504, written to shared halves and read back from them.
+  suite.it('keep their sums as halves', function()
+    local made = shader.compute {
+      workgroupSize = { 32 },
+      pass = {
+        input = shader.storage(shader.uint),
+        output = shader.storage(shader.float, 'readWrite'),
+      },
+      compute = function(input)
+        local pass, index = input.pass, input.builtin.localInvocationIndex
+        local identity, held = shader.halves(256), shader.halves(256)
+        shader.when(shader.less(index, shader.uint(16)), function()
+          identity:write(index * shader.uint(17), 1)
+        end)
+        shader.barrier()
+        local sums, left, right = shader.matrix 'half', shader.factor 'left', shader.factor 'right'
+        left:load(identity, 0, 16)
+        right:load(pass.input, 0, 16)
+        for _ = 1, 3 do
+          sums:addProduct(left, right)
+        end
+
+        sums:write(held, 0, 16)
+        shader.barrier()
+        for round = 0, 7 do
+          local place = index + shader.uint(round * 32)
+          shader.write(pass.output, place, held:read(place))
+        end
+      end,
+    }
+
+    -- Whole numbers a half holds exactly, even past 2048, and one that overflows when doubled.
+    local values = table.create(256, 0)
+    for place = 1, 256 do
+      values[place] = if place == 256 then 40000 elseif place * 9 > 2048 then place * 8 else place * 9
+    end
+
+    local bytes = buffer.create(256 * 2)
+    for place, value in values do
+      local exponent = math.floor(math.log(value, 2))
+      buffer.writeu16(bytes, (place - 1) * 2, (exponent + 15) * 1024 + math.floor((value / 2 ^ exponent - 1) * 1024))
+    end
+
+    local held = device:buffer(buffer.len(bytes), 'storage')
+    held:write(0, bytes)
+    local output = floats(table.create(256, 7))
+    local kernel: tensor.Kernel = {
+      key = 'half sums',
+      build = function() return made end,
+      at = false,
+      reads = { 'input' },
+      writes = { 'output' },
+      workgroups = function() return { 1 } end,
+    }
+    engine:bind(kernel, { input = held, output = output }):run(1)
+    local found = output:read(0, 256 * 4)
+    -- The nearest half to each sum, the even one of two as near.
+    local function rounded(value: number): number
+      local spacing = 2 ^ (math.floor(math.log(value, 2)) - 10)
+      local scaled = value / spacing
+      local nearest = math.floor(scaled + 0.5)
+      if nearest - scaled == 0.5 and nearest % 2 == 1 then
+        nearest -= 1
+      end
+
+      return if nearest * spacing > 65504 then math.huge else nearest * spacing
+    end
+
+    for place, value in values do
+      local twice = rounded(value * 2)
+      local want = if twice == math.huge then twice else rounded(twice + value)
+      expect(buffer.readf32(found, (place - 1) * 4)).toBe(want)
+    end
+
+    -- Three times 693 is 2079, which a half rounds to 2080 and a float holds.
+    expect(buffer.readf32(found, 76 * 4)).toBe(2080)
+  end)
+
+  -- A graph of two multiplies of one input, so both read the same halves: what it looks up, or with
+  -- `chained` that times one, which the chain writes as halves too.
+  local function graphOf(
+    positions: number,
+    slices: number,
+    rows: buffer,
+    given: buffer?,
+    chained: boolean?
+  ): (tensor.Model, buffer, buffer)
+    local columns = 256
+    local embedding = device:buffer(buffer.len(rows), 'storage')
+    embedding:write(0, rows)
+    local function matrix(first: buffer?): (buffer, tensor.Tensor)
+      local bytes = first or weights('q4_K', 32, columns)
+      local held = device:buffer(buffer.len(bytes), 'storage')
+      held:write(0, bytes)
+      return bytes, tensor.view(held, 0, 'q4_K', { 32, columns })
+    end
+
+    local left, leftTensor = matrix(given)
+    local right, rightTensor = matrix()
+    local graph = engine:graph { positions = positions, capacity = positions, slices = slices }
+    local count = buffer.len(rows) // (columns * 4)
+    local state = graph:lookup('embedding', tensor.view(embedding, 0, 'f32', { count, columns }))
+    if chained then
+      state = graph:chain('scaled', { state }, { { 'scale', 1 } })
+    end
+
+    graph:keep(graph:multiply('left', state, leftTensor))
+    graph:keep(graph:multiply('right', state, rightTensor))
+    return graph:compile(), left, right
+  end
+
+  local function embeddings(largest: number, column: number?): buffer
+    local bytes = buffer.create(Indices * 256 * 4)
+    for index = 0, Indices * 256 - 1 do
+      buffer.writef32(bytes, index * 4, math.random(-1024, 1024) / 1000)
+    end
+
+    buffer.writef32(bytes, (column or 0) * 4, largest)
+    return bytes
+  end
+
+  suite.it('multiply in a graph, whatever runs came before', function()
+    local rows = embeddings(0.5)
+    local values: { { number } } = {}
+    for index = 1, Indices do
+      values[index] = {}
+      for column = 1, 256 do
+        values[index][column] = buffer.readf32(rows, ((index - 1) * 256 + column - 1) * 4)
+      end
+    end
+
+    for _, positions in { 64, 80 } do
+      for _, slices in { 1, 3 } do
+        -- A chain before them writes their halves itself, and no pass of their own makes them.
+        local chained = positions == 80 and slices == 1
+        local model, left, right = graphOf(positions, slices, rows, nil, chained)
+        if chained then
+          expect(table.find(model.plans[1].order, 'scaled') ~= nil).toBe(true)
+          expect(table.find(model.plans[1].order, 'scaled halves')).toBe(nil)
+          -- Nothing else reads the chain's floats in a run of several, so it doesn't write them there.
+          expect(function() model.plans[1]:bytes 'scaled' end).toThrow('scaled')
+        end
+
+        for _, now in { 2, 1, 17, positions } do
+          local indices: { number } = {}
+          for position = 1, now do
+            indices[position] = math.random(0, Indices - 1)
+          end
+
+          model:run(indices, 0)
+          local matrices: { [string]: buffer } = { left = left, right = right }
+          for name, bytes in matrices do
+            local found = model:read(name)
+            for position, index in indices do
+              local expected, sizes = oracle.multiply('q4_K', bytes, 0, 32, 256, values[index + 1])
+              for row = 1, 32 do
+                local value = buffer.readf32(found, ((position - 1) * 32 + row - 1) * 4)
+                local allowed = sizes[row] * (2 * Half + Half * Half + 264 * Unit) + 256 * Least * 8
+                if not (math.abs(value - expected[row]) <= allowed) then
+                  error(`{name}, {position} of {now} of {positions}: {value}, not {expected[row]} within {allowed}`)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
+
+  -- A layer as a model makes it, a run of several by the device's matrices with half sums, sixteen
+  -- positions of attention at a time, and a cache of halves, against the same ids one at a time over
+  -- a cache of floats, which floats multiply and `gpu.jsl` checks exactly. This drives every pass a
+  -- run of several makes by matrices through a graph at once. Turing drivers have miscompiled
+  -- cooperative matrix attention before: run this on one after a driver update.
+  suite.it('run a layer as a run of one does, within what halves round', function()
+    local columns, hidden, heads, sharing, dimensions = 256, 512, 8, 2, 32
+    --- Small q4_K weights, so that no sum of halves comes near 65504.
+    local function matrix(rows: number, width: number): buffer
+      local bytes = weights('q4_K', rows, width)
+      for base = 0, buffer.len(bytes) - 144, 144 do
+        buffer.writeu16(bytes, base, math.random(0, 0x1800))
+        buffer.writeu16(bytes, base + 2, math.random(0, 0x1800))
+      end
+
+      return bytes
+    end
+
+    local function ones(count: number): buffer
+      local bytes = buffer.create(count * 4)
+      for index = 0, count - 1 do
+        buffer.writef32(bytes, index * 4, 0.5 + math.random() / 2)
+      end
+
+      return bytes
+    end
+
+    local given: { [string]: { bytes: buffer, format: string, shape: { number } } } = {
+      embedding = { bytes = embeddings(1), format = 'f32', shape = { Indices, columns } },
+      attentionNorm = { bytes = ones(columns), format = 'f32', shape = { columns } },
+      hiddenNorm = { bytes = ones(columns), format = 'f32', shape = { columns } },
+      query = { bytes = matrix(columns, columns), format = 'q4_K', shape = { columns, columns } },
+      key = { bytes = matrix(columns // sharing, columns), format = 'q4_K', shape = { columns // sharing, columns } },
+      value = { bytes = matrix(columns // sharing, columns), format = 'q4_K', shape = { columns // sharing, columns } },
+      output = { bytes = matrix(columns, columns), format = 'q4_K', shape = { columns, columns } },
+      gate = { bytes = matrix(hidden, columns), format = 'q4_K', shape = { hidden, columns } },
+      up = { bytes = matrix(hidden, columns), format = 'q4_K', shape = { hidden, columns } },
+      down = { bytes = matrix(columns, hidden), format = 'q4_K', shape = { columns, hidden } },
+    }
+
+    local function layer(halfCache: boolean): tensor.Model
+      local held: { [string]: tensor.Tensor } = {}
+      for name, part in given do
+        local made = device:buffer(buffer.len(part.bytes), 'storage')
+        made:write(0, part.bytes)
+        held[name] = tensor.view(made, 0, part.format, part.shape)
+      end
+
+      local graph = engine:graph { positions = 64, capacity = 128, halfSums = true, halfCache = halfCache }
+      local state = graph:lookup('embedding', held.embedding)
+      local normal = graph:norm('attention norm', state, held.attentionNorm, 1e-5)
+      local seen = graph:attention(
+        'attention',
+        graph:multiply('query', normal, held.query),
+        graph:multiply('key', normal, held.key),
+        graph:multiply('value', normal, held.value),
+        { heads = heads, sharing = sharing, dimensions = dimensions, base = 10000 }
+      )
+      state = graph:multiply('attended', seen, held.output, state)
+      local inner = graph:norm('hidden norm', state, held.hiddenNorm, 1e-5)
+      local gate, up = graph:multiply('gate', inner, held.gate), graph:multiply('up', inner, held.up)
+      local product = graph:chain('hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
+      graph:keep(graph:multiply('down', product, held.down, state))
+      return graph:compile()
+    end
+
+    -- What it is checked against keeps its cache as floats.
+    local fast, exact = layer(true), layer(false)
+    -- Two runs, so that the second attends over what the first left in the cache.
+    local position = 0
+    for _, count in { 64, 32 } do
+      local indices: { number } = {}
+      for index = 1, count do
+        indices[index] = math.random(0, Indices - 1)
+      end
+
+      fast:run(indices, position)
+      local found = fast:read 'down'
+      local largest, apart = 0, 0
+      for index, id in indices do
+        exact:run({ id }, position + index - 1)
+        local wanted = exact:read 'down'
+        for column = 0, columns - 1 do
+          local value = buffer.readf32(found, ((index - 1) * columns + column) * 4)
+          local expected = buffer.readf32(wanted, column * 4)
+          largest = math.max(largest, math.abs(expected))
+          apart = math.max(apart, if value == value then math.abs(value - expected) else math.huge)
+        end
+      end
+
+      -- What it is checked against is a number, so that it is a check at all; half sums round at
+      -- every addition, about 2^-11 of what they hold each time.
+      expect(largest < math.huge).toBe(true)
+      if not (apart <= largest / 64) then
+        error(`{count} positions from {position}: {apart} apart, of values up to {largest}`)
+      end
+
+      position += count
+    end
+  end)
+
+  suite.it('give no number for what halves don\'t hold', function()
+    for _, case in { { 65504, true }, { 65519, true }, { 65536, false }, { -70000, false }, { math.huge, false } } do
+      local largest, fits = case[1] :: number, case[2] :: boolean
+      for column = 0, 3 do
+        local model = graphOf(64, 1, embeddings(largest, column))
+        -- The first index is the one that has it.
+        model:run({ 1, 0, 2 }, 0)
+        local found = model:read 'left'
+        for position = 0, 2 do
+          local value = buffer.readf32(found, position * 32 * 4)
+          expect(value == value and math.abs(value) < math.huge).toBe(fits or position ~= 1)
+        end
+      end
+    end
+  end)
+
+  suite.it('give no number for weights that halves don\'t hold', function()
+    -- The scales of a block, the bytes of its groups' scales and values, and whether they fit.
+    -- 0x5c00 scales its groups by 5376: weights of 26880 fit, though 15 of it would not.
+    for _, case in {
+      { 0x7bff, 0xff, false },
+      { 0x7800, 0x55, false },
+      { 0x5000, 0x55, true },
+      { 0x5c00, 0x55, true },
+    } do
+      local bytes = buffer.create(144 * 32)
+      for base = 0, buffer.len(bytes) - 1, 144 do
+        for offset = 4, 143 do
+          buffer.writeu8(bytes, base + offset, case[2] :: number)
+        end
+
+        buffer.writeu16(bytes, base, case[1] :: number)
+      end
+
+      local model = graphOf(64, 1, embeddings(0.5), bytes)
+      model:run({ 0, 1 }, 0)
+      local found = model:read 'left'
+      local right = model:read 'right'
+      for row = 0, 63 do
+        local value, other = buffer.readf32(found, row * 4), buffer.readf32(right, row * 4)
+        expect(value == value).toBe(case[3] :: boolean)
+        expect(other == other).toBe(true)
+      end
+    end
+  end)
+
+  suite.it('aren\'t used where Vulkan has no place for a result', function()
+    for total, fits in { [32] = true, [34] = false, [36] = true } do
+      local spec: tensor.HalvesSpec =
+        { format = 'q4_K', rows = 32, columns = 256, total = total, phase = 0, positions = 64, packed = true }
+      expect(tensor.kernels.multipliesHalves(spec)).toBe(fits)
+    end
+
+    -- A workgroup takes 32 rows, or one split between subgroups 32 for each, and positions in whole
+    -- sixteens for each, up to 128 of them or 256.
+    local cases = {
+      { 48, 64, 1, false },
+      { 32, 64, 2, false },
+      { 64, 48, 2, false },
+      { 64, 64, 2, true },
+      { 128, 96, 4, false },
+      { 128, 64, 4, true },
+      { 96, 96, 3, false },
+      { 128, 64, 4, true, 256 },
+      { 128, 64, 4, false, 192 },
+    }
+
+    for _, case in cases do
+      local rows, positions = case[1] :: number, case[2] :: number
+      local spec: tensor.HalvesSpec = {
+        format = 'q4_K',
+        rows = rows,
+        columns = 256,
+        total = rows,
+        phase = 0,
+        positions = positions,
+        packed = true,
+        split = case[3] :: number?,
+        widest = case[5] :: number?,
+      }
+      expect(tensor.kernels.multipliesHalves(spec)).toBe(case[4] :: boolean)
+    end
+
+    -- Kept as halves, sums split four ways hold 256 positions, or 128 of rows longer than 4096.
+    for _, case in { { 128, 256, 256 }, { 128, 8192, 128 }, { 96, 256, nil }, { 128, 4096, 256 } } do
+      local spec: tensor.HalvesSpec = {
+        format = 'q4_K',
+        rows = case[1] :: number,
+        columns = case[2] :: number,
+        total = case[1] :: number,
+        phase = 0,
+        positions = 64,
+        packed = true,
+      }
+      expect(tensor.kernels.widestHalves(spec)).toBe(case[3])
+    end
+
+    -- However few workgroups that makes: one of 128 rows by 512 positions is two.
+    local kept: tensor.HalvesSpec = {
+      format = 'q4_K',
+      rows = 128,
+      columns = 256,
+      total = 128,
+      phase = 0,
+      positions = 512,
+      packed = true,
+      split = 4,
+      halfSums = true,
+      widest = 256,
+    }
+    expect(tensor.kernels.multiplyHalves(kept).workgroups(512, 512)).toEqual { 1, 2 }
+  end)
+
+  suite.it('move back inside what holds them', function()
+    local pipeline = device:pipeline(program(32, 256, 0))
+    local input, output = device:buffer(512, 'storage'), device:buffer(1024, 'storage')
+    local numbers = buffer.create(512)
+    for index = 0, 255 do
+      -- The halves 1 to 256, over 256.
+      local exponent = math.floor(math.log(index + 1, 2))
+      local mantissa = ((index + 1) / 2 ^ exponent - 1) * 1024
+      buffer.writeu16(numbers, index * 2, (exponent + 7) * 1024 + mantissa)
+    end
+
+    input:write(0, numbers)
+    -- Places and strides that aren't multiples go down to one.
+    for _, at in { { 0, 16, 0, 16 }, { 9, 16, 9, 16 }, { 7, 23, 3, 19 }, { 2 ^ 32 - 1, 2 ^ 32 - 1, 2 ^ 32 - 1, 2 ^ 32 - 1 } } do
+      local uniform = device:buffer(16, 'uniform')
+      local where = buffer.create(16)
+      for index, value in at do
+        buffer.writeu32(where, (index - 1) * 4, value)
+      end
+
+      uniform:write(0, where)
+      output:write(0, buffer.create(1024))
+      local bound = pipeline:bind('pass', { [0] = uniform, [1] = input, [2] = output })
+      device:dispatch { pipeline = pipeline, pass = bound, workgroups = { 1 } }
+      local found = output:read(0, 1024)
+      for index = 0, 255 do
+        expect(buffer.readf32(found, index * 4)).toBe((index + 1) / 256)
+      end
+    end
+  end)
+
+  suite.it('are refused where they are badly made', function()
+    expect(function() device:pipeline(program(16, 256, 0)) end).toThrow('expected a multiple of 32')
+    expect(function() program(32, 255, 0) end).toThrow('expected at least 256')
+    expect(function() program(32, 256, 8) end).toThrow('half 263 is past the end of 256 shared halves')
+    expect(function() program(32, 256, 1) end).toThrow('expected a multiple of 8')
+    expect(function() program(32, 1.5, 0) end).toThrow('shader.halves takes a whole number from 1 to 32768')
+    expect(function() program(32, 32769, 0) end).toThrow('shader.halves takes a whole number from 1 to 32768, not 32769')
+  end)
+end)
+
+return suite

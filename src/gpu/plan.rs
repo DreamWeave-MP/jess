@@ -12,8 +12,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::bind::{BindGroup, Binding};
+use super::bind::{BindGroup, Binding, BufferRange};
 use super::compute::{self, ComputePipeline};
+use super::contained::Contained;
 use super::draw_set::{DrawSet, DrawSets};
 use super::pass::{check_pass, encode};
 use super::pipeline::{Slot, Topology};
@@ -21,7 +22,7 @@ use super::texture::{TextureDesc, TextureShape, TextureUsage};
 use super::{Buffer, BufferUsage, Draw, Gpu, GpuError, Group, RenderPipeline, Resolve, Sampler, Target, Texture};
 use crate::render::{
     AliasGroup, Attachment, CopyRegion, Extent, LoadOp, Pass, PassKind, ReadUsage, RenderGraph, ResolvedCopy, ResourceDesc,
-    ResourceOrigin, StoreOp, Subresource, TargetDesc, TexelAt,
+    ResourceOrigin, StoreOp, Subresource, TargetDesc, TargetSize, TexelAt,
 };
 use crate::shader::{Access, Frequency, ResourceId, StorageId};
 
@@ -81,12 +82,16 @@ pub enum PlanBinding {
     Sampler(ResourceId, Arc<Sampler>),
     /// A declared storage buffer.
     Storage(StorageId, Arc<Buffer>),
+    /// A declared storage buffer, bound to part of a buffer.
+    StorageRange(StorageId, Arc<Buffer>, BufferRange),
     /// A declared texture, bound to the graph's target of this name, which the pass reads: all of
     /// it, or the one level of one layer the pass reads.
     Target(ResourceId, String),
     /// A declared storage buffer, bound to the graph's buffer of this name: one the pass reads,
     /// for a read-only declaration, or writes, for a read-write one.
     Buffer(StorageId, String),
+    /// The same, bound to part of the graph's buffer. Passes are ordered by the whole buffer.
+    BufferRange(StorageId, String, BufferRange),
 }
 
 /// A texture or buffer given to a run for one of the graph's imported resources, by name.
@@ -206,6 +211,8 @@ struct Controls {
     regions: Mutex<Vec<Option<CopyRegion>>>,
     /// Counts every change of a region.
     version: AtomicU64,
+    /// The workgroups each compute pass runs, where they aren't the graph's, by where it runs.
+    workgroups: Mutex<Vec<Option<[u32; 3]>>>,
 }
 
 /// A pass that survived, ready to record.
@@ -223,7 +230,8 @@ struct PlannedPass {
 pub struct Plan {
     graph: RenderGraph,
     work: Vec<Work>,
-    viewport: Extent,
+    /// `None` for a plan that is sized by no viewport.
+    viewport: Option<Extent>,
     /// Each of the graph's resources' allocations: a transient one's, shared with those it
     /// aliases; `None` for an imported one, and for one no surviving pass uses.
     allocations: Vec<Option<Allocation>>,
@@ -308,8 +316,8 @@ impl SharedPlan {
 /// resolve into at the end of every run.
 #[derive(Debug)]
 struct Timing {
-    set: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
+    set: Contained<wgpu::QuerySet>,
+    resolve: Contained<wgpu::Buffer>,
     /// Each surviving pass's first query, in order; `None` for a copy, which isn't timed.
     first: Vec<Option<u32>>,
     count: u32,
@@ -407,10 +415,22 @@ impl Plan {
             .collect()
     }
 
-    /// The viewport its relative targets are sized for.
+    /// The viewport its relative targets are sized for; 0×0 for a plan that has none.
     #[must_use]
     pub fn viewport(&self) -> Extent {
-        self.viewport
+        self.viewport.unwrap_or(Extent { width: 0, height: 0 })
+    }
+
+    /// Whether it was given a viewport.
+    #[must_use]
+    pub fn has_viewport(&self) -> bool {
+        self.viewport.is_some()
+    }
+
+    /// The viewport to size things at. A plan without one holds nothing sized by it, so what it
+    /// is then makes no difference.
+    fn sizing(&self) -> Extent {
+        self.viewport.unwrap_or(NO_VIEWPORT)
     }
 
     /// The graph's passes that survived, in the order they run, by name.
@@ -444,10 +464,21 @@ impl Plan {
     ///
     /// # Errors
     ///
-    /// What [`Gpu::plan`] refuses, which for a plan that compiled is only what the device
+    /// A plan with no viewport; and what [`Gpu::plan`] refuses, which for a plan that compiled is only what the device
     /// refuses, and copies between targets and buffers that no longer fit.
     pub fn resized(&self, gpu: &Gpu, viewport: Extent) -> Result<Plan, GpuError> {
-        let plan = gpu.plan_with(&self.graph, self.work.clone(), viewport, Some(Arc::clone(&self.controls)))?;
+        if self.viewport.is_none() {
+            return Err(GpuError::Invalid(
+                "the plan has no viewport, so nothing in it is sized by one: it has no other size to take".to_owned(),
+            ));
+        }
+        let plan = gpu.plan_with(
+            &self.graph,
+            self.work.clone(),
+            Some(viewport),
+            Some(Arc::clone(&self.controls)),
+            self.timing.is_some(),
+        )?;
         for (position, planned) in plan.passes.iter().enumerate() {
             if let PlannedWork::Copy(copy) = &planned.work {
                 plan.copy(position, copy)?;
@@ -468,7 +499,7 @@ impl Plan {
         let region = lock(&self.controls.regions)[position].unwrap_or(pass.region);
         let resolved = self
             .graph
-            .resolve_copy(pass, region, Some(self.viewport))
+            .resolve_copy(pass, region, Some(self.sizing()))
             .map_err(|problem| in_pass(pass.name(), problem))?
             .expect("a viewport resolves every copy");
         *lock(copy) = (version, resolved);
@@ -492,7 +523,7 @@ impl Plan {
     pub fn buffer_bytes(&self, name: &str) -> Result<u64, GpuError> {
         let (_, resource) = self.resource(name)?;
         resource
-            .bytes_at(Some(self.viewport))
+            .bytes_at(Some(self.sizing()))
             .ok_or_else(|| GpuError::Invalid(format!("{name} is a target, not a buffer")))
     }
 
@@ -505,7 +536,7 @@ impl Plan {
         let (_, resource) = self.resource(name)?;
         resource
             .target()
-            .map(|target| target.resolve(self.viewport))
+            .map(|target| target.resolve(self.sizing()))
             .ok_or_else(|| GpuError::Invalid(format!("{name} is a buffer, not a target")))
     }
 
@@ -627,8 +658,42 @@ impl Plan {
         }
         let pass = &self.graph.passes()[planned.index];
         self.graph
-            .resolve_copy(pass, region, Some(self.viewport))
+            .resolve_copy(pass, region, Some(self.sizing()))
             .map_err(|problem| in_pass(name, problem))?;
+        Ok(position)
+    }
+
+    /// Runs `workgroups` workgroups on each axis in the compute pass `name` from the next run on, in
+    /// this plan and every plan resized from it or it from.
+    ///
+    /// # Errors
+    ///
+    /// A pass the plan doesn't have, culled, or that doesn't compute; no workgroups, or more on an
+    /// axis than the device allows, which changes nothing.
+    pub fn set_workgroups(&self, gpu: &Gpu, name: &str, workgroups: [u32; 3]) -> Result<(), GpuError> {
+        let position = self.workgroups_position(gpu, name, workgroups)?;
+        lock(&self.controls.workgroups)[position] = Some(workgroups);
+        Ok(())
+    }
+
+    /// Whether [`Plan::set_workgroups`] would take `name` and `workgroups`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Plan::set_workgroups`].
+    pub fn check_workgroups(&self, gpu: &Gpu, name: &str, workgroups: [u32; 3]) -> Result<(), GpuError> {
+        self.workgroups_position(gpu, name, workgroups).map(drop)
+    }
+
+    /// Where the compute pass `name` runs, if `gpu` runs `workgroups` workgroups.
+    fn workgroups_position(&self, gpu: &Gpu, name: &str, workgroups: [u32; 3]) -> Result<usize, GpuError> {
+        let position = self.position(name)?;
+        if !matches!(self.passes[position].work, PlannedWork::Compute { .. }) {
+            return Err(GpuError::Invalid(format!(
+                "pass {name} doesn't compute, so it has no workgroups"
+            )));
+        }
+        gpu.check_workgroups(workgroups).map_err(|problem| in_pass(name, problem))?;
         Ok(position)
     }
 
@@ -657,7 +722,7 @@ impl Plan {
             let given = match (*import, resource.desc) {
                 (Import::Texture(_, texture), ResourceDesc::Texture(target)) => {
                     let desc = texture.desc();
-                    let size = target.resolve(self.viewport);
+                    let size = target.resolve(self.sizing());
                     let given = Extent {
                         width: desc.width,
                         height: desc.height,
@@ -679,7 +744,7 @@ impl Plan {
                     Live::Texture(texture)
                 }
                 (Import::Buffer(_, buffer), ResourceDesc::Buffer(size)) => {
-                    let bytes = size.resolve(self.viewport);
+                    let bytes = size.resolve(self.sizing());
                     if buffer.size() != bytes {
                         return Err(GpuError::Invalid(format!(
                             "the run gives {name} a {}-byte buffer: expected {bytes} bytes",
@@ -707,6 +772,23 @@ impl Plan {
     }
 }
 
+/// What a plan with no viewport is sized at, where nothing depends on it.
+const NO_VIEWPORT: Extent = Extent { width: 1, height: 1 };
+
+/// Refuses a graph with a resource sized by a viewport, for a plan that has none.
+fn check_unsized(graph: &RenderGraph) -> Result<(), GpuError> {
+    let found = graph.resources().iter().find(|resource| match resource.desc {
+        ResourceDesc::Texture(target) => matches!(target.size, TargetSize::Relative { .. }),
+        ResourceDesc::Buffer(size) => size.fixed().is_none(),
+    });
+    found.map_or(Ok(()), |resource| {
+        Err(GpuError::Invalid(format!(
+            "{} is sized by the viewport, and the plan has none: give the plan a viewport, or {} a size of its own",
+            resource.name, resource.name
+        )))
+    })
+}
+
 /// `problem`, in pass `name`.
 fn in_pass(name: &str, problem: impl std::fmt::Display) -> GpuError {
     GpuError::Invalid(format!("pass {name} is invalid: {problem}"))
@@ -715,29 +797,50 @@ fn in_pass(name: &str, problem: impl std::fmt::Display) -> GpuError {
 impl Gpu {
     /// Compiles `graph` with `work`, one for each of its passes in the order they were added,
     /// for a viewport of `viewport` pixels, or as many more as its relative targets' mip levels
-    /// need.
+    /// need. A plan of nothing sized by a viewport, one that only computes and copies buffers, say,
+    /// takes `None`.
     ///
     /// # Errors
     ///
-    /// A graph that doesn't compile; work missing or extra, or the wrong kind for its pass (draw
+    /// No viewport for a relative target or a buffer sized by one; a graph that doesn't compile; work missing or extra, or the wrong kind for its pass (draw
     /// sets for a mesh pass, a fullscreen pipeline for a fullscreen pass, a compute pipeline for a
     /// compute pass, nothing for a copy); a fullscreen pipeline whose targets aren't its pass's; a
     /// dispatch of more workgroups than the device runs; a copy between a target and a buffer too
     /// small for it, or into a depth target from a buffer; a group that binds a target or buffer
     /// its pass doesn't use as its declaration does, or that doesn't fit its pipeline; a resource
     /// the device can't allocate.
-    pub fn plan(&self, graph: &RenderGraph, work: Vec<Work>, viewport: Extent) -> Result<Plan, GpuError> {
-        self.plan_with(graph, work, viewport, None)
+    pub fn plan(&self, graph: &RenderGraph, work: Vec<Work>, viewport: impl Into<Option<Extent>>) -> Result<Plan, GpuError> {
+        self.plan_with(graph, work, viewport.into(), None, false)
     }
 
-    /// A plan of `graph` with `controls`, a plan's it was resized from, or new ones.
+    /// A plan as [`Gpu::plan`] makes one, that times each of its passes on a device that times passes,
+    /// for [`Gpu::timings`]. Each pass is recorded apart to be timed, where an untimed plan records the
+    /// dispatches it makes one after another together, at less cost to the CPU.
+    ///
+    /// # Errors
+    ///
+    /// What [`Gpu::plan`] refuses.
+    pub fn timed_plan(
+        &self,
+        graph: &RenderGraph,
+        work: Vec<Work>,
+        viewport: impl Into<Option<Extent>>,
+    ) -> Result<Plan, GpuError> {
+        self.plan_with(graph, work, viewport.into(), None, true)
+    }
+
+    /// A plan of `graph` with `controls`, a plan's it was resized from, or new ones, timed if `timed`.
     fn plan_with(
         &self,
         graph: &RenderGraph,
         work: Vec<Work>,
-        viewport: Extent,
+        viewport: Option<Extent>,
         controls: Option<Arc<Controls>>,
+        timed: bool,
     ) -> Result<Plan, GpuError> {
+        if viewport.is_none() {
+            check_unsized(graph)?;
+        }
         let compiled = graph
             .compile()
             .map_err(|error| GpuError::Invalid(format!("the render graph doesn't compile: {error}")))?;
@@ -748,13 +851,14 @@ impl Gpu {
                 work.len()
             )));
         }
-        let allocations = self.allocate(graph, compiled.alias_groups(), viewport)?;
+        let size = viewport.unwrap_or(NO_VIEWPORT);
+        let allocations = self.allocate(graph, compiled.alias_groups(), size)?;
         let mut passes = Vec::with_capacity(compiled.order().len());
         for id in compiled.order() {
             let index = id.index();
             let pass = &graph.passes()[index];
             let planned = self
-                .planned_work(graph, &allocations, pass, &work[index], viewport)
+                .planned_work(graph, &allocations, pass, &work[index], size)
                 .map_err(|problem| in_pass(pass.name(), problem))?;
             let mut sources: Vec<usize> = compiled
                 .dependencies()
@@ -769,12 +873,13 @@ impl Gpu {
                 sources,
             });
         }
-        let timing = self.timing(&passes)?;
+        let timing = if timed { self.timing(&passes)? } else { None };
         let controls = controls.unwrap_or_else(|| {
             Arc::new(Controls {
                 enabled: passes.iter().map(|_| AtomicBool::new(true)).collect(),
                 regions: Mutex::new(vec![None; passes.len()]),
                 version: AtomicU64::new(0),
+                workgroups: Mutex::new(vec![None; passes.len()]),
             })
         });
         Ok(Plan {
@@ -810,25 +915,25 @@ impl Gpu {
             return Ok(None);
         }
         self.checked(|| Timing {
-            set: self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            set: Contained::new(self.device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: None,
                 ty: wgpu::QueryType::Timestamp,
                 count,
-            }),
-            resolve: self.device.create_buffer(&wgpu::BufferDescriptor {
+            })),
+            resolve: Contained::new(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: u64::from(count) * 8,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
-            }),
+            })),
             first,
             count,
         })
         .map(Some)
     }
 
-    /// How long each pass of `plan`'s last run took on the GPU, in the order they ran; `None` on a
-    /// device that doesn't time passes. A plan that hasn't run reports zeros. Reading them waits
+    /// How long each pass of `plan`'s last run took on the GPU, in the order they ran; `None` for a
+    /// plan not made by [`Gpu::timed_plan`], or on a device that doesn't time passes. A plan that hasn't run reports zeros. Reading them waits
     /// for that run to finish.
     ///
     /// # Errors
@@ -1006,7 +1111,7 @@ impl Gpu {
         for binding in bindings {
             let (name, want) = match binding {
                 PlanBinding::Target(_, name) => (name, Use::Sampled),
-                PlanBinding::Buffer(id, name) => {
+                PlanBinding::Buffer(id, name) | PlanBinding::BufferRange(id, name, _) => {
                     let access = owner.group(frequency).slots.iter().find_map(|(_, slot, _)| match slot {
                         Slot::Storage(declared, access, _) if declared == id => Some(*access),
                         _ => None,
@@ -1062,6 +1167,7 @@ impl Gpu {
                 PlanBinding::Texture(id, texture) => Binding::Texture(*id, texture),
                 PlanBinding::Sampler(id, sampler) => Binding::Sampler(*id, sampler),
                 PlanBinding::Storage(id, buffer) => Binding::Storage(*id, buffer),
+                PlanBinding::StorageRange(id, buffer, range) => Binding::StorageRange(*id, buffer, *range),
                 PlanBinding::Target(id, name) => match (live(name), level(name)) {
                     (Some(Live::Texture(texture)), None) => Binding::Texture(*id, texture),
                     (Some(Live::Texture(texture)), Some(one)) => Binding::Level(*id, texture, one.level, one.layer),
@@ -1070,8 +1176,11 @@ impl Gpu {
                     }
                     (None, _) => return Err(missing(name)),
                 },
-                PlanBinding::Buffer(id, name) => match live(name) {
-                    Some(Live::Buffer(buffer)) => Binding::Storage(*id, buffer),
+                PlanBinding::Buffer(id, name) | PlanBinding::BufferRange(id, name, _) => match live(name) {
+                    Some(Live::Buffer(buffer)) => match binding {
+                        PlanBinding::BufferRange(_, _, range) => Binding::StorageRange(*id, buffer, *range),
+                        _ => Binding::Storage(*id, buffer),
+                    },
                     Some(Live::Texture(_)) => {
                         return Err(GpuError::Invalid(format!("{name} is a target, bound as a buffer")));
                     }
@@ -1139,13 +1248,30 @@ impl Gpu {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            for (&position, recording) in running.iter().zip(&recorded) {
-                let planned = &plan.passes[position];
+            // An untimed plan records dispatches that come one after another in one compute pass, which
+            // costs the CPU a fraction of a pass each.
+            let pass_at = |next: usize| &graph.passes()[plan.passes[running[next]].index];
+            let mut next = 0;
+            while next < running.len() {
+                let position = running[next];
+                let pass = pass_at(next);
+                if plan.timing.is_none() && shared_dispatch(&recorded[next], pass).is_some() {
+                    let mut merged = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    while let Some((pipeline, groups, workgroups)) = recorded
+                        .get(next)
+                        .and_then(|recording| shared_dispatch(recording, pass_at(next)))
+                    {
+                        compute::dispatch(&mut merged, pipeline, groups, workgroups);
+                        next += 1;
+                    }
+                    continue;
+                }
                 let timed = plan
                     .timing
                     .as_ref()
-                    .and_then(|timing| timing.first[position].map(|first| (&timing.set, first)));
-                recording.encode(&mut encoder, &graph.passes()[planned.index], &live, timed);
+                    .and_then(|timing| timing.first[position].map(|first| (&*timing.set, first)));
+                recorded[next].encode(&mut encoder, pass, &live, timed);
+                next += 1;
             }
             if let Some(timing) = &plan.timing {
                 encoder.resolve_query_set(&timing.set, 0..timing.count, &timing.resolve, 0);
@@ -1194,7 +1320,7 @@ impl Gpu {
             } => Held::Compute {
                 pipeline: pipeline.clone(),
                 groups: made_all(groups)?,
-                workgroups: *workgroups,
+                workgroups: lock(&plan.controls.workgroups)[position].unwrap_or(*workgroups),
             },
             PlannedWork::Copy(copy) => Held::Copy(plan.copy(position, copy)?),
         })
@@ -1221,7 +1347,9 @@ impl Gpu {
         let find = |target: &str| graph.resource_id(target).and_then(|id| live[id.index()]);
         let bound = || {
             bindings.iter().filter_map(|binding| match binding {
-                PlanBinding::Target(_, name) | PlanBinding::Buffer(_, name) => find(name).map(Live::id),
+                PlanBinding::Target(_, name) | PlanBinding::Buffer(_, name) | PlanBinding::BufferRange(_, name, _) => {
+                    find(name).map(Live::id)
+                }
                 _ => None,
             })
         };
@@ -1429,6 +1557,23 @@ impl Recording<'_> {
     }
 }
 
+/// What a dispatch records: its pipeline, its bind groups, and its workgroups.
+type Dispatch<'a> = (&'a ComputePipeline, [Option<&'a BindGroup>; 3], [u32; 3]);
+
+/// The dispatch `recording` of `pass` makes, where it can share a compute pass with those beside
+/// it: one that clears what it writes first can't, the clear being recorded outside any pass.
+fn shared_dispatch<'a>(recording: &Recording<'a>, pass: &Pass) -> Option<Dispatch<'a>> {
+    let Recording::Compute {
+        pipeline,
+        groups,
+        workgroups,
+    } = recording
+    else {
+        return None;
+    };
+    let clears = pass.outputs.iter().any(|output| matches!(output.load, LoadOp::Clear(_)));
+    (!clears).then_some((*pipeline, *groups, *workgroups))
+}
 /// `mutex`'s value: a plan's state stays whole whatever panicked holding it.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

@@ -248,3 +248,32 @@ fn test_modules_require_the_packages_the_command_line_names() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A failure's message is text in the report even when what failed held bytes that aren't UTF-8,
+/// as a buffer's do: they are shown as escapes, and the module's other cases are still reported.
+#[test]
+fn test_reports_a_failure_of_bytes_that_are_not_text() {
+    let root = temp_dir_path("luau-test-bytes");
+    drop(fs::remove_dir_all(&root));
+    fs::create_dir_all(&root).unwrap();
+    let bytes = module(
+        &root,
+        "bytes.jsl",
+        "local test = require('@jess/test')\nlocal suite = test.new()\n\
+         suite.it('compares bytes', function() test.expect('a\\255').toBe('a\\254') end)\n\
+         suite.it('throws bytes', function() error('b\\200\\1') end)\n\
+         suite.it('passes', function() test.expect('é').toBe('é') end)\nreturn suite\n",
+    );
+
+    let output = jess().args(["--format", "json", "test"]).arg(&bytes).output().unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(report["failed"], 2, "{report}");
+    let tests = &report["modules"][0]["report"]["tests"];
+    let compares = tests[0]["error"].as_str().unwrap();
+    assert!(compares.contains(r#"expected "a\255" to be "a\254""#), "{compares}");
+    let throws = tests[1]["error"].as_str().unwrap();
+    assert!(throws.contains(r"b\200"), "{throws}");
+    drop(fs::remove_dir_all(&root));
+}

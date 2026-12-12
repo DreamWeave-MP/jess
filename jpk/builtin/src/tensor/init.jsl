@@ -1,0 +1,633 @@
+--!strict
+-- @jess/tensor: tensors on the GPU and the kernels a transformer needs, over jess.gpu and
+-- jess.shader alone.
+--
+-- A tensor is a range of a buffer, a shape, and a format; none of its elements is ever in Luau.
+-- A kernel is a compute program written for one shape, and is made once.
+local formats = require '@self/formats'
+local makeGraph = require '@self/graph'
+local kernels = require '@self/kernels'
+
+export type Kernel = kernels.Kernel
+export type Step = kernels.Step
+export type Attention = kernels.Attention
+export type Joined = kernels.Joined
+export type HalvesSpec = kernels.HalvesSpec
+export type Graph = makeGraph.Graph
+export type Model = makeGraph.Model
+export type Value = makeGraph.Value
+export type GraphOptions = makeGraph.Options
+export type Looking = makeGraph.Looking
+
+--- A tensor: `shape` from the slowest dimension to the fastest, `bytes` bytes from `offset`.
+export type Tensor = {
+  read buffer: GpuBuffer,
+  read offset: number,
+  read bytes: number,
+  read format: string,
+  read shape: { number },
+}
+
+--- Part of a matrix one binding can hold: rows `first` to `first` + `rows` - 1, in `range`, starting
+--- `phase` halves of a word past word `word` of it.
+export type Window = { first: number, rows: number, range: GpuBufferRange, word: number, phase: number }
+
+--- What a kernel's program binds: a buffer, part of one, or a tensor.
+export type Bindable = GpuBuffer | GpuBufferRange | Tensor
+
+--- Hands out ranges of buffers it makes, each `block` bytes or as large as a tensor needs. A kernel
+--- can't read one tensor and write another of one buffer, so what it reads and what it writes come
+--- from different arenas.
+export type Arena = {
+  tensor: (self: Arena, format: string, shape: { number }) -> Tensor,
+  --- The bytes of the buffers it made.
+  held: (self: Arena) -> number,
+}
+
+--- A kernel and what it binds, ready to run. `at` sets the four numbers its program calls `at`.
+export type Bound = {
+  kernel: Kernel,
+  at: (self: Bound, numbers: { number }) -> (),
+  run: (self: Bound, positions: number, length: number?) -> (),
+}
+
+--- The kernels of one device, each made once.
+export type Engine = {
+  device: GpuDevice,
+  --- The kernel's pipeline, the same one for every kernel of its key.
+  pipeline: (self: Engine, kernel: Kernel) -> GpuPipeline,
+  --- Binds buffers by the names the kernel's program gives them.
+  bind: (self: Engine, kernel: Kernel, buffers: { [string]: Bindable }) -> Bound,
+  arena: (self: Engine, block: number?) -> Arena,
+  --- A graph to add nodes to and compile.
+  graph: (self: Engine, options: GraphOptions) -> Graph,
+  --- The most lanes a reduction shuffles together: the least a subgroup holds, where the device has
+  --- subgroups and one of them holds neighbouring invocations, as a probe of them found. Else nil.
+  subgroup: number?,
+}
+
+local tensor = {}
+
+local function product(shape: { number }): number
+  local count = 1
+  for _, size in shape do
+    if size < 1 or size % 1 ~= 0 then
+      error(`@jess/tensor: a shape is whole numbers of at least 1, not {table.concat(shape, '×')}`)
+    end
+
+    count *= size
+  end
+
+  return count
+end
+
+--- How many bytes a tensor of `shape` takes, each row in whole blocks.
+function tensor.bytes(format: string, shape: { number }): number
+  local found = formats.of(format)
+  local count = product(shape)
+  local columns = shape[#shape]
+  return count // columns * formats.halves(found, columns) * 2
+end
+
+--- A tensor over `bytes` of `target` from `offset`, which is the file's own when a file was loaded
+--- there: a multiple of 2.
+function tensor.view(target: GpuBuffer, offset: number, format: string, shape: { number }): Tensor
+  local bytes = tensor.bytes(format, shape)
+  if offset % 2 ~= 0 or offset < 0 or offset + bytes > target.size then
+    local problem = 'aren\'t a multiple of 2 bytes inside a buffer of'
+    error(`@jess/tensor: {bytes} bytes at {offset} {problem} {target.size}`)
+  end
+
+  return table.freeze {
+    buffer = target,
+    offset = offset,
+    bytes = bytes,
+    format = format,
+    shape = table.freeze(table.clone(shape)),
+  }
+end
+
+--- The windows a matrix is read through, each within `largest` bytes (the device's
+--- `storageBindingSize`), whole rows a window.
+function tensor.windows(device: GpuDevice, matrix: Tensor, largest: number?): { Window }
+  local alignment = device.limits.storageOffsetAlignment
+  local most = math.min(largest or device.limits.storageBindingSize, device.limits.storageBindingSize)
+  local columns = matrix.shape[#matrix.shape]
+  local rows = product(matrix.shape) // columns
+  local stride = matrix.bytes // rows
+  local windows: { Window } = {}
+  local first = 0
+  while first < rows do
+    local start = matrix.offset + first * stride
+    local offset = start - start % alignment
+    local count = math.min(rows - first, (most - most % 4 - (start - offset)) // stride)
+    if count < 1 then
+      error(`@jess/tensor: a row of {stride} bytes is past the device's largest binding, {most} bytes`)
+    end
+
+    -- The last word may be half another tensor's.
+    local finish = math.min(start + count * stride + 2, matrix.buffer.size)
+    local size = (finish - offset) // 4 * 4
+    table.insert(windows, {
+      first = first,
+      rows = count,
+      range = { buffer = matrix.buffer, offset = offset, size = size },
+      word = (start - offset) // 4,
+      phase = (start - offset) % 4 // 2,
+    })
+
+    first += count
+  end
+
+  return windows
+end
+
+--- The cosine and sine of every angle `kernels.rotate` turns by, `dimensions` numbers for each of
+--- `positions` positions, as bytes to write. The device's own are too coarse to turn by.
+function tensor.turns(positions: number, dimensions: number, base: number): buffer
+  local bytes = buffer.create(positions * dimensions * 4)
+  for position = 0, positions - 1 do
+    for pair = 0, dimensions // 2 - 1 do
+      local angle = position / base ^ (pair * 2 / dimensions)
+      local place = (position * dimensions + pair * 2) * 4
+      buffer.writef32(bytes, place, math.cos(angle))
+      buffer.writef32(bytes, place + 4, math.sin(angle))
+    end
+  end
+
+  return bytes
+end
+
+local function arena(device: GpuDevice, block: number): Arena
+  local alignment = device.limits.storageOffsetAlignment
+  local target: GpuBuffer?
+  local used, held = 0, 0
+  local function room(size: number): GpuBuffer
+    if target and used + size <= target.size then
+      return target
+    end
+
+    local made = device:buffer(math.min(math.max(size, block), device.limits.bufferSize), 'storage')
+    target, used = made, 0
+    held += made.size
+    return made
+  end
+
+  local result: Arena = {
+    tensor = function(_, format, shape)
+      local size = math.ceil(tensor.bytes(format, shape) / 16) * 16
+      local current = room(size)
+      local offset = used
+      used += math.ceil(size / alignment) * alignment
+      return tensor.view(current, offset, format, shape)
+    end,
+    held = function() return held end,
+  }
+
+  return result
+end
+
+--- What a program binds at each name.
+local function numbers(program: ShaderProgram): { [string]: number }
+  local found: { [string]: number } = {}
+  for _, binding in program.layout.pass.bindings do
+    found[binding.name] = binding.binding
+  end
+
+  return found
+end
+
+--- What binds `given`, whose range holds whole vectors.
+local function bindable(given: Bindable): GpuBuffer | GpuBufferRange
+  if type(given) ~= 'table' then
+    return given
+  end
+
+  local whole = given :: Tensor
+  if whole.shape then
+    return { buffer = whole.buffer, offset = whole.offset, size = math.ceil(whole.bytes / 16) * 16 }
+  end
+
+  return given :: GpuBufferRange
+end
+
+type Made = { pipeline: GpuPipeline, numbers: { [string]: number } }
+
+--- The kernels of `device`.
+function tensor.engine(device: GpuDevice): Engine
+  local made: { [string]: Made } = {}
+  local function make(kernel: Kernel): Made
+    local known = made[kernel.key]
+    if known then
+      return known
+    end
+
+    local program = kernel.build()
+    local found: Made = { pipeline = device:pipeline(program), numbers = numbers(program) }
+    made[kernel.key] = found
+    return found
+  end
+
+  local function bind(kernel: Kernel, buffers: { [string]: Bindable }): Bound
+    local found = make(kernel)
+    local bindings: { [number]: GpuBuffer | GpuBufferRange | GpuTexture | GpuSampler } = {}
+    for name, number in found.numbers do
+      local given = buffers[name]
+      if not given then
+        error(`@jess/tensor: {kernel.key} binds {name}, which isn't given`)
+      end
+
+      bindings[number] = bindable(given)
+    end
+
+    local where = if kernel.at then device:buffer(16, 'uniform') else nil
+    if where then
+      bindings[0] = where
+    end
+
+    local fixed = kernel.fixed
+    if where and fixed then
+      local bytes = buffer.create(16)
+      for index, number in fixed do
+        buffer.writeu32(bytes, (index - 1) * 4, number)
+      end
+
+      where:write(0, bytes)
+    end
+
+    local group = found.pipeline:bind('pass', bindings)
+    local bound: Bound = {
+      kernel = kernel,
+      at = function(_, given)
+        if not where then
+          error(`@jess/tensor: {kernel.key} depends on no place`)
+        end
+
+        local bytes = buffer.create(16)
+        for index = 0, 3 do
+          buffer.writeu32(bytes, index * 4, given[index + 1] or 0)
+        end
+
+        where:write(0, bytes)
+      end,
+      run = function(_, positions, length)
+        if positions == 0 then
+          return
+        end
+
+        device:commit()
+        device:dispatch {
+          pipeline = found.pipeline,
+          pass = group,
+          workgroups = kernel.workgroups(positions, length or positions),
+        }
+      end,
+    }
+
+    return bound
+  end
+
+  -- A subgroup that holds invocations whose indices are neighbours lets a run of lanes add up what
+  -- they found among themselves. Nothing promises it, so the probe checks.
+  local subgroup: number? = nil
+  local least = device.limits.leastSubgroup
+  if device.subgroups and least >= 2 then
+    local count = kernels.subgroupsProbed
+    local places = device:buffer(count * 8, 'storage')
+    bind(kernels.subgroups(), { places = places }):run(1)
+    local found = places:read(0, count * 8)
+    local size = buffer.readu32(found, 4)
+    local neighbouring = size >= least and size % least == 0
+    for index = 0, count - 1 do
+      local place, held = buffer.readu32(found, index * 8), buffer.readu32(found, index * 8 + 4)
+      neighbouring = neighbouring and place == index % size and held == size
+    end
+
+    subgroup = if neighbouring then least else nil
+  end
+
+  return {
+    device = device,
+    subgroup = subgroup,
+    pipeline = function(_: Engine, kernel: Kernel): GpuPipeline return make(kernel).pipeline end,
+    bind = function(_: Engine, kernel: Kernel, buffers: { [string]: Bindable }): Bound
+      return bind(kernel, buffers)
+    end,
+    graph = function(_: Engine, options: GraphOptions): Graph
+      local tools: makeGraph.Tools = {
+        device = device,
+        pipeline = function(kernel) return make(kernel).pipeline end,
+        numbers = function(kernel) return make(kernel).numbers end,
+        windows = function(matrix) return tensor.windows(device, matrix) end,
+        turns = tensor.turns,
+        subgroup = subgroup,
+      }
+
+      return makeGraph(tools, options)
+    end,
+    arena = function(_: Engine, block: number?): Arena return arena(device, block or 64 * 2 ^ 20) end,
+  }
+end
+
+-- Unstable: see the Kernels section below.
+tensor.kernels = kernels
+tensor.formats = formats
+
+return table.freeze(tensor)
+
+--[========[
+@api-document tensor @jess/tensor
+
+
+
+Tensors on the GPU, and the kernels a transformer is made of, over [`jess.gpu`](@/docs/api/gpu.md)
+and [`jess.shader`](@/docs/api/shader.md) alone. A tensor is a range of a buffer, a shape, and a
+format: none of its elements is ever in Luau. A kernel is a compute program written for one shape,
+and a device's engine makes each one once. It runs models forward and only forward: there are no
+gradients and no optimizers, so nothing here trains a model.
+
+Activations are 32-bit floats, a row for each position. Weights are any of these, and packed ones
+are read where they lie, in the layout their file has:
+
+| Format | Elements a block | Bytes a block |
+|---|---|---|
+| `f32` | 1 | 4 |
+| `f16` | 1 | 2 |
+| `q8_0` | 32 | 34 |
+| `q4_0` | 32 | 18 |
+| `q4_K` | 256 | 144 |
+| `q6_K` | 256 | 210 |
+
+A row is whole blocks. `q8_0` has a scale and a signed byte an element; `q4_0` a scale and four bits;
+`q4_K` and `q6_K` a scale and smaller scales for each 32 and each 16 elements.
+
+```luau
+--!strict
+local tensor = require '@jess/tensor'
+
+local device = jess.gpu.device()
+local engine = tensor.engine(device)
+local inputs, outputs = engine:arena(1024), engine:arena(1024)
+
+local matrix = inputs:tensor('f32', { 2, 4 })
+local input = inputs:tensor('f32', { 1, 4 })
+local output = outputs:tensor('f32', { 1, 2 })
+
+local kernel = tensor.kernels.multiply {
+  format = 'f32',
+  rows = 2,
+  columns = 4,
+  packed = device.packedHalves,
+}
+
+local window = tensor.windows(device, matrix)[1]
+local bound = engine:bind(kernel, { input = input, weights = window.range, output = output })
+bound:at { window.word, window.first }
+bound:run(1)
+```
+
+## Tensors
+
+{{ api_symbol(value="@jess/tensor.Tensor") }}
+
+{{ api_symbol(value="@jess/tensor.view") }}
+
+A tensor over bytes a buffer already holds, such as a file that
+[`GpuBuffer:writeFile`](@/docs/api/gpu.md) loaded there. `offset` is a multiple of 2.
+
+{{ api_symbol(value="@jess/tensor.bytes") }}
+
+{{ api_symbol(value="@jess/tensor.windows") }}
+
+A matrix may be larger than one binding, or start where no binding can. Its windows are the parts
+of it one binding can hold, whole rows each: run the kernel once for each, with the window's `range`
+as its weights, `phase` and `rows` in its spec, and `word` and `first` in `at`.
+
+{{ api_symbol(value="@jess/tensor.Arena") }}
+
+An arena's tensors share buffers, and one dispatch can't read and write one buffer, so what a kernel
+reads and what it writes come from different arenas.
+
+## Running kernels
+
+{{ api_symbol(value="@jess/tensor.engine") }}
+
+{{ api_symbol(value="@jess/tensor.Engine") }}
+
+`bind` makes the kernel's pipeline the first time any kernel of its `key` is bound. `kernel.build()`
+is the program itself, for a pipeline of your own.
+
+An engine on a device whose `subgroups` is true runs `tensor.kernels.subgroups` once as it is made,
+to see whether a subgroup holds invocations with neighbouring indices. Where one does, `subgroup` is
+the least a subgroup holds, which `multiply`, `norm`, `softmax`, `gather`, and graphs use to add up
+what a row's invocations found with fewer barriers.
+
+{{ api_symbol(value="@jess/tensor.Bound") }}
+
+`run` dispatches the kernel over `positions` rows, and does nothing for none. Running again makes
+nothing.
+
+## Kernels
+
+> **Unstable, on purpose.** `tensor.kernels`, every spec it takes, and the types `Kernel`, `Step`,
+> `Attention`, `Joined`, and `HalvesSpec` are the machinery graphs are built from, exposed so that
+> you can build your own. They are not a promise. A spec's fields, a kernel's bindings and keys,
+> and what the tuning functions (`widestHalves`, `flashesHalves`, `multipliesHalves`, `joins`, and
+> the rest) answer change between releases without notice, as the numbers they were measured by
+> do. A kernel refuses a spec it can't run; one it runs may still be slow, round badly, or make
+> NaNs where a graph wouldn't have asked for it. Graphs change less, but aren't settled either (see
+> below). If you use these directly, pin the Jess you built against, and debug it yourself.
+
+`tensor.kernels` holds them. Each takes a spec and binds buffers by name. One that takes `at`
+has four whole numbers a run can change without a pipeline or a bind group being made.
+
+| Kernel | Spec | Reads | Writes | `at` |
+|---|---|---|---|---|
+| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
+| `halves` | `columns` | `input` | `output` | |
+| `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split`, `halfSums`, `widest`, `joined` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
+| `multiplies` | `parts`, `columns`, `packed`, `subgroup` | `input`, `weights`, `weights2`, `weights3` | `output`, `output2`, `output3` | first words of parts 1, 2 (`z`), and 3 (`w`) |
+| `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
+| `chain` | `columns`, `inputs`, `steps`, `halves`, `floats` | `input1` and on | `output`, `halves` | |
+| `norm` | `columns`, `epsilon`, `center`, `subgroup`, `halves`, `floats` | `input`, `weight`, `bias` | `output`, `halves` | |
+| `softmax` | `columns`, `heads`, `causal`, `subgroup` | | `values` | first position |
+| `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
+| `store` | `columns` | `input` | `cache` | first position |
+| `subgroups` | | | `places` | |
+| `remember` | `heads`, `dimensions`, `halves`, `turned`, `halfCache` | `key`, `value`, `turns` | `keys`, `values` | first position |
+| `attend` | `heads`, `sharing`, `dimensions`, `capacity`, `block`, `halfCache` | `query`, `keys`, `values` | `spans` | first position |
+| `gather` | `heads`, `sharing`, `dimensions`, `capacity`, `subgroup` | `spans` | `output` | first position |
+| `flash` | `heads`, `sharing`, `dimensions`, `capacity`, `block`, `halfCache` | `query`, `keys`, `values` | `output` | first position |
+| `flashHalves` | `heads`, `sharing`, `dimensions`, `capacity`, `halfCache` | `query`, `keys`, `values` | `output` | first position |
+| `topChunks` | `total`, `count` | `input` | `found` | its spec, written on bind |
+| `topMerge` | `lists`, `count` | `found` | `best` | its spec, written on bind |
+
+- `multiply` is a matrix times the row of each position. `packed` is the device's `packedHalves`. With `together` above 1, weights are read once for that
+  many positions, and `count` is a buffer that starts with how many positions the run has. A run of
+  one position is faster without.
+  `tensor.formats.of(format).together` is what a graph uses.
+  With `added` true, it adds the number at each result's place in the buffer `added` to it: a
+  residual sum without a pass of its own.
+- `multiplyHalves` is `multiply` on a device whose `matrices` is true, and `halves` makes the input it
+  reads. Both sides are rounded to halves, which hold 11 bits and nothing past 65504, so it is faster
+  and less exact. It takes what `tensor.kernels.multipliesHalves` says it does: `q4_K` and `q6_K`
+  rows in whole 32s, and positions in whole sixteens. What an activation past 65504 is multiplied into becomes
+  a NaN, as does all a row gives that has a weight past it, and stays one through every step after it. A graph with room for at least 64 positions uses it on such a device for any run of
+  more than one, so a device opened without `matrices` gives the exact answers. It writes up to the next sixteen
+  positions past a run's last.
+  With `split` 2 or 4, a workgroup of that many subgroups takes 32 rows for each and every
+  subgroup multiplies all of them by its share of the positions: rows in whole multiples of that,
+  positions in whole sixteens for each subgroup, and only where every subgroup is 32 wide, which
+  `leastSubgroup` and `mostSubgroup` say. A graph splits as `tensor.kernels.splitHalves` says is
+  the fastest: more for matrices of more rows.
+  With `halfSums`, it keeps its sums as halves, which round at every addition, and an infinity past
+  65504 that makes NaNs of its position's sixteen rows; with `widest` 256, a workgroup holds up to
+  256 positions instead of 128, and it holds as many as it may, however few workgroups that makes. A
+  graph made with `halfSums` keeps them so wherever it can, split four ways, holding the positions
+  `tensor.kernels.widestHalves` says: the fastest for every shape it was measured on.
+  `joined` adds up to two more whole matrices of the same input, of `format`, `rows`, and `phase` 0
+  each, and nothing added: the second binds `weights2` and `output2`, its first word at `at.z`, the
+  third `weights3` and `output3` at `at.w`, and each workgroup takes rows of one of them. A graph
+  joins the multiplies a run of one joins where each would be by halves.
+  `tensor.kernels.joining(number)` names the `weights` and `output` the `number`th matrix of either
+  binds, up to 3.
+- `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'sub', 2 }`, and
+  `{ 'mul', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
+  `tanh`, and `gelu` (its `tanh` approximation) nothing.
+- `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it
+  takes the row's mean away first, and adds `bias`.
+- With `halves`, `chain` and `norm` write their results to `halves` too, as `halves` would, for rows
+  of whole fours, and with `floats` false only there. A graph that multiplies by halves what one
+  makes has its pass for a run of several write them, and no pass of their own; and only them, where
+  no other pass of a run of several reads the floats and the graph doesn't keep them.
+- `rotate` reads the cosines and sines of `tensor.turns`. `remember` stores keys and values in their
+  caches, with `turned` turning the keys as `rotate` would on the way, by the same `turns`.
+  With `halfCache` it stores them as halves, four numbers to two words, as `halves` would, each a
+  device may round either way; `attend`, `flash`, and `flashHalves` given `halfCache` read them so.
+- Attention is `rotate` for the queries, `remember`, `attend`, and `gather`. A position sees
+  itself and those before it. `attend` takes the cache 16 rows a workgroup, and writes what each
+  span gives each head to `spans`, which holds `tensor.kernels.spans(capacity)` × (`dimensions` + 4)
+  numbers a head a position; `gather` puts each head's spans together. A workgroup takes `block`
+  positions at once, 1 unless the spec says, and reads each span's keys once for them; a run is then
+  a whole number of blocks, and a graph uses four where its runs are.
+- `flash` is `attend` and `gather` in one pass, for runs of several positions: a workgroup takes a
+  block and goes over every span itself, so it is the faster where a run fills the device. It takes
+  heads whose fours divide 128, which `tensor.kernels.flashes` says, and a graph uses it for its
+  runs of several.
+- `flashHalves` is `flash` by a device's own matrices, where every subgroup is 32 wide: a workgroup
+  takes sixteen positions, and a subgroup each of the heads that share keys. It goes over the rows
+  they see twice, once for each position's largest score, then for its answer. Queries, keys,
+  values, and the chances it weighs them by are halves: a number past 65504 makes a NaN. It takes
+  heads of whole sixteens, up to eight to a key head, which `tensor.kernels.flashesHalves` says, and
+  a graph uses it on such a device where its runs are whole sixteens.
+- `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, any
+  NaN first, so that a reader of the best knows there is one, then the largest, the first of equals first, and at most 512 of them. -0 and +0 are equals, and either is given back as +0; a NaN is given back as one NaN, whatever its bits were. `tensor.kernels.topCandidates` is how many `found` holds.
+  `tensor.kernels.topRounds(total, count)` gives the `lists` of each `topMerge` in turn, each reading
+  what the one before wrote; the last writes the largest of all. Their spec is in `at`, which binding
+  them writes, so one program of each serves every total and count.
+
+{{ api_symbol(value="@jess/tensor.turns") }}
+
+## Graphs
+
+> **Unstable, for now.** `Graph`, `Model`, and `GraphOptions` may change shape between releases:
+> what a graph takes in, and how a run counts its rows, aren't settled. Pin the Jess you built
+> against.
+
+{{ api_symbol(value="@jess/tensor.GraphOptions") }}
+
+{{ api_symbol(value="@jess/tensor.Graph") }}
+
+`engine:graph` starts a graph: nodes with static shapes, checked as they are added, whose errors name
+the node. A node's name is its own: a graph refuses another node of it, and one named `<name> halves`
+beside a node called `<name>`, which a device with matrices may hold as halves under that name. `compile` makes a [`GpuPlan`](@/docs/api/gpu.md) of it, a compute pass a kernel, so a
+forward pass is one submission, and a graph made `timed` gives `model.plans[1]:timings()` naming every kernel. Weights stay the
+buffers they are. Activations are the plan's, and share memory; what `keep` names, and the keys and
+values of each attention, stay from run to run.
+`graph:multiply(name, input, matrix, added)` adds `added` to the product as it writes it: a value of
+as many columns as the product, a row for each of `input`'s.
+
+A graph has room for `positions` a run and takes any number up to that, and a run makes nothing once
+there has been one like it. A matrix is multiplied by several positions at once, which is slower for
+one, so a run of one position has plans of its own, `model.single`, over the same kept buffers.
+Its multiplies of one input, one after another, are one pass there, where each whole matrix fits a
+binding and `tensor.kernels.joins` says they can be: one multiply needn't end before the next starts.
+Every index is a whole number below the rows of what it is looked up in: a run of any other is refused.
+A graph compiles once. `limits` bounds what a graph from a file may ask for, and one past it is refused as it is built.
+`bytes` counts what its plans hold at once: what is kept, and the values a run makes from the first pass
+that uses each to the last, which share memory where no pass uses them together. The most of those
+at once is known when the graph compiles, which refuses one past it.
+
+{{ api_symbol(value="@jess/tensor.Model") }}
+
+A GPU finishes what it was given before it draws the next picture. An application that draws while a
+model runs cuts the graph into `slices` and runs one a frame, with `start` and then `step`, so no
+picture waits for more than a slice: [Generate and keep drawing](@/docs/cookbook/generate-text.md)
+is the whole of it.
+`stepSlices` cuts a run of one position on its own. Its plans hold one position, so more slices
+cost it little memory, and a run that waits for its answer has the GPU start on the first slice while
+the CPU makes the next.
+`halfSums` lets a run of many positions keep the sums of its largest multiplies as halves where
+that is the faster, on a device whose `matrices` is true: rounder answers, sooner.
+`halfCache` keeps each attention's keys and values as halves where the device's `packedHalves` is
+true: half the memory, and half the reading.
+
+A model of one layer, with random weights, decoding a few positions:
+
+```luau
+--!strict
+local tensor = require '@jess/tensor'
+
+local Vocabulary, Width = 64, 32
+local device = jess.gpu.device()
+local engine = tensor.engine(device)
+local arena = engine:arena()
+
+local function random(shape: { number }): tensor.Tensor
+  local made = arena:tensor('f32', shape)
+  local bytes = buffer.create(made.bytes)
+  for offset = 0, made.bytes - 4, 4 do
+    buffer.writef32(bytes, offset, math.random() - 0.5)
+  end
+
+  made.buffer:write(made.offset, bytes)
+  return made
+end
+
+local embedding = random { Vocabulary, Width }
+local query, key = random { Width, Width }, random { Width, Width }
+local value, scale = random { Width, Width }, random { Width }
+
+local graph = engine:graph { name = 'small', positions = 4, capacity = 64 }
+local state = graph:lookup('embedding', embedding)
+local normal = graph:norm('norm', state, scale, 1e-5)
+local seen = graph:attention(
+  'attention',
+  graph:multiply('query', normal, query),
+  graph:multiply('key', normal, key),
+  graph:multiply('value', normal, value),
+  { heads = 4, dimensions = 8, base = 10000 }
+)
+
+local sum = graph:chain('sum', { state, seen }, { { 'add', 2 } })
+local logits = graph:multiply('logits', graph:last('last', sum), embedding)
+local best = graph:top('best', logits, 1)
+graph:keep(best)
+
+local model = graph:compile()
+local indices, position = { 1, 2, 3 }, 0
+for _ = 1, 5 do
+  model:run(indices, position)
+  position += #indices
+  indices = { buffer.readu32(model:read 'best', 0) }
+  print(indices[1])
+end
+```
+
+## How close a result is
+
+Every kernel is tested against a slow reference in Luau. Whole numbers are exact: a packed element's
+bits are read exactly, and an index always is. Floats are as close as rounding allows: WGSL says
+neither how an operation rounds nor in which order a sum is taken, so a sum of `n` products may be
+off by about `n` times 2^-23 times the sum of their sizes, in any order.
+]========]

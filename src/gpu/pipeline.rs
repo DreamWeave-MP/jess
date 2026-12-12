@@ -4,13 +4,15 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, PoisonError};
 
+use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::texture::raw_format;
-use super::{Compare, Gpu, GpuError};
+use super::{Compare, Gpu, GpuError, checked_on};
 use crate::render::{SampleKind, TextureFormat};
 use crate::shader::layout::{GroupLayout, MAX_STREAMS, VertexBufferLayout};
 use crate::shader::wgsl::{self, FRAGMENT_ENTRY_POINT, VERTEX_ENTRY_POINT, WgslModule};
 use crate::shader::{Access, Frequency, Program, ResourceId, ResourceKind, Scalar, StorageId, Type};
+use wgpu::naga;
 
 /// How a pipeline assembles vertices into primitives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -183,7 +185,7 @@ pub struct Group {
 impl Group {
     /// The layout's wgpu object, for a pipeline layout.
     pub(crate) fn raw_layout(&self) -> Option<&wgpu::BindGroupLayout> {
-        self.layout.as_deref().map(|layout| &layout.raw)
+        self.layout.as_deref().map(|layout| &*layout.raw)
     }
 }
 
@@ -191,13 +193,13 @@ impl Group {
 /// and a bind group made for one binds for all of them.
 #[derive(Debug)]
 pub struct Layout {
-    pub(crate) raw: wgpu::BindGroupLayout,
+    pub(crate) raw: Contained<wgpu::BindGroupLayout>,
 }
 
 /// A program ready to draw, with its fixed-function state.
 #[derive(Debug)]
 pub struct RenderPipeline {
-    pub(crate) raw: wgpu::RenderPipeline,
+    pub(crate) raw: Contained<wgpu::RenderPipeline>,
     pub(crate) groups: [Group; 3],
     state: PipelineState,
     /// The bytes per vertex and per instance; 0 for a rate without attributes.
@@ -258,79 +260,74 @@ impl Gpu {
         let steps = [wgpu::VertexStepMode::Vertex, wgpu::VertexStepMode::Instance]
             .into_iter()
             .chain(std::iter::repeat(wgpu::VertexStepMode::Vertex));
-        let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = module
+        let buffers: Vec<Option<(u64, wgpu::VertexStepMode, Vec<wgpu::VertexAttribute>)>> = module
             .layout
             .buffers()
             .zip(steps)
-            .zip(&attributes)
+            .zip(attributes)
             .map(|((buffer, step_mode), attributes)| {
-                (!attributes.is_empty()).then_some(wgpu::VertexBufferLayout {
-                    array_stride: u64::from(buffer.stride),
-                    step_mode,
-                    attributes,
-                })
+                (!attributes.is_empty()).then_some((u64::from(buffer.stride), step_mode, attributes))
             })
             .collect();
-        let targets: Vec<Option<wgpu::ColorTargetState>> = state
-            .colors
-            .iter()
-            .map(|color| {
-                Some(wgpu::ColorTargetState {
-                    format: raw_format(color.format),
-                    blend: blend(color.blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })
-            })
-            .collect();
-        let raw = self.checked(|| {
-            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(module.source.as_str().into()),
-            });
-            let layouts: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Group::raw_layout).collect();
-            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &layouts,
-                immediate_size: 0,
-            });
-            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: None,
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(VERTEX_ENTRY_POINT),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &buffers,
-                },
-                primitive: primitive(state),
-                depth_stencil: state.depth.map(|depth| wgpu::DepthStencilState {
-                    format: raw_format(depth.format),
-                    depth_write_enabled: Some(depth.write),
-                    depth_compare: Some(depth.compare.raw()),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: depth.bias.constant,
-                        slope_scale: depth.bias.slope_scale,
-                        clamp: depth.bias.clamp,
+        let targets = targets(state);
+        let primitive = primitive(state);
+        let depth_stencil = depth_stencil(state);
+        let multisample = wgpu::MultisampleState {
+            count: state.samples(),
+            alpha_to_coverage_enabled: state.alpha_to_coverage,
+            ..Default::default()
+        };
+        let device = (*self.device).clone();
+        let layouts: Vec<Option<wgpu::BindGroupLayout>> = groups.iter().map(|group| group.raw_layout().cloned()).collect();
+        let source = module.source.clone();
+        let (packed, backend) = (self.info.packed_halves, self.backend);
+        let raw = self.compiled(move || {
+            let source = compiles(&source, packed, backend)?;
+            checked_on(&device, || {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
+                let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(Option::as_ref).collect();
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &layouts,
+                    immediate_size: 0,
+                });
+                let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = buffers
+                    .iter()
+                    .map(|buffer| {
+                        buffer
+                            .as_ref()
+                            .map(|(array_stride, step_mode, attributes)| wgpu::VertexBufferLayout {
+                                array_stride: *array_stride,
+                                step_mode: *step_mode,
+                                attributes,
+                            })
+                    })
+                    .collect();
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(VERTEX_ENTRY_POINT),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &buffers,
                     },
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: state.samples(),
-                    alpha_to_coverage_enabled: state.alpha_to_coverage,
-                    ..Default::default()
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(FRAGMENT_ENTRY_POINT),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &targets,
-                }),
-                multiview_mask: None,
-                cache: None,
+                    primitive,
+                    depth_stencil,
+                    multisample,
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(FRAGMENT_ENTRY_POINT),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &targets,
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
             })
         })?;
         Ok(RenderPipeline {
-            raw,
+            raw: Contained::new(raw),
             groups,
             state: state.clone(),
             strides: module.layout.vertex_buffers.each_ref().map(|buffer| buffer.stride),
@@ -348,6 +345,47 @@ impl Gpu {
         layouts: &[GroupLayout; 3],
         stages: wgpu::ShaderStages,
     ) -> Result<[Group; 3], GpuError> {
+        if !self.info.packed_halves
+            && let Some(function) = program.packs_halves()
+        {
+            return Err(GpuError::Invalid(format!(
+                "the program calls {}, and this device packs no halves: it reports packedHalves as false",
+                function.name()
+            )));
+        }
+        if !self.info.subgroups && program.uses_subgroups() {
+            return Err(GpuError::Invalid(
+                "the program works over subgroups, and this device doesn't: it reports subgroups as false".to_owned(),
+            ));
+        }
+        if !self.info.matrices && program.multiplies_matrices() {
+            return Err(GpuError::Invalid(
+                "the program multiplies matrices, and this device doesn't: it reports matrices as false".to_owned(),
+            ));
+        }
+        if program.multiplies_matrices()
+            && let Some(size) = program.workgroup_size()
+            && !size.iter().product::<u32>().is_multiple_of(32)
+        {
+            return Err(GpuError::Invalid(format!(
+                "the program multiplies matrices in workgroups of {}: expected a multiple of 32",
+                size.iter().product::<u32>()
+            )));
+        }
+        let shared = program.shared_bytes();
+        let limit = self.info.workgroup_memory;
+        if shared > limit {
+            return Err(GpuError::Invalid(format!(
+                "the program shares {shared} bytes a workgroup: the device takes at most {limit}, its workgroupMemory limit"
+            )));
+        }
+        let storage: usize = layouts.iter().map(|layout| layout.storage.len()).sum();
+        let limit = self.info.max_storage_buffers;
+        if storage > limit as usize {
+            return Err(GpuError::Invalid(format!(
+                "the program binds {storage} storage buffers: the device takes at most {limit}, its storageBuffers limit"
+            )));
+        }
         let mut groups = Vec::with_capacity(3);
         for layout in layouts {
             let mut slots = Vec::new();
@@ -364,9 +402,24 @@ impl Gpu {
                 let slot = Slot::Storage(binding.storage, buffer.access, binding.stride);
                 slots.push((binding.binding, slot, buffer.name.clone()));
             }
+            let most = self.device.limits().max_bindings_per_bind_group;
+            if let Some((binding, ..)) = slots.iter().find(|(binding, ..)| *binding >= most) {
+                return Err(GpuError::Invalid(format!(
+                    "the program's {} group has a binding {binding}: the device takes at most {most} in a group",
+                    layout.frequency
+                )));
+            }
             let entries: Vec<wgpu::BindGroupLayoutEntry> = slots
                 .iter()
-                .map(|(binding, slot, _)| layout_entry(*binding, *slot, stages))
+                .map(|(binding, slot, _)| {
+                    let mut entry = layout_entry(*binding, *slot, stages);
+                    if let (Slot::Storage(storage, ..), wgpu::BindingType::Buffer { min_binding_size, .. }) =
+                        (slot, &mut entry.ty)
+                    {
+                        *min_binding_size = NonZeroU64::new(program.matrix_bytes(*storage));
+                    }
+                    entry
+                })
                 .collect();
             let shared = if entries.is_empty() {
                 None
@@ -394,10 +447,112 @@ impl Gpu {
                 entries: &entries,
             })
         })?;
-        let layout = Arc::new(Layout { raw });
+        let layout = Arc::new(Layout {
+            raw: Contained::new(raw),
+        });
         layouts.insert(entries, layout.clone());
         drop(layouts);
         Ok(layout)
+    }
+}
+
+/// Compiles `source` as wgpu will through `backend`, so that a program its shader writer panics on
+/// is an error here: where nothing of the device's is half done, and the device is as good as
+/// before. What it refuses without panicking is left for wgpu to refuse. The compiler the writer's
+/// text is then handed to (a driver's, DXC, Metal's) is under [`guarded`](super::guarded) alone.
+///
+/// Gives what wgpu is to make the program of: what was parsed, if every device takes it (`packed`
+/// says the device unpacks halves), and otherwise the text. wgpu has no text to show beside what it
+/// refuses of a parsed program, and panics looking for it, so it is given none it might refuse.
+pub fn compiles(source: &str, packed: bool, backend: wgpu::Backend) -> Result<wgpu::ShaderSource<'_>, GpuError> {
+    std::panic::catch_unwind(|| {
+        use naga::front;
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+        let text = || wgpu::ShaderSource::Wgsl(source.into());
+        let Ok(module) = front::wgsl::parse_str(source) else {
+            return text();
+        };
+        let mut common = Capabilities::empty();
+        common.set(Capabilities::SHADER_FLOAT16_IN_FLOAT32, packed);
+        let plain = Validator::new(ValidationFlags::all(), common).validate(&module).ok();
+        let anywhere = plain.is_some();
+        let Some(info) = plain.or_else(|| {
+            Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .ok()
+        }) else {
+            return text();
+        };
+        written(&module, &info, backend);
+        if anywhere {
+            wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module))
+        } else {
+            text()
+        }
+    })
+    .map_err(|payload| {
+        GpuError::Backend(format!(
+            "the GPU library can't compile the program: {}",
+            super::said(&*payload)
+        ))
+    })
+}
+
+/// Writes `module` in the language wgpu hands `backend`'s compiler, for what the writer panics on.
+/// The options are wgpu's where they decide what is written, and the most permissive where they
+/// only decide what is refused, which is wgpu's to refuse. A backend this build of wgpu has no
+/// writer for is not reached.
+#[cfg_attr(target_family = "wasm", allow(unused_variables))]
+fn written(module: &naga::Module, info: &naga::valid::ModuleInfo, backend: wgpu::Backend) {
+    #[cfg(not(target_family = "wasm"))]
+    use naga::back;
+    match backend {
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        wgpu::Backend::Vulkan => {
+            let options = back::spv::Options {
+                lang_version: (1, 6),
+                ..Default::default()
+            };
+            drop(back::spv::write_vec(module, info, &options, None));
+        }
+        #[cfg(windows)]
+        wgpu::Backend::Dx12 => {
+            let options = back::hlsl::Options {
+                shader_model: back::hlsl::ShaderModel::V6_9,
+                ..Default::default()
+            };
+            let (mut text, every) = (String::new(), back::hlsl::PipelineOptions::default());
+            drop(back::hlsl::Writer::new(&mut text, &options, &every).write(module, info, None));
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+        wgpu::Backend::Gl => {
+            // GLSL has one entry point a program, so wgpu writes one at a time.
+            let options = back::glsl::Options::default();
+            for entry in &module.entry_points {
+                let pipeline = back::glsl::PipelineOptions {
+                    shader_stage: entry.stage,
+                    entry_point: entry.name.clone(),
+                    multiview: None,
+                };
+                let policies = naga::proc::BoundsCheckPolicies::default();
+                let writer = back::glsl::Writer::new(String::new(), module, info, &options, &pipeline, policies);
+                drop(writer.and_then(|mut writer| writer.write()));
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        wgpu::Backend::Metal => {
+            let options = back::msl::Options {
+                lang_version: (3, 0),
+                ..Default::default()
+            };
+            drop(back::msl::write_string(
+                module,
+                info,
+                &options,
+                &back::msl::PipelineOptions::default(),
+            ));
+        }
+        _ => {}
     }
 }
 
@@ -607,6 +762,36 @@ fn vertex_attributes(buffer: &VertexBufferLayout) -> Vec<wgpu::VertexAttribute> 
         }
     }
     attributes
+}
+
+/// The color targets `state` draws into.
+fn targets(state: &PipelineState) -> Vec<Option<wgpu::ColorTargetState>> {
+    state
+        .colors
+        .iter()
+        .map(|color| {
+            Some(wgpu::ColorTargetState {
+                format: raw_format(color.format),
+                blend: blend(color.blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        })
+        .collect()
+}
+
+/// The depth `state` tests and writes, if any.
+fn depth_stencil(state: &PipelineState) -> Option<wgpu::DepthStencilState> {
+    state.depth.map(|depth| wgpu::DepthStencilState {
+        format: raw_format(depth.format),
+        depth_write_enabled: Some(depth.write),
+        depth_compare: Some(depth.compare.raw()),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState {
+            constant: depth.bias.constant,
+            slope_scale: depth.bias.slope_scale,
+            clamp: depth.bias.clamp,
+        },
+    })
 }
 
 fn primitive(state: &PipelineState) -> wgpu::PrimitiveState {

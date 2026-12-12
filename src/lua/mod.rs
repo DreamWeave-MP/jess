@@ -447,10 +447,20 @@ pub(crate) fn error(message: impl Display) -> l3i::Error {
 /// states its authority by the capabilities it builds the runtime with ([`host_script_grant`] is
 /// what the CLI gives the scripts a person runs).
 pub(crate) fn guard(jess: &Jess, function: &str, capability: &str) -> l3i::Result<()> {
+    guard_granted(granted(jess, capability), function, capability)
+}
+
+/// Whether the runtime's own plan grants `capability`.
+pub(crate) fn granted(jess: &Jess, capability: &str) -> bool {
+    jess.granted.iter().any(|held| held == capability)
+}
+
+/// As [`guard`], for a caller that knows whether the runtime's plan grants `capability`.
+pub(crate) fn guard_granted(granted: bool, function: &str, capability: &str) -> l3i::Result<()> {
     if crate::runtime::current_authority().is_some() {
         return crate::runtime::require_capability(capability).map_err(l3i::Error::from);
     }
-    if jess.granted.iter().any(|held| held == capability) {
+    if granted {
         return Ok(());
     }
     Err(l3i::Error::denied(function, capability))

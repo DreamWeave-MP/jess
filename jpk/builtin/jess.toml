@@ -25,6 +25,7 @@ tests = [
   "tests/net/run.jsl",
   "tests/render/run.jsl",
   "tests/sse/run.jsl",
+  "tests/tensor/run.jsl",
 ]
 
 [modules]
@@ -45,6 +46,7 @@ tests = [
 "@jess/render/camera" = "src/render/camera.jsl"
 "@jess/render/cull" = "src/render/cull.jsl"
 "@jess/sse" = "src/sse/init.jsl"
+"@jess/tensor" = "src/tensor/init.jsl"
 
 [[layer]]
 id = "jess.style"
@@ -77,6 +79,10 @@ exports = ["@jess/http", "@jess/sse"]
 [[layer]]
 id = "jess.net"
 exports = ["@jess/net", "@jess/websocket"]
+
+[[layer]]
+id = "jess.tensor"
+exports = ["@jess/tensor"]
 
 [[layer]]
 id = "jess.render"

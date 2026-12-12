@@ -1,0 +1,16 @@
+manifest_version = 1
+
+[package]
+id = "com.example.generate"
+version = "0.1.0"
+jess_api = "1"
+include = ["src"]
+default_target = "generate"
+
+[managed.view]
+module = "src/view.jsl"
+
+[targets.generate]
+kind = "application"
+entry = "src/main.jsl"
+capabilities = ["gpu.device", "gpu.window"]

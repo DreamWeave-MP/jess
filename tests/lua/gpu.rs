@@ -1221,7 +1221,7 @@ const STREAMS: &str = r"
             local corners = { { -1, -1 }, { 0, -1 }, { -1, 3 }, { 0, -1 }, { 1, -1 }, { 0, 3 } }
             local positions = filled(nil, 'position', function(index) return corners[index] end)
             local colors = filled(1, 'color', function(index) return if index <= 3 then { 1, 0, 0 } else { 0, 1, 0 } end)
-            local fades = filled(2, 'fade', function(index) return if index <= 3 then 1 else 0.5 end)
+            local fades = filled(2, 'fade', function(index) return if index <= 3 then 1 else 0.6 end)
 
             local pipeline = device:pipeline(program, { colors = { 'rgba8Unorm' } })
             local target = device:texture({ width = 16, height = 16, format = 'rgba8Unorm', usage = 'target' })
@@ -1238,9 +1238,9 @@ const STREAMS: &str = r"
             end
 
             local all = { positions, colors, fades }
-            assert(drawn({ vertices = all, count = 6 }) == '255,0,0 0,128,0', drawn({ vertices = all, count = 6 }))
+            assert(drawn({ vertices = all, count = 6 }) == '255,0,0 0,153,0', drawn({ vertices = all, count = 6 }))
             -- A range of the vertices is a range of every stream.
-            assert(drawn({ vertices = all, count = 3, first = 3 }) == '0,0,0 0,128,0')
+            assert(drawn({ vertices = all, count = 3, first = 3 }) == '0,0,0 0,153,0')
 
             local set = device:drawSet({ pipeline = pipeline, vertices = all, count = 6, tags = { 'scene' } })
             assert(set.count == 6)
@@ -1398,7 +1398,7 @@ const BESIDE_STREAMS: &str = r"
               return gpuBuffer
             end
             local positions = filled(split.layout, nil, 'position', function(index) return corners[index] end)
-            local shades = filled(split.layout, 1, 'shade', function(index) return if index <= 4 then 1 else 0.5 end)
+            local shades = filled(split.layout, 1, 'shade', function(index) return if index <= 4 then 1 else 0.6 end)
 
             local listed = buffer.create(24)
             for index, corner in { 0, 1, 2, 0, 2, 3 } do
@@ -1436,7 +1436,7 @@ const BESIDE_STREAMS: &str = r"
             plan:run()
             local pixels = plan:read('color')
             local function red(column, row) return buffer.readu8(pixels, (row * 16 + column) * 4) end
-            assert(red(12, 8) == 128, `the short quad's shade, on the right: {red(12, 8)}`)
+            assert(red(12, 8) == 153, `the short quad's shade, on the right: {red(12, 8)}`)
             assert(red(12, 1) == 0 and red(4, 8) == 0, 'nothing above it, and nothing on the left')
 
             -- The joined program's pipeline still takes one buffer, after the split one was made.
@@ -1542,6 +1542,7 @@ const FRAME_PLAN: &str = r"
             end
 
             local plan = device:plan({
+              timed = true,
               name = 'scene',
               viewport = { width = 16, height = 16 },
               targets = {
@@ -2369,6 +2370,71 @@ fn a_script_compacts_through_atomics() {
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
+/// A workgroup sums what each of its invocations holds through memory they share: a tree of halvings,
+/// a barrier before each, and every invocation reaching every barrier.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_script_sums_a_workgroup_through_shared_memory() {
+    let Some(runtime) = gpu_runtime("a_script_sums_a_workgroup_through_shared_memory") else {
+        return;
+    };
+    runtime
+        .exec(
+            r"
+            local shader = require('@jess/shader')
+            local sum = shader.compute({
+              workgroupSize = 64,
+              pass = { totals = shader.storage(shader.float, 'readWrite') },
+              compute = function(input)
+                local index = input.builtin.localInvocationIndex
+                local held = shader.shared(shader.float, 64)
+                assert(#held == 64)
+                shader.write(held, index, shader.float(index + input.builtin.workgroupId.x * shader.uint(64)))
+                local apart = 32
+                while apart >= 1 do
+                  shader.barrier()
+                  shader.when(shader.less(index, shader.uint(apart)), function()
+                    shader.write(held, index, held[index] + held[index + shader.uint(apart)])
+                  end)
+                  apart //= 2
+                end
+                shader.when(shader.equal(index, shader.uint(0)), function()
+                  shader.write(input.pass.totals, input.builtin.workgroupId.x, held[0])
+                end)
+              end,
+            })
+            local device = jess.gpu.device()
+            local pipeline = device:pipeline(sum)
+            local totals = device:buffer(8, 'storage')
+            device:dispatch({ pipeline = pipeline, pass = pipeline:bind('pass', { [0] = totals }), workgroups = 2 })
+            local first, second = string.unpack('<ff', buffer.tostring(totals:read(0, 8)))
+            assert(first == 63 * 64 / 2 and second == 64 * 64 + 63 * 64 / 2, `{first} {second}`)
+        ",
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    for (call, expected) in [
+        (
+            "shader.shared(shader.mat4, 4)",
+            "a workgroup shares Mat4fs: expected numbers or vectors of them",
+        ),
+        (
+            "shader.shared(shader.float, 0)",
+            "shader.shared takes a whole number of elements from 1 to 65536, not 0",
+        ),
+        (
+            "shader.shared(shader.vec4, 4097)",
+            "a workgroup shares 65552 bytes: expected 1 to 65536 in all",
+        ),
+    ] {
+        let script = format!(
+            "local shader = require('@jess/shader')
+             shader.compute({{ workgroupSize = 64, compute = function() {call} end }})"
+        );
+        let error = runtime.exec(&script).unwrap_err().to_string();
+        assert!(error.contains(expected), "{call}: {error}");
+    }
+}
+
 /// What `a_script_culls_on_the_gpu` runs.
 #[cfg(feature = "gpu")]
 const GPU_CULLING: &str = r"
@@ -2521,4 +2587,518 @@ fn a_headless_input_runtime_takes_its_windows_input_when_asked() {
     );
     let error = runtime.exec("jess.input.runtime({ window = true })").unwrap_err().to_string();
     assert!(error.contains("'window'"), "{error}");
+}
+
+/// A plan of one compute pass and no viewport: each invocation adds one to its own word of a kept
+/// buffer of 256, in workgroups of 4.
+#[cfg(feature = "gpu")]
+const COUNTING_PLAN: &str = r"
+    local shader = require('@jess/shader')
+    local device = jess.gpu.device()
+    local count = device:pipeline(shader.compute({
+      workgroupSize = { 4 },
+      pass = { counts = shader.storage(shader.uint, 'readWrite') },
+      compute = function(input)
+        local index = input.builtin.globalInvocationId.x
+        shader.write(input.pass.counts, index, input.pass.counts[index] + shader.uint(1))
+      end,
+    }))
+    local plan = device:plan({
+      name = 'counting',
+      buffers = { { name = 'counts', size = 1024, kept = true } },
+      passes = {
+        {
+          name = 'count',
+          kind = 'compute',
+          pipeline = count,
+          pass = { [0] = 'counts' },
+          storage = { { buffer = 'counts', load = true } },
+          workgroups = 1,
+        },
+      },
+    })
+    local function word(index)
+      return buffer.readu32(plan:read('counts'), index * 4)
+    end
+";
+
+/// A plan with no viewport computes, changes how many workgroups a pass runs at the next commit,
+/// and makes nothing after its first run.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_plan_without_a_viewport_changes_its_workgroups() {
+    let Some(runtime) = gpu_runtime("a_plan_without_a_viewport_changes_its_workgroups") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{COUNTING_PLAN}{}",
+            r"
+            assert(plan.viewport == nil)
+            assert(tostring(plan) == 'GpuPlan(counting, 1 of 1 passes)', tostring(plan))
+            assert(#plan:dump() > 0)
+            plan:run()
+            assert(word(0) == 1 and word(3) == 1 and word(4) == 0)
+
+            local made = device.made
+            plan:setWorkgroups('count', 3)
+            device:commit()
+            plan:run()
+            assert(word(0) == 2 and word(11) == 1 and word(12) == 0)
+            plan:setWorkgroups('count', { 2, 1, 1 })
+            device:commit()
+            plan:run()
+            assert(word(0) == 3 and word(7) == 2 and word(8) == 1)
+            local now = device.made
+            assert(now.buffers == made.buffers and now.bindGroups == made.bindGroups and now.pipelines == made.pipelines)
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// A plan with no viewport copies what its compute pass wrote.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_plan_without_a_viewport_copies() {
+    let Some(runtime) = gpu_runtime("a_plan_without_a_viewport_copies") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{COUNTING_PLAN}{}",
+            r"
+            local copying = device:plan({
+              buffers = { { name = 'counts', size = 64, kept = true }, { name = 'copied', size = 32, kept = true } },
+              passes = {
+                {
+                  name = 'count',
+                  kind = 'compute',
+                  pipeline = count,
+                  pass = { [0] = 'counts' },
+                  storage = { { buffer = 'counts', load = true } },
+                  workgroups = 3,
+                },
+                { name = 'copy', kind = 'copy', from = { buffer = 'counts', offset = 32 }, to = 'copied', size = 32 },
+              },
+            })
+            assert(copying.viewport == nil)
+            copying:run()
+            copying:run()
+            local copied = copying:read('copied')
+            for index = 0, 7 do
+              assert(buffer.readu32(copied, index * 4) == (if index < 4 then 2 else 0))
+            end
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// What a plan with no viewport, and `setWorkgroups`, refuse.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_plan_without_a_viewport_refuses_what_needs_one() {
+    let Some(runtime) = gpu_runtime("a_plan_without_a_viewport_refuses_what_needs_one") else {
+        return;
+    };
+    for (script, expected) in [
+        (
+            "plan:setWorkgroups('count', 0)",
+            "pass count is invalid: a dispatch of 0×1×1 workgroups is invalid",
+        ),
+        (
+            "plan:setWorkgroups('count', device.limits.workgroups + 1)",
+            "pass count is invalid: a dispatch of ",
+        ),
+        (
+            "plan:setWorkgroups('count', 1.5)",
+            "GpuPlan:setWorkgroups: workgroups is a whole number",
+        ),
+        ("plan:setWorkgroups('other', 1)", "the plan has no pass called other"),
+        (
+            "plan:setWorkgroups(1, 1)",
+            "GpuPlan:setWorkgroups takes a compute pass's name, not 1",
+        ),
+        (
+            "plan:resized(8, 8)",
+            "the plan has no viewport, so nothing in it is sized by one",
+        ),
+        (
+            "device:plan({ targets = { { name = 'color', format = 'rgba8Unorm' } }, passes = {} })",
+            "color is sized by the viewport, and the plan has none",
+        ),
+        (
+            "device:plan({ buffers = { { name = 'pixels', image = 'rgba8Unorm' } }, passes = {} })",
+            "pixels is sized by the viewport, and the plan has none",
+        ),
+    ] {
+        let error = runtime.exec(&format!("{COUNTING_PLAN}{script}")).unwrap_err().to_string();
+        assert!(error.contains(expected), "{script}: {error}");
+    }
+}
+
+/// A pipeline that writes each word of `source` plus one to `target`, as far as `source` goes, and
+/// how many words it found there to the last word of `target`; and a buffer of 4096 words, each
+/// holding its own index.
+#[cfg(feature = "gpu")]
+const BINDING_RANGES: &str = r"
+    local shader = require('@jess/shader')
+    local device = jess.gpu.device()
+    local function copying(access)
+      return device:pipeline(shader.compute({
+        workgroupSize = { 1 },
+        pass = {
+          source = shader.storage(shader.uint, access),
+          target = shader.storage(shader.uint, 'readWrite'),
+        },
+        compute = function(input)
+          local index = input.builtin.globalInvocationId.x
+          local source, target = input.pass.source, input.pass.target
+          shader.when(shader.less(index, shader.arrayLength(source)), function()
+            shader.write(target, index, source[index] + shader.uint(1))
+          end)
+          shader.write(target, shader.arrayLength(target) - shader.uint(1), shader.arrayLength(source))
+        end,
+      }))
+    end
+    local adding = copying('read')
+    local inPlace = copying('readWrite')
+    local alignment = device.limits.storageOffsetAlignment
+    local words = buffer.create(16384)
+    for index = 0, 4095 do
+      buffer.writeu32(words, index * 4, index)
+    end
+    local source = device:buffer(16384, 'storage')
+    local target = device:buffer(16384, 'storage')
+    source:write(0, words)
+    device:commit()
+    local function word(of, index)
+      return buffer.readu32(of:read(index * 4, 4), 0)
+    end
+";
+
+/// A pass reads one range of a buffer and writes another's, at the first, a middle, and the last
+/// aligned offset, seeing only the ranges.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_dispatch_binds_ranges_of_buffers() {
+    let Some(runtime) = gpu_runtime("a_dispatch_binds_ranges_of_buffers") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{BINDING_RANGES}{}",
+            r"
+            local last = 16384 - alignment
+            for _, offset in { 0, alignment * 3, last } do
+              for _, into in { 0, alignment * 5, last } do
+                target:write(0, buffer.create(16384))
+                device:commit()
+                local group = adding:bind('pass', {
+                  [0] = { buffer = source, offset = offset, size = 12 },
+                  [1] = { buffer = target, offset = into, size = 20 },
+                })
+                device:dispatch({ pipeline = adding, pass = group, workgroups = 16 })
+                for index = 0, 2 do
+                  assert(word(target, into // 4 + index) == offset // 4 + index + 1)
+                end
+                assert(word(target, into // 4 + 3) == 0)
+                assert(word(target, into // 4 + 4) == 3, 'arrayLength is the range it is bound to')
+              end
+            end
+
+            -- Without a size, a range goes to the end of the buffer.
+            local rest = adding:bind('pass', { [0] = { buffer = source, offset = last }, [1] = target })
+            device:dispatch({ pipeline = adding, pass = rest, workgroups = 1 })
+            assert(word(target, 4095) == alignment // 4)
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// A range is refused by the number that is wrong with it.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_range_is_refused_by_what_is_wrong_with_it() {
+    let Some(runtime) = gpu_runtime("a_range_is_refused_by_what_is_wrong_with_it") else {
+        return;
+    };
+    for (range, expected) in [
+        ("{ buffer = source, offset = 4 }", "storageOffsetAlignment, not at 4"),
+        (
+            "{ buffer = source, size = 6 }",
+            "a range of whole 4-byte elements, not of 6 bytes",
+        ),
+        (
+            "{ buffer = source, size = 16388 }",
+            "a range inside the buffer's 16384 bytes, not bytes 0 to 16388",
+        ),
+        ("{ buffer = source, offset = 16384 }", "not bytes 16384 to 16384"),
+        ("{ buffer = source, size = 0 }", "not bytes 0 to 0"),
+        ("{ buffer = source, offset = 1.5 }", "a range's offset is a whole number"),
+        ("{ buffer = 'source' }", "buffer is a GpuBuffer, not"),
+        ("{ buffer = source, stride = 4 }", "stride"),
+        (
+            "{ buffer = device:buffer(64, {}) }",
+            "a storage buffer, not a copies only buffer",
+        ),
+    ] {
+        let script = format!("{BINDING_RANGES}adding:bind('pass', {{ [0] = {range}, [1] = target }})");
+        let error = runtime.exec(&script).unwrap_err().to_string();
+        assert!(error.contains(expected), "{range}: {error}");
+    }
+}
+
+/// One dispatch reads a buffer or writes it. Written ranges may share one buffer if they're apart,
+/// and read ones may overlap.
+#[cfg(feature = "gpu")]
+#[test]
+fn ranges_of_one_buffer_are_read_or_written_apart() {
+    let Some(runtime) = gpu_runtime("ranges_of_one_buffer_are_read_or_written_apart") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{BINDING_RANGES}{}",
+            r"
+            -- Two written ranges apart, in one arena.
+            local group = inPlace:bind('pass', {
+              [0] = { buffer = source, offset = 0, size = 16 },
+              [1] = { buffer = source, offset = alignment * 2, size = 32 },
+            })
+            device:dispatch({ pipeline = inPlace, pass = group, workgroups = 4 })
+            assert(word(source, alignment // 2) == 1 and word(source, alignment // 2 + 3) == 4)
+
+            -- Two reads of one buffer, overlapping.
+            local both = device:pipeline(shader.compute({
+              workgroupSize = { 1 },
+              pass = {
+                first = shader.storage(shader.uint),
+                second = shader.storage(shader.uint),
+                total = shader.storage(shader.uint, 'readWrite'),
+              },
+              compute = function(input)
+                local pass = input.pass
+                shader.write(pass.total, shader.uint(0), pass.first[shader.uint(1)] + pass.second[shader.uint(1)])
+              end,
+            }))
+            source:write(0, words)
+            device:commit()
+            local reading = both:bind('pass', {
+              [0] = { buffer = source, size = 1024 },
+              [1] = { buffer = source, size = 512 },
+              [2] = target,
+            })
+            device:dispatch({ pipeline = both, pass = reading, workgroups = 1 })
+            assert(word(target, 0) == 2)
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    for (pipeline, second, expected) in [
+        (
+            "adding",
+            "offset = alignment * 2",
+            "storage buffer \"source\" reads the buffer storage buffer \"target\" writes",
+        ),
+        (
+            "inPlace",
+            "offset = 0",
+            "write one buffer and overlap: bytes 0 to 16 and 0 to 32",
+        ),
+    ] {
+        let script = format!(
+            "{BINDING_RANGES}local group = {pipeline}:bind('pass', {{
+               [0] = {{ buffer = source, size = 16 }}, [1] = {{ buffer = source, {second}, size = 32 }} }})
+             device:dispatch({{ pipeline = {pipeline}, pass = group, workgroups = 1 }})"
+        );
+        let error = runtime.exec(&script).unwrap_err().to_string();
+        assert!(error.contains(expected), "{pipeline}: {error}");
+    }
+}
+
+/// A plan binds ranges of its own buffers and of a script's, and orders passes by whole buffers.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_plan_binds_ranges_of_buffers() {
+    let Some(runtime) = gpu_runtime("a_plan_binds_ranges_of_buffers") else {
+        return;
+    };
+    runtime
+        .exec(&format!(
+            "{BINDING_RANGES}{}",
+            r"
+            local function step(name, from, to)
+              return {
+                name = name,
+                kind = 'compute',
+                pipeline = inPlace,
+                pass = {
+                  [0] = { buffer = 'arena', offset = from, size = 16 },
+                  [1] = { buffer = 'arena', offset = to, size = 32 },
+                },
+                storage = { { buffer = 'arena', load = true } },
+                workgroups = 4,
+              }
+            end
+            local plan = device:plan({
+              name = 'arena',
+              buffers = { { name = 'arena', size = 16384, imported = true } },
+              passes = { step('one', 0, alignment), step('two', alignment, alignment * 2) },
+            })
+            plan:run({ arena = source })
+            assert(plan.order[1] == 'one' and plan.order[2] == 'two')
+            assert(word(source, alignment // 2) == 2 and word(source, alignment // 2 + 3) == 5)
+
+            local mixed = device:plan({
+              name = 'mixed',
+              buffers = { { name = 'kept', size = 1024, kept = true } },
+              passes = {
+                {
+                  name = 'read',
+                  kind = 'compute',
+                  pipeline = adding,
+                  pass = {
+                    [0] = { buffer = source, offset = 1024, size = 16 },
+                    [1] = { buffer = 'kept', offset = alignment, size = 32 },
+                  },
+                  storage = { { buffer = 'kept', load = true } },
+                  workgroups = 4,
+                },
+              },
+            })
+            mixed:run()
+            assert(buffer.readu32(mixed:read('kept'), alignment) == 257)
+            "
+        ))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let script = format!(
+        "{BINDING_RANGES}device:plan({{ buffers = {{ {{ name = 'kept', size = 1024, kept = true }} }}, passes = {{ {{
+           name = 'read', kind = 'compute', pipeline = adding, storage = {{ 'kept' }},
+           pass = {{ [0] = source, [1] = {{ buffer = 'kept', offset = 4 }} }} }} }} }})"
+    );
+    let error = runtime.exec(&script).unwrap_err().to_string();
+    assert!(
+        error.contains("pass read is invalid") && error.contains("not at 4"),
+        "{error}"
+    );
+}
+
+/// A file of `chunks` loading chunks and 12 bytes more, each word holding its own index, in a
+/// directory of its own; a runtime that may read it; and locals that name it and the sizes.
+#[cfg(feature = "gpu")]
+fn loading(test: &str, chunks: u64, capabilities: &[&str]) -> Option<(l3i::Runtime, tempfile::TempDir, String)> {
+    crate::gpu::gpu(test)?;
+    let directory = tempfile::tempdir().unwrap();
+    let words = u32::try_from(jess::gpu::LOAD_CHUNK * chunks / 4 + 3).unwrap();
+    let bytes: Vec<u8> = (0..words).flat_map(u32::to_le_bytes).collect();
+    std::fs::write(directory.path().join("weights"), bytes).unwrap();
+    let granted: Vec<String> = capabilities.iter().map(|name| (*name).to_owned()).collect();
+    let runtime = jess::lua::runtime_with_capabilities(jess::lua::Options::default(), &granted).unwrap();
+    let path = directory.path().join("weights").display().to_string();
+    let locals = format!(
+        "local path, chunk, staging = {path:?}, {}, {} ",
+        jess::gpu::LOAD_CHUNK,
+        jess::gpu::LOAD_STAGING
+    );
+    Some((runtime, directory, locals))
+}
+
+/// A file's bytes land in a buffer, read back at the start, across a chunk's end, and at the end,
+/// through staging no larger than the device says it holds.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_file_loads_into_a_buffer() {
+    let Some((runtime, _directory, locals)) = loading("a_file_loads_into_a_buffer", 5, &["gpu.device", "filesystem.read"])
+    else {
+        return;
+    };
+    runtime
+        .exec(
+            &(locals
+                + r"
+            local device = jess.gpu.device()
+            local size = chunk * 5 + 12
+            local target = device:buffer(size + 8, 'storage')
+            local before = device.memory.buffers
+            local load = target:writeFile(4, path)
+            assert(load.size == size)
+            local most = 0
+            while not load:poll() do
+              most = math.max(most, device.memory.buffers - before)
+            end
+            assert(most <= chunk * staging, tostring(most))
+            assert(load.loaded == size and tostring(load) == `GpuLoad({size} of {size} bytes)`, tostring(load))
+            local function word(index)
+              return buffer.readu32(target:read(4 + index * 4, 4), 0)
+            end
+            for _, index in { 0, chunk // 4 - 1, chunk // 4, chunk // 2, chunk + 3, size // 4 - 1 } do
+              assert(word(index) == index, tostring(index))
+            end
+            assert(buffer.readu32(target:read(0, 4), 0) == 0 and buffer.readu32(target:read(size + 4, 4), 0) == 0)
+
+            -- Part of the file, and a load that is asked for after another.
+            local first = target:writeFile(0, path, chunk - 8, 16)
+            local second = target:writeFile(8, path, 4, 4)
+            second:wait()
+            first:wait()
+            assert(word(-1) == chunk // 4 - 2 and word(0) == chunk // 4 - 1 and word(1) == 1 and word(2) == chunk // 4 + 1)
+            assert(target:writeFile(0, path, 0, 0):wait() == nil)
+            "),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// A load is refused before it starts by what is wrong with it, and without `filesystem.read`.
+#[cfg(feature = "gpu")]
+#[test]
+fn a_load_is_refused_by_what_is_wrong_with_it() {
+    let Some((runtime, _directory, locals)) = loading(
+        "a_load_is_refused_by_what_is_wrong_with_it",
+        0,
+        &["gpu.device", "filesystem.read"],
+    ) else {
+        return;
+    };
+    let target = "local target = jess.gpu.device():buffer(64, 'storage') ";
+    let setup = locals + target;
+    for (script, expected) in [
+        (
+            "target:writeFile(0, path, 0, 16)",
+            "16 bytes at 0 run past the end of a file of 12 bytes",
+        ),
+        (
+            "target:writeFile(0, path, 8, 8)",
+            "8 bytes at 8 run past the end of a file of 12 bytes",
+        ),
+        ("target:writeFile(2, path)", "12 bytes at 2 are invalid in a buffer of 64"),
+        (
+            "target:writeFile(0, path, 0, 6)",
+            "6 bytes at 0 are invalid in a buffer of 64",
+        ),
+        ("target:writeFile(60, path)", "12 bytes at 60 are invalid in a buffer of 64"),
+        ("target:writeFile(0, path .. 'none')", "weightsnone: "),
+        ("target:writeFile(0, '.')", "GpuBuffer:writeFile: .: "),
+        ("target:writeFile(0, 5)", "the path is a string, not 5"),
+        (
+            "target:writeFile(0, path, -4)",
+            "the file offset is a whole number of bytes, not -4",
+        ),
+    ] {
+        let error = runtime.exec(&format!("{setup}{script}")).unwrap_err().to_string();
+        assert!(error.contains(expected), "{script}: {error}");
+    }
+
+    let (denied, _directory, locals) = loading("a_load_is_refused_by_what_is_wrong_with_it", 0, &["gpu.device"]).unwrap();
+    let load = denied
+        .exec(&format!("{locals}{target}target:writeFile(0, path)"))
+        .unwrap_err()
+        .to_string();
+    let read = denied
+        .exec(&format!("{locals}require('@dream/fs').readFile(path)"))
+        .unwrap_err()
+        .to_string();
+    for (message, function) in [(&load, "GpuBuffer:writeFile"), (&read, "dream.fs.readFile")] {
+        assert!(message.contains(function) && message.contains("filesystem.read"), "{message}");
+    }
+    let after = |message: &str, name: &str| message.split(name).nth(1).unwrap().lines().next().unwrap().to_owned();
+    assert_eq!(after(&load, "GpuBuffer:writeFile"), after(&read, "dream.fs.readFile"));
 }

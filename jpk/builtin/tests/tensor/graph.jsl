@@ -1,0 +1,705 @@
+--!strict
+-- @jess/tensor's graphs on a GPU: a small transformer with pseudo-random weights, held to its
+-- reference at every position it decodes. Run by jess's own tests (tests/lua/tensor.rs).
+--
+-- The reference carries, beside every number, how far the GPU's may be from it: each operation adds
+-- its own bound (gpu.jsl says where those come from) to what its inputs' errors become.
+local oracle = require '../../src/tensor/oracle'
+local tensor = require '@jess/tensor'
+local test = require '@jess/test'
+local expect = test.expect
+local suite = test.new()
+-- A report comes at the end, so a case that never ends is known by the last number said, and a
+-- slow one by the seconds since the suite began.
+local case, began = 0, os.clock()
+suite.beforeEach(function()
+  case += 1
+  print(`case {case} at {string.format('%.1f', os.clock() - began)}s`)
+end)
+
+
+local Unit = 2 ^ -23
+local Vocabulary, Width, Hidden = 96, 32, 64
+local Heads, Sharing, Dimensions = 4, 2, 8
+-- A run past 64 positions, more than one workgroup of a cache.
+local Layers, Capacity, Positions = 2, 90, 40
+local Base, Epsilon = 10000, 1e-5
+
+-- What a layer adds is small beside what it is added to, so an error doesn't grow at every layer.
+local Gentle, Large = 1 / 64, 8
+
+-- A bound for the worst rounding there could be grows with every operation, past what a small
+-- mistake would do; roundings really cancel, so a logit is held to this too.
+local Nearest = 2 ^ -13
+
+--- A row of numbers and how far off each may be.
+type Row = { values: { number }, errors: { number } }
+
+type Matrix = { format: string, bytes: buffer, rows: number, columns: number, tensor: tensor.Tensor }
+
+type Vector = { values: { number }, tensor: tensor.Tensor }
+
+type Layer = {
+  attentionNorm: Vector,
+  query: Matrix,
+  key: Matrix,
+  value: Matrix,
+  output: Matrix,
+  hiddenNorm: Vector,
+  gate: Matrix,
+  up: Matrix,
+  down: Matrix,
+  turned: boolean,
+}
+
+type Network = { embedding: Matrix, layers: { Layer }, norm: Vector }
+
+local device = jess.gpu.device()
+local engine = tensor.engine(device)
+
+local function matrix(format: string, rows: number, columns: number, scale: number): Matrix
+  local size = oracle.bytes(format, rows * columns)
+  local bytes = buffer.create(math.ceil(size / 16) * 16)
+  if format == 'f32' then
+    for index = 0, rows * columns - 1 do
+      buffer.writef32(bytes, index * 4, (math.random() - 0.5) / math.sqrt(columns) * 3 * scale)
+    end
+  else
+    for index = 0, size - 1 do
+      buffer.writeu8(bytes, index, math.random(0, 255))
+    end
+
+    -- A q4_0 block's scale: from 2^-6 to 2^-5, or that much smaller or larger.
+    local exponent = 9 + math.log(scale, 2)
+    for base = 0, size - 1, 18 do
+      buffer.writeu16(bytes, base, exponent * 1024 + math.random(0, 1023))
+    end
+  end
+
+  local held = device:buffer(buffer.len(bytes), 'storage')
+  held:write(0, bytes)
+  return {
+    format = format,
+    bytes = bytes,
+    rows = rows,
+    columns = columns,
+    tensor = tensor.view(held, 0, format, { rows, columns }),
+  }
+end
+
+local function vector(count: number): Vector
+  local bytes = buffer.create(count * 4)
+  local values = table.create(count, 0)
+  for index = 1, count do
+    buffer.writef32(bytes, (index - 1) * 4, 0.5 + math.random())
+    values[index] = buffer.readf32(bytes, (index - 1) * 4)
+  end
+
+  local held = device:buffer(count * 4, 'storage')
+  held:write(0, bytes)
+  return { values = values, tensor = tensor.view(held, 0, 'f32', { count }) }
+end
+
+local function network(format: string): Network
+  local layers: { Layer } = {}
+  local shared = Width // Sharing
+  for index = 1, Layers do
+    layers[index] = {
+      attentionNorm = vector(Width),
+      query = matrix(format, Width, Width, 1),
+      key = matrix(format, shared, Width, 1),
+      value = matrix(format, shared, Width, 1),
+      output = matrix(format, Width, Width, Gentle),
+      hiddenNorm = vector(Width),
+      gate = matrix(format, Hidden, Width, 1),
+      up = matrix(format, Hidden, Width, 1),
+      down = matrix(format, Width, Hidden, Gentle),
+      turned = index % 2 == 1,
+    }
+  end
+
+  local embedding = matrix(format, Vocabulary, Width, Large)
+  return { embedding = embedding, layers = layers, norm = vector(Width) }
+end
+
+local function graphOf(given: Network, options: tensor.GraphOptions): tensor.Graph
+  local graph = engine:graph(options)
+  local state = graph:lookup('embedding', given.embedding.tensor)
+  for index, layer in given.layers do
+    local function name(part: string): string return `layer{index} {part}` end
+
+    local normal = graph:norm(name 'attention norm', state, layer.attentionNorm.tensor, Epsilon)
+    local query = graph:multiply(name 'query', normal, layer.query.tensor)
+    local key = graph:multiply(name 'key', normal, layer.key.tensor)
+    local value = graph:multiply(name 'value', normal, layer.value.tensor)
+    local seen = graph:attention(name 'attention', query, key, value, {
+      heads = Heads,
+      sharing = Sharing,
+      dimensions = Dimensions,
+      base = if layer.turned then Base else nil,
+    })
+
+    -- The first layer adds its residuals as it multiplies, the second in passes of their own.
+    local fused = index == 1
+    if fused then
+      state = graph:multiply(name 'output', seen, layer.output.tensor, state)
+    else
+      local told = graph:multiply(name 'output', seen, layer.output.tensor)
+      state = graph:chain(name 'attention sum', { state, told }, { { 'add', 2 } })
+    end
+
+    local inner = graph:norm(name 'hidden norm', state, layer.hiddenNorm.tensor, Epsilon)
+    local gate = graph:multiply(name 'gate', inner, layer.gate.tensor)
+    local up = graph:multiply(name 'up', inner, layer.up.tensor)
+    local hidden = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
+    if fused then
+      state = graph:multiply(name 'down', hidden, layer.down.tensor, state)
+    else
+      local down = graph:multiply(name 'down', hidden, layer.down.tensor)
+      state = graph:chain(name 'hidden sum', { state, down }, { { 'add', 2 } })
+    end
+  end
+
+  local last = graph:last('last', state)
+  local final = graph:norm('norm', last, given.norm.tensor, Epsilon)
+  local logits = graph:multiply('logits', final, given.embedding.tensor)
+  local best = graph:top('best', logits, 4)
+  graph:keep(logits)
+  graph:keep(best)
+  return graph
+end
+
+local function words(values: { number }): buffer
+  local bytes = buffer.create(#values * 4)
+  for index, value in values do
+    buffer.writef32(bytes, (index - 1) * 4, value)
+  end
+
+  return bytes
+end
+
+local function multiply(by: Matrix, input: Row): Row
+  local values, sizes = oracle.multiply(by.format, by.bytes, 0, by.rows, by.columns, input.values)
+  local errors = table.create(by.rows, 0)
+  for row = 1, by.rows do
+    local carried = 0
+    for column = 1, by.columns do
+      local _, size = oracle.element(by.format, by.bytes, 0, (row - 1) * by.columns + column - 1)
+      carried += size * input.errors[column]
+    end
+
+    errors[row] = carried + (by.columns + 8) * Unit * (sizes[row] + carried)
+  end
+
+  return { values = values, errors = errors }
+end
+
+local function add(left: Row, right: Row): Row
+  local values, errors: { number } = {}, {}
+  for index, value in left.values do
+    values[index] = value + right.values[index]
+    local carried = left.errors[index] + right.errors[index]
+    errors[index] = carried + Unit * (math.abs(values[index]) + carried)
+  end
+
+  return { values = values, errors = errors }
+end
+
+--- Root mean square normalization. A row's root moves by no more than its error's own root does.
+local function norm(input: Row, weight: Vector): Row
+  local values = oracle.rmsNorm(input.values, Width, Epsilon, weight.values)
+  local squares, offSquares = 0, 0
+  for index, value in input.values do
+    squares += value * value
+    offSquares += input.errors[index] ^ 2
+  end
+
+  local root = math.sqrt(squares / Width + Epsilon)
+  local moved = math.sqrt(offSquares / Width)
+  local least = root - moved
+  local errors: { number } = {}
+  for index, value in input.values do
+    local carried = (input.errors[index] + math.abs(value) * moved / root) / least
+    local size = math.abs(value) / root + carried
+    errors[index] = weight.values[index] * (carried + (Width + 16) * Unit * size)
+  end
+
+  return { values = values, errors = errors }
+end
+
+--- `silu(gate) * up`: silu's slope is never past 1.1.
+local function gated(gate: Row, up: Row): Row
+  local values, errors: { number } = {}, {}
+  for index, value in gate.values do
+    local steps: { { string | number } } = { { 'silu' } }
+    local rose = oracle.chain(steps, { value })
+    local roseError = 1.1 * gate.errors[index] + 4 * Unit * (1 + math.abs(value)) ^ 2
+    values[index] = rose * up.values[index]
+    errors[index] = roseError * (math.abs(up.values[index]) + up.errors[index])
+      + math.abs(rose) * up.errors[index]
+      + 2 * Unit * math.abs(values[index])
+  end
+
+  return { values = values, errors = errors }
+end
+
+local function part(row: Row, first: number, count: number): Row
+  return {
+    values = table.move(row.values, first + 1, first + count, 1, {}),
+    errors = table.move(row.errors, first + 1, first + count, 1, {}),
+  }
+end
+
+local function turned(row: Row, position: number): Row
+  local values = oracle.rotate(row.values, position, Base, false)
+  local errors: { number } = {}
+  for index in values do
+    local left = index - (index - 1) % 2
+    local off = math.sqrt(row.errors[left] ^ 2 + row.errors[left + 1] ^ 2)
+    local size = math.abs(row.values[left]) + math.abs(row.values[left + 1])
+    errors[index] = off + 8 * Unit * (size + off)
+  end
+
+  return { values = values, errors = errors }
+end
+
+local function attend(query: Row, keys: { Row }, answers: { Row }): Row
+  local scale, worst = 1 / math.sqrt(Dimensions), 0
+  for _, key in keys do
+    local size, carried = 0, 0
+    for index, value in query.values do
+      size += math.abs(value * key.values[index])
+      carried += math.abs(value) * key.errors[index]
+        + query.errors[index] * (math.abs(key.values[index]) + key.errors[index])
+    end
+
+    worst = math.max(worst, scale * (carried + (Dimensions + 8) * Unit * (size + carried)))
+  end
+
+  local known, told: { { number } } = {}, {}
+  for index, key in keys do
+    known[index], told[index] = key.values, answers[index].values
+  end
+
+  local values = oracle.attend(query.values, known, told)
+  -- A probability moves by no more than twice its score's error as a power of e; an exponential of
+  -- a score is off by a few spacings for each of its size, which is under 64.
+  local spread = math.exp(2 * worst) - 1 + (#keys + 2 * 64 + 32) * Unit
+  local errors: { number } = {}
+  for index in values do
+    local largest, off = 0, 0
+    for _, answer in answers do
+      largest = math.max(largest, math.abs(answer.values[index]))
+      off = math.max(off, answer.errors[index])
+    end
+
+    errors[index] = off * (1 + spread) + largest * (spread + (#keys + 8) * Unit)
+  end
+
+  return { values = values, errors = errors }
+end
+
+type Cache = { keys: { { Row } }, answers: { { Row } } }
+
+--- The logits after `index`, the position after those `caches` hold.
+local function reference(given: Network, caches: { Cache }, index: number): Row
+  local state = part(
+    {
+      values = oracle.lookup(given.embedding.format, given.embedding.bytes, 0, Width, { index }),
+      errors = table.create(Width, 0),
+    },
+    0,
+    Width
+  )
+
+  for column, value in state.values do
+    state.errors[column] = 4 * Unit * math.abs(value)
+  end
+
+  local shared = Heads // Sharing
+  for number, layer in given.layers do
+    local cache = caches[number]
+    local position = #cache.keys
+    local normal = norm(state, layer.attentionNorm)
+    local query, key = multiply(layer.query, normal), multiply(layer.key, normal)
+    local value = multiply(layer.value, normal)
+    local keyRows, answerRows: { Row } = {}, {}
+    for head = 0, shared - 1 do
+      local row = part(key, head * Dimensions, Dimensions)
+      keyRows[head + 1] = if layer.turned then turned(row, position) else row
+      answerRows[head + 1] = part(value, head * Dimensions, Dimensions)
+    end
+
+    table.insert(cache.keys, keyRows)
+    table.insert(cache.answers, answerRows)
+    local seen: Row = { values = {}, errors = {} }
+    for head = 0, Heads - 1 do
+      local row = part(query, head * Dimensions, Dimensions)
+      local known, told: { Row } = {}, {}
+      for past in cache.keys do
+        known[past] = cache.keys[past][head // Sharing + 1]
+        told[past] = cache.answers[past][head // Sharing + 1]
+      end
+
+      local answer = attend(if layer.turned then turned(row, position) else row, known, told)
+      table.move(answer.values, 1, Dimensions, head * Dimensions + 1, seen.values)
+      table.move(answer.errors, 1, Dimensions, head * Dimensions + 1, seen.errors)
+    end
+
+    state = add(state, multiply(layer.output, seen))
+    local inner = norm(state, layer.hiddenNorm)
+    local hidden = gated(multiply(layer.gate, inner), multiply(layer.up, inner))
+    state = add(state, multiply(layer.down, hidden))
+  end
+
+  return multiply(given.embedding, norm(state, given.norm))
+end
+
+local function caches(): { Cache }
+  local made: { Cache } = {}
+  for index = 1, Layers do
+    made[index] = { keys = {}, answers = {} }
+  end
+
+  return made
+end
+
+suite.describe('@jess/tensor graphs on a GPU', function()
+  math.randomseed(8301)
+
+  for _, format in { 'f32', 'q4_0' } do
+    suite.it(`decodes a transformer with {format} weights, a prompt and then each position`, function()
+      local given = network(format)
+      local model = graphOf(given, { name = 'small', positions = Positions, capacity = Capacity }):compile()
+      local held = caches()
+      local position = 0
+      local made: unknown = nil
+      for _, count in { 1, Positions, Positions, 3, 1, 1, 1 } do
+        local indices: { number } = {}
+        local expected: Row?
+        for number = 1, count do
+          indices[number] = math.random(0, Vocabulary - 1)
+          expected = reference(given, held, indices[number])
+        end
+
+        model:run(indices, position)
+        position += count
+        local row = expected :: Row
+        local bytes = model:read 'logits'
+        for index, value in row.values do
+          local got = buffer.readf32(bytes, (index - 1) * 4)
+          local allowed = math.min(row.errors[index], Nearest)
+          if not (math.abs(got - value) <= allowed) then
+            error(`position {position}: logit {index} is {got}, not {value} within {allowed}`)
+          end
+        end
+
+        local best = model:read 'best'
+        local largest = oracle.top(row.values, 1)[1]
+        local chosen = buffer.readu32(best, 0)
+        local gap = row.values[largest + 1] - row.values[chosen + 1]
+        expect(gap <= row.errors[largest + 1] + row.errors[chosen + 1]).toBe(true)
+        -- A run of one position and a run of more are plans of their own, each with a first run.
+        if position <= 1 + Positions then
+          made = device.made
+        end
+
+        expect(device.made).toEqual(made)
+      end
+    end)
+  end
+
+  suite.it('gives the same cut into slices, each of them a run of its own', function()
+    local given = network 'q4_0'
+    local whole = graphOf(given, { positions = 4, capacity = 16 }):compile()
+    for _, slices in { 2, 5, 1000 } do
+      local cut = graphOf(given, { positions = 4, capacity = 16, slices = slices }):compile()
+      local position = 0
+      for _, indices in { { 5, 9, 3 }, { 7 }, { 1, 2, 3, 4 } } do
+        whole:run(indices, position)
+        local steps = 1
+        local done = cut:start(indices, position)
+        expect(done).toBe(false)
+        expect(function() cut:start(indices, position) end).toThrow('is in the middle of a run')
+        while not done do
+          done = cut:step()
+          steps += 1
+        end
+
+        expect(steps >= 2 and steps <= slices).toBe(true)
+        expect(buffer.tostring(cut:read 'logits')).toBe(buffer.tostring(whole:read 'logits'))
+        expect(function() cut:step() end).toThrow('isn\'t in the middle of a run')
+        position += #indices
+      end
+    end
+
+    expect(function() engine:graph { positions = 1, capacity = 1, slices = 0 } end).toThrow(
+      'is cut into 1 to 16384 slices, not 0'
+    )
+  end)
+
+  suite.it('cuts a run of one position as many times as it is told', function()
+    local given = network 'q4_0'
+    local whole = graphOf(given, { positions = 4, capacity = 16 }):compile()
+    for _, counts in { { 1, 3 }, { 2, 1 }, { 3, 5 } } do
+      local slices, stepSlices = counts[1], counts[2]
+      local options: tensor.GraphOptions =
+        { positions = 4, capacity = 16, slices = slices, stepSlices = stepSlices }
+      local cut = graphOf(given, options):compile()
+      local position = 0
+      for _, indices in { { 5, 9, 3 }, { 7 }, { 1, 2 }, { 4 } } do
+        whole:run(indices, position)
+        local steps = 1
+        local done = cut:start(indices, position)
+        while not done do
+          done = cut:step()
+          steps += 1
+        end
+
+        local most = if #indices == 1 then stepSlices else slices
+        expect(steps >= math.min(most, 2) and steps <= most).toBe(true)
+        expect(buffer.tostring(cut:read 'logits')).toBe(buffer.tostring(whole:read 'logits'))
+        position += #indices
+      end
+    end
+
+    expect(function() engine:graph { positions = 1, capacity = 1, stepSlices = 0 } end).toThrow(
+      'cuts a run of one position into 1 to 16384 slices, not 0'
+    )
+  end)
+
+  suite.it('names every kernel in its timings', function()
+    local model = graphOf(network 'f32', { positions = 2, capacity = 4, timed = true }):compile()
+    model:run({ 1, 2 }, 0)
+    expect(table.find(model.plans[1].order, 'layer1 query') ~= nil).toBe(true)
+    expect(table.find(model.plans[1].order, 'layer2 attention attend') ~= nil).toBe(true)
+    model:read 'best'
+    local timings = model.plans[1]:timings()
+    if timings then
+      for _, timing in timings do
+        expect(table.find(model.plans[1].order, timing.pass) ~= nil).toBe(true)
+      end
+    end
+  end)
+
+  suite.it('refuses a graph that does not fit together, naming the node', function()
+    local given = network 'f32'
+    local function graph(): tensor.Graph
+      return engine:graph { name = 'bad', positions = 2, capacity = 4 }
+    end
+
+    expect(function()
+      local made = graph()
+      made:multiply('gate', made:lookup('embedding', given.embedding.tensor), given.layers[1].down.tensor)
+    end).toThrow('bad\'s gate: a matrix of 32×64 can\'t multiply embedding, 32 a row')
+
+    expect(function()
+      local made = graph()
+      made:lookup('embedding', given.embedding.tensor)
+      made:lookup('embedding', given.embedding.tensor)
+    end).toThrow('bad\'s embedding: another node has its name')
+
+    -- The name a value's halves have on a device with matrices is refused on every device.
+    for _, names in { { 'embedding', 'embedding halves' }, { 'embedding halves', 'embedding' } } do
+      expect(function()
+        local made = graph()
+        made:lookup(names[1], given.embedding.tensor)
+        made:lookup(names[2], given.embedding.tensor)
+      end).toThrow(`bad's {names[2]}: a value's halves may have its name`)
+    end
+
+    expect(function()
+      local made = graph()
+      made:norm('norm', made:lookup('embedding', given.embedding.tensor), given.embedding.tensor, 1e-5)
+    end).toThrow('bad\'s norm: takes f32 weights of 32, not f32 of 96×32')
+
+    expect(function()
+      local made = graph()
+      local state = made:lookup('embedding', given.embedding.tensor)
+      made:attention('attention', state, state, state, { heads = 4, sharing = 2, dimensions = 8 })
+    end).toThrow('bad\'s attention: embedding is 32 a row')
+
+    expect(function()
+      local made = graph()
+      made:chain('sum', { made:lookup('embedding', given.embedding.tensor) }, { { 'add', 2 } })
+    end).toThrow('bad\'s sum: its add takes input 2, and there are 1')
+
+    expect(function()
+      local made, other = graph(), graph()
+      made:last('last', other:lookup('embedding', given.embedding.tensor))
+    end).toThrow('bad\'s last: embedding isn\'t a value of this graph')
+
+    expect(function()
+      local made = graph()
+      made:top('best', made:lookup('embedding', given.embedding.tensor), 1)
+    end).toThrow('bad\'s best: takes one row')
+  end)
+
+  suite.it('refuses a graph larger than it may be, when it is built', function()
+    local given = network 'f32'
+    local function limited(limits: { nodes: number?, passes: number?, bytes: number? })
+      graphOf(given, { name = 'huge', positions = 2, capacity = 4, limits = limits })
+    end
+
+    expect(function() limited { nodes = 3 } end).toThrow('the graph has more than 3 nodes')
+    expect(function() limited { passes = 5 } end).toThrow('the graph has more than 5 passes')
+    expect(function() limited { bytes = 1000 } end).toThrow('the graph takes more than 1000 bytes')
+    expect(function() engine:graph { positions = 8, capacity = 4 } end).toThrow('not 8 of 4')
+  end)
+
+  suite.it('counts what a run holds at once, not all it makes', function()
+    -- Values of 40 positions of 32 floats, 5120 bytes each: a run holds one, the next, and the
+    -- kept last at once, though it makes 17.
+    local given = network 'f32'
+    local function chain(bytes: number): tensor.Graph
+      local made = engine:graph { name = 'chain', positions = Positions, capacity = Capacity, limits = { bytes = bytes } }
+      local state = made:lookup('embedding', given.embedding.tensor)
+      for index = 1, 16 do
+        state = made:multiply(`step{index}`, state, given.layers[1].query.tensor)
+      end
+
+      made:keep(state)
+      return made
+    end
+
+    chain(4 * 5120):compile()
+    expect(function() chain(3 * 5120 - 1):compile() end).toThrow('the graph takes more than 15359 bytes')
+  end)
+
+  suite.it('refuses positions past what it has room for', function()
+    local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
+    expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')
+    expect(function() model:run({ 1, 2, 3 }, 0) end).toThrow('not 3 from 0')
+    expect(function() model:run({ 1, 2 }, 3) end).toThrow('not 2 from 3')
+  end)
+
+  suite.it('gives no more candidates than it was asked for', function()
+    -- Every score is below 0, so the zeros of an entry nothing wrote would be the best of all.
+    local embedding = matrix('f32', 1, 4, 1)
+    for index = 0, 3 do
+      embedding.tensor.buffer:write(embedding.tensor.offset + index * 4, words { if index == 2 then -1 else -5 })
+    end
+
+    local graph = engine:graph { positions = 1, capacity = 1 }
+    graph:keep(graph:top('best', graph:last('last', graph:lookup('rows', embedding.tensor)), 1))
+    local model = graph:compile()
+    model:run({ 0 }, 0)
+    local best = model:read 'best'
+    expect(buffer.readu32(best, 0)).toBe(2)
+    for at = 8, buffer.len(best) - 8, 8 do
+      expect(buffer.readu32(best, at)).toBe(0xffffffff)
+    end
+  end)
+
+  suite.it('runs every position after a run that found no room for its changes', function()
+    local embedding = matrix('f32', 8, 4, 1)
+    for index = 0, 7 do
+      local value = index + 1
+      embedding.tensor.buffer:write(embedding.tensor.offset + index * 16, words { value, value, value, value })
+    end
+
+    local graph = engine:graph { positions = 4, capacity = 4 }
+    graph:keep(graph:lookup('rows', embedding.tensor))
+    local model = graph:compile()
+    model:run({ 0, 1 }, 0)
+    device:commit()
+    -- Room for the run's four buffers, and not for its workgroups. What fills it makes nothing on
+    -- the GPU: tens of thousands of writes leave a driver of some machines stuck.
+    local filler = engine:graph { positions = 1, capacity = 1 }
+    filler:keep(filler:lookup('rows', embedding.tensor))
+    local plan = filler:compile().plans[1]
+    while device.room.changes > 4 do
+      plan:setWorkgroups(plan.order[1], 1)
+    end
+
+    expect(function() model:run({ 4, 5, 6, 7 }, 0) end).toThrow('no room for another change')
+    device:commit()
+    model:run({ 4, 5, 6, 7 }, 0)
+    local rows = model:read 'rows'
+    local found: { number } = {}
+    for position = 0, 3 do
+      found[position + 1] = buffer.readf32(rows, position * 16)
+    end
+
+    expect(found).toEqual { 5, 6, 7, 8 }
+  end)
+
+  suite.it('refuses an index that isn\'t a row, and leaves the model as it was', function()
+    local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
+    model:run({ 1 }, 0)
+    local before = buffer.tostring(model:read 'logits')
+    for _, index in { Vocabulary, 2 ^ 32 + 1, -1, 1.5, 0 / 0, math.huge } do
+      expect(function() model:run({ 1, index }, 0) end).toThrow('looks up whole numbers from 0 to 95')
+      expect(function() model:run({ index }, 0) end).toThrow('looks up whole numbers from 0 to 95')
+    end
+
+    model:run({ 1 }, 0)
+    expect(buffer.tostring(model:read 'logits')).toBe(before)
+    model:run({ Vocabulary - 1 }, 0)
+  end)
+
+  suite.it('refuses a list with a hole, or what isn\'t a list', function()
+    local model = graphOf(network 'f32', { name = 'small', positions = 3, capacity = 4 }):compile()
+    model:run({ 7, 6, 5 }, 0)
+    local hole: { number? } = { 1, 2, 3 }
+    hole[2] = nil
+    if #hole == 3 then
+      expect(function() model:run((hole :: unknown) :: { number }, 0) end).toThrow('not nil')
+    end
+
+    local named = setmetatable({ 1, 2 }, {
+      __iter = function() return next, {} end,
+    })
+    model:run({ 1, 2 }, 0)
+    local expected = buffer.tostring(model:read 'logits')
+    model:run({ 7, 6 }, 0)
+    model:run((named :: unknown) :: { number }, 0)
+    expect(buffer.tostring(model:read 'logits')).toBe(expected)
+    local key: { [number]: number } = { 1, 2 }
+    key[2.25] = 5
+    model:run({ 7, 6 }, 0)
+    model:run(key, 0)
+    expect(buffer.tostring(model:read 'logits')).toBe(expected)
+  end)
+
+  suite.it('compiles once', function()
+    local graph = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 })
+    graph:compile()
+    expect(function() graph:compile() end).toThrow('small is compiled already')
+  end)
+
+  suite.it('refuses what no kernel can do', function()
+    local given = network 'f32'
+    local graph = engine:graph { name = 'small', positions = 2, capacity = 4 }
+    local state = graph:lookup('embedding', given.embedding.tensor)
+    for number, epsilon in { 0, -1, 0 / 0, 1e-300, 2 } do
+      expect(function() graph:norm(`norm {number}`, state, given.norm.tensor, epsilon) end).toThrow('its epsilon is')
+    end
+
+    for number, base in { 0, -1, 0 / 0, 1e300 } do
+      expect(function()
+        graph:attention(`attention {number}`, state, state, state, {
+          heads = Heads,
+          dimensions = Dimensions,
+          base = base,
+        })
+      end).toThrow('its base is at least 1')
+    end
+
+    local whole = device:buffer(Vocabulary * Width * 4, 'storage')
+    expect(function()
+      graph:lookup('whole', tensor.view(whole, 0, 'u32', { Vocabulary, Width }))
+    end).toThrow('takes weights that are floats')
+    graph:lookup('seen keys', given.embedding.tensor)
+    expect(function()
+      graph:attention('seen', state, state, state, { heads = Heads, dimensions = Dimensions })
+    end).toThrow('another node has its name')
+    local final = graph:last('final', state)
+    expect(function() graph:multiply('mixed', state, given.layers[1].query.tensor, final) end)
+      .toThrow("final isn't a value of 32 a row for each row of")
+    expect(function() graph:top('best', final, 513) end).toThrow('at most 512')
+    expect(function() engine:graph { positions = 1, capacity = 4, slices = 2 ^ 40 } end).toThrow('slices')
+  end)
+end)
+
+return suite

@@ -1,13 +1,14 @@
 //! A shader program: its declarations, its expression arena, and what each stage outputs.
 
-use crate::shader::expression::{Expression, ExpressionId, SourceOrigin, VaryingId};
-use crate::shader::flow::{Local, LocalId, Stage, Statement};
+use crate::shader::expression::{Builtin, Expression, ExpressionId, Function, SourceOrigin, VaryingId};
+use crate::shader::flow::{Local, LocalId, LocalKind, MatrixMemory, Shared, SharedId, Stage, Statement};
 use crate::shader::interface::{
     Attribute, AttributeId, Frequency, Resource, ResourceId, StorageBuffer, StorageId, StructDecl, StructId, Uniform,
     UniformId,
 };
 use crate::shader::layout::ProgramLayout;
 use crate::shader::types::Type;
+use crate::shader::validate::COLUMN;
 
 /// A named, typed varying.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +46,7 @@ pub struct Program {
     pub(crate) varying_writes: Vec<(VaryingId, ExpressionId)>,
     pub(crate) fragment_outputs: Vec<ExpressionId>,
     pub(crate) locals: Vec<Local>,
+    pub(crate) shared: Vec<Shared>,
     /// Each stage's statements, by [`Stage`] order.
     pub(crate) bodies: [Vec<Statement>; Stage::ALL.len()],
     /// A compute program's workgroup size; `None` for a vertex and fragment program.
@@ -52,6 +54,72 @@ pub struct Program {
 }
 
 impl Program {
+    /// The function it calls that packs or unpacks halves, if it calls one, which not every device has.
+    pub(crate) fn packs_halves(&self) -> Option<Function> {
+        self.expressions.iter().find_map(|expression| match expression {
+            Expression::Call { function, .. } if matches!(function, Function::Pack2x16Float | Function::Unpack2x16Float) => {
+                Some(*function)
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether it works over subgroups together, which not every device can.
+    pub(crate) fn uses_subgroups(&self) -> bool {
+        self.expressions.iter().any(|expression| match expression {
+            Expression::Call { function, .. } => function.is_subgroup(),
+            Expression::Builtin(builtin) => matches!(
+                builtin,
+                Builtin::SubgroupSize | Builtin::SubgroupInvocationId | Builtin::SubgroupId | Builtin::NumSubgroups
+            ),
+            _ => false,
+        })
+    }
+
+    /// The bytes a workgroup of it shares, in all.
+    #[must_use]
+    pub fn shared_bytes(&self) -> u32 {
+        self.shared.iter().fold(0u32, |sum, each| sum.saturating_add(each.bytes()))
+    }
+
+    /// Whether it multiplies matrices or shares halves, which not every device can.
+    pub(crate) fn multiplies_matrices(&self) -> bool {
+        self.shared.iter().any(|shared| shared.element.is_none())
+            || self
+                .locals
+                .iter()
+                .any(|local| matches!(local.kind, LocalKind::Matrix(_) | LocalKind::Factor(_)))
+    }
+
+    /// The buffers read as halves, what a matrix is multiplied by, and those a matrix is written to.
+    pub(crate) fn matrix_buffers(&self) -> (Vec<StorageId>, Vec<StorageId>) {
+        let (mut read, mut written) = (Vec::new(), Vec::new());
+        crate::shader::flow::walk(self.body(Stage::Compute), &|_| false, &mut |statement, _| match statement {
+            Statement::MatrixAdd { right, .. }
+            | Statement::FactorLoad {
+                from: MatrixMemory::Storage(right),
+                ..
+            } => read.push(*right),
+            Statement::MatrixWrite {
+                to: MatrixMemory::Storage(output),
+                ..
+            } => written.push(*output),
+            _ => {}
+        });
+        (read, written)
+    }
+
+    /// The fewest bytes of `storage` a matrix fits in, or none where no matrix is in it: one column,
+    /// where every column may be read from one place, and all sixteen the least stride apart, where
+    /// they are written.
+    pub(crate) fn matrix_bytes(&self, storage: StorageId) -> u64 {
+        let (read, written) = self.matrix_buffers();
+        if written.contains(&storage) {
+            return 4 * u64::from(15 * COLUMN + COLUMN);
+        }
+        if read.contains(&storage) { 32 } else { 0 }
+    }
+
     /// An empty program of a vertex and a fragment stage.
     #[must_use]
     pub fn new() -> Program {
@@ -162,6 +230,12 @@ impl Program {
     /// Declares a local of a stage body, for a [`Statement::Store`] or a [`Statement::Loop`].
     pub fn local(&mut self, local: Local) -> LocalId {
         LocalId::at(push(&mut self.locals, local))
+    }
+
+    /// Declares what a workgroup shares: halves for a [`Statement::SharedWrite`], or an array of
+    /// values for [`PlaceRoot::Shared`](crate::shader::PlaceRoot::Shared).
+    pub fn shared(&mut self, shared: Shared) -> SharedId {
+        SharedId::at(push(&mut self.shared, shared))
     }
 
     /// `stage`'s statements, run before it writes its outputs.

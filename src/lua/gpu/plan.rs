@@ -13,8 +13,8 @@ use l3i::userdata::{Owned, Userdata, receiver};
 use super::device::LuaGpuDevice;
 use super::draw_set::collection;
 use super::pipeline::{
-    LuaGpuBindGroup, Pipeline, clear_value, committed, flag, gpu_error, number, options, pipeline_field, slot_name, table,
-    workgroups,
+    LuaGpuBindGroup, Pipeline, buffer_range, clear_value, committed, flag, gpu_error, number, options, pipeline_field,
+    slot_name, table, workgroups,
 };
 use super::resources::{LuaGpuBuffer, LuaGpuRead, LuaGpuSampler, LuaGpuTexture, format_of, shown, whole};
 use crate::gpu::{DrawSets, Gpu, Group, Import, Plan, PlanBinding, PlanGroup, SharedPlan, Slot, Work};
@@ -47,7 +47,7 @@ impl LuaGpuPlan {
 
 const FUNCTION: &str = "GpuDevice:plan";
 
-const PLAN_KEYS: [&str; 5] = ["buffers", "name", "passes", "targets", "viewport"];
+const PLAN_KEYS: [&str; 6] = ["buffers", "name", "passes", "targets", "timed", "viewport"];
 
 const TARGET_KEYS: [&str; 10] = [
     "format", "height", "imported", "kept", "layers", "mips", "name", "samples", "scale", "width",
@@ -435,7 +435,7 @@ fn plan_group(frame: &Frame<'_>, what: &str, group: &Group, view: ValueView<'_>)
     let frequency = group.frequency;
     let bindings = table(FUNCTION, &format!("{what}, a GpuBindGroup or bindings,"), view)?;
     let mut made = Vec::new();
-    bindings.for_each(frame, |_, key, value| {
+    bindings.for_each(frame, |frame, key, value| {
         let number = whole(FUNCTION, "a binding number", Some(key), None)?;
         let Some((_, slot, name)) = group.slots.iter().find(|(declared, ..)| *declared == number) else {
             return Err(error(format!(
@@ -449,9 +449,37 @@ fn plan_group(frame: &Frame<'_>, what: &str, group: &Group, view: ValueView<'_>)
             (Slot::Uniform(_), None) => receiver::<LuaGpuBuffer>(value)
                 .map(|buffer| PlanBinding::Uniform(buffer.buffer.clone()))
                 .ok_or_else(|| expected(what, number, slot, name, "a GpuBuffer", value))?,
+            (Slot::Storage(id, ..), None) if value.is_table() => {
+                let (buffer, range) = buffer_range(frame, FUNCTION, what, value)?;
+                if buffer.is_string() {
+                    PlanBinding::BufferRange(*id, buffer.read::<&str>()?.to_owned(), range)
+                } else {
+                    receiver::<LuaGpuBuffer>(buffer)
+                        .map(|buffer| PlanBinding::StorageRange(*id, buffer.buffer.clone(), range))
+                        .ok_or_else(|| {
+                            expected(
+                                what,
+                                number,
+                                slot,
+                                name,
+                                "a range of a GpuBuffer or of a buffer's name",
+                                buffer,
+                            )
+                        })?
+                }
+            }
             (Slot::Storage(id, ..), None) => receiver::<LuaGpuBuffer>(value)
                 .map(|buffer| PlanBinding::Storage(*id, buffer.buffer.clone()))
-                .ok_or_else(|| expected(what, number, slot, name, "a GpuBuffer or a buffer's name", value))?,
+                .ok_or_else(|| {
+                    expected(
+                        what,
+                        number,
+                        slot,
+                        name,
+                        "a GpuBuffer, a buffer's name, or a range of either",
+                        value,
+                    )
+                })?,
             (Slot::Resource(id, kind), None) if kind.is_sampler() => receiver::<LuaGpuSampler>(value)
                 .map(|sampler| PlanBinding::Sampler(*id, sampler.sampler.clone()))
                 .ok_or_else(|| expected(what, number, slot, name, "a GpuSampler", value))?,
@@ -680,16 +708,22 @@ fn copy_pass(frame: &Frame<'_>, graph: &RenderGraph, fields: &TableView<'_>, pas
         .region(CopyRegion { from, to, size: amount }))
 }
 
-/// `device:plan { name, viewport, targets, buffers, passes }`.
+/// `device:plan { name, viewport, targets, buffers, passes, timed }`.
 fn plan(this: &LuaGpuDevice, call: &Call<'_>, desc: ValueView<'_>) -> l3i::Result<Owned<LuaGpuPlan>> {
     if !desc.is_table() {
         return Err(error(format!("{FUNCTION} takes a table, not {}", kind(desc))));
     }
     let site = crate::lua::shader::call_site(call);
-    let (graph, work, viewport) = call.with_frame(|frame| {
+    let (graph, work, viewport, timed) = call.with_frame(|frame| {
         let fields = options(frame, FUNCTION, "the plan", desc, &PLAN_KEYS)?;
+        let timed = flag(frame, FUNCTION, &fields, "timed", false)?;
         let name = text(frame, "the plan", &fields, "name")?.unwrap_or_else(|| "plan".to_owned());
-        let viewport = extent(frame, fields.raw_get(frame, "viewport")?)?;
+        let viewport = fields.raw_get(frame, "viewport")?;
+        let viewport = if viewport.is_nil() {
+            None
+        } else {
+            Some(extent(frame, viewport)?)
+        };
         let mut graph = RenderGraph::new(name.clone());
         add_targets(frame, &mut graph, fields.raw_get(frame, "targets")?)?;
         add_buffers(frame, &mut graph, fields.raw_get(frame, "buffers")?)?;
@@ -701,12 +735,14 @@ fn plan(this: &LuaGpuDevice, call: &Call<'_>, desc: ValueView<'_>) -> l3i::Resul
             work.push(done);
             Ok(())
         })?;
-        Ok((graph, work, viewport))
+        Ok((graph, work, viewport, timed))
     })?;
-    let plan = this
-        .gpu
-        .plan(&graph, work, viewport)
-        .map_err(|problem| gpu_error(FUNCTION, &problem))?;
+    let plan = if timed {
+        this.gpu.timed_plan(&graph, work, viewport)
+    } else {
+        this.gpu.plan(&graph, work, viewport)
+    };
+    let plan = plan.map_err(|problem| gpu_error(FUNCTION, &problem))?;
     Ok(Owned(LuaGpuPlan {
         gpu: this.gpu.clone(),
         sets: this.sets.clone(),
@@ -863,6 +899,24 @@ fn set_region(this: &LuaGpuPlan, call: &Call<'_>, pass: ValueView<'_>, region: V
         .map_err(|problem| gpu_error(FUNCTION, &problem))
 }
 
+/// `plan:setWorkgroups(pass, workgroups)`: how many workgroups a compute pass runs from the next
+/// run on.
+fn set_workgroups(this: &LuaGpuPlan, call: &Call<'_>, pass: ValueView<'_>, counts: ValueView<'_>) -> l3i::Result<()> {
+    const FUNCTION: &str = "GpuPlan:setWorkgroups";
+    if !pass.is_string() {
+        return Err(error(format!("{FUNCTION} takes a compute pass's name, not {}", shown(pass))));
+    }
+    let counts = call.with_frame(|frame| workgroups(frame, FUNCTION, counts))?;
+    let pass = pass.read::<&str>()?.to_owned();
+    this.current()
+        .check_workgroups(&this.gpu, &pass, counts)
+        .map_err(|problem| gpu_error(FUNCTION, &problem))?;
+    let plan = Arc::clone(&this.plan);
+    this.gpu
+        .defer(0, move |gpu| plan.get().set_workgroups(gpu, &pass, counts))
+        .map_err(|problem| gpu_error(FUNCTION, &problem))
+}
+
 /// A kept resource's name, and the level and layer of it read: 0 and 0 unless named.
 fn kept_args(
     function: &str,
@@ -932,7 +986,7 @@ fn stats(this: &LuaGpuPlan, call: &Call<'_>) -> l3i::Result<StackResults> {
 pub fn describe(d: &mut ExtensionDescriptor) {
     let mut plan = d.userdata::<LuaGpuPlan>(LuaGpuPlan::NAME);
     plan.tag(TagPolicy::Never)
-        .doc("A render graph compiled for its device and a viewport, run whole every frame.");
+        .doc("A render graph compiled for its device and the viewport it has, if it has one, run whole every frame.");
     plan.getter("name", |this: &LuaGpuPlan| this.current().graph().name().to_owned())
         .untyped();
     plan.getter("order", |this: &LuaGpuPlan, call: &Call<'_>| -> l3i::Result<StackResults> {
@@ -945,7 +999,12 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     plan.getter(
         "viewport",
         |this: &LuaGpuPlan, call: &Call<'_>| -> l3i::Result<StackResults> {
-            let viewport = this.current().viewport();
+            let plan = this.current();
+            if !plan.has_viewport() {
+                call.with_frame(|frame| frame.push_nil().map(drop))?;
+                return Ok(StackResults);
+            }
+            let viewport = plan.viewport();
             push_table(call, 0, 2, |frame, table| {
                 table.raw_set_value(frame, "width", &f64::from(viewport.width))?;
                 table.raw_set_value(frame, "height", &f64::from(viewport.height))
@@ -962,6 +1021,7 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     describe_reads(&mut plan);
     plan.method("setEnabled", set_enabled).untyped();
     plan.method("setRegion", set_region).untyped();
+    plan.method("setWorkgroups", set_workgroups).untyped();
     plan.method("enabled", |this: &LuaGpuPlan, pass: ValueView<'_>| -> l3i::Result<bool> {
         const FUNCTION: &str = "GpuPlan:enabled";
         if !pass.is_string() {
@@ -1005,14 +1065,15 @@ pub fn describe(d: &mut ExtensionDescriptor) {
     })
     .untyped();
     crate::lua::plan::metamethod(&mut plan, "__tostring", |this: &LuaGpuPlan| {
-        let viewport = this.current().viewport();
-        let (running, all) = (this.current().order().len(), this.current().graph().passes().len());
-        format!(
-            "GpuPlan({}, {running} of {all} passes, {}×{})",
-            this.current().graph().name(),
-            viewport.width,
-            viewport.height
-        )
+        let plan = this.current();
+        let (running, all) = (plan.order().len(), plan.graph().passes().len());
+        let viewport = plan.viewport();
+        let size = if plan.has_viewport() {
+            format!(", {}×{}", viewport.width, viewport.height)
+        } else {
+            String::new()
+        };
+        format!("GpuPlan({}, {running} of {all} passes{size})", plan.graph().name())
     });
 }
 

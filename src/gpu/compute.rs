@@ -1,16 +1,17 @@
 //! Compute pipelines and dispatches: a compute program run over a grid of workgroups.
 
-use super::bind::{BindGroup, Binding};
+use super::bind::{BindGroup, Binding, alias_problem};
+use super::contained::Contained;
 use super::live::{Kind, Token};
-use super::pipeline::{Group, invalid_program};
-use super::{Gpu, GpuError};
+use super::pipeline::{Group, compiles, invalid_program};
+use super::{Gpu, GpuError, checked_on};
 use crate::shader::wgsl::{self, COMPUTE_ENTRY_POINT, WgslModule};
 use crate::shader::{Frequency, Program};
 
 /// A compute program ready to dispatch.
 #[derive(Debug)]
 pub struct ComputePipeline {
-    raw: wgpu::ComputePipeline,
+    raw: Contained<wgpu::ComputePipeline>,
     pub(crate) groups: [Group; 3],
     workgroup_size: [u32; 3],
     _live: Token,
@@ -48,28 +49,32 @@ impl Gpu {
         workgroup_size: [u32; 3],
     ) -> Result<ComputePipeline, GpuError> {
         let groups = self.groups(program, &module.layout.groups, wgpu::ShaderStages::COMPUTE)?;
-        let raw = self.checked(|| {
-            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(module.source.as_str().into()),
-            });
-            let layouts: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Group::raw_layout).collect();
-            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &layouts,
-                immediate_size: 0,
-            });
-            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: Some(COMPUTE_ENTRY_POINT),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+        let device = (*self.device).clone();
+        let layouts: Vec<Option<wgpu::BindGroupLayout>> = groups.iter().map(|group| group.raw_layout().cloned()).collect();
+        let source = module.source.clone();
+        let (packed, backend) = (self.info.packed_halves, self.backend);
+        let raw = self.compiled(move || {
+            let source = compiles(&source, packed, backend)?;
+            checked_on(&device, || {
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source });
+                let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(Option::as_ref).collect();
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &layouts,
+                    immediate_size: 0,
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: Some(&layout),
+                    module: &shader,
+                    entry_point: Some(COMPUTE_ENTRY_POINT),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                })
             })
         })?;
         Ok(ComputePipeline {
-            raw,
+            raw: Contained::new(raw),
             groups,
             workgroup_size,
             _live: self.live.token(Kind::Pipeline),
@@ -97,7 +102,8 @@ impl Gpu {
     /// # Errors
     ///
     /// A bind group missing for a frequency the program binds, given for one it doesn't, or made
-    /// for another pipeline; or no workgroups, or more on an axis than the device allows.
+    /// for another pipeline; a buffer both read and written, or written in ranges that overlap; or no
+    /// workgroups, or more on an axis than the device allows.
     pub fn dispatch(
         &self,
         pipeline: &ComputePipeline,
@@ -146,7 +152,7 @@ pub fn group_problem(pipeline: &ComputePipeline, groups: [Option<&BindGroup>; 3]
             _ => {}
         }
     }
-    None
+    alias_problem(groups)
 }
 
 /// Records a dispatch whose groups and workgroups were checked into `encoder`, timed as
@@ -166,10 +172,21 @@ pub fn encode(
             end_of_pass_write_index: Some(first + 1),
         }),
     });
+    dispatch(&mut pass, pipeline, groups, workgroups);
+}
+
+/// Records a dispatch whose groups and workgroups were checked into `pass`, beside whatever else it
+/// holds: wgpu keeps what each dispatch uses apart, and puts a barrier between two that need one.
+pub fn dispatch(
+    pass: &mut wgpu::ComputePass<'_>,
+    pipeline: &ComputePipeline,
+    groups: [Option<&BindGroup>; 3],
+    workgroups: [u32; 3],
+) {
     pass.set_pipeline(&pipeline.raw);
     for (group, bound) in (0..).zip(groups) {
         if let Some(bound) = bound {
-            pass.set_bind_group(group, &bound.raw, &[]);
+            pass.set_bind_group(group, &*bound.raw, &[]);
         }
     }
     let [x, y, z] = workgroups;

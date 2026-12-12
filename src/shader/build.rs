@@ -7,14 +7,16 @@ use crate::shader::expression::{
     BinaryOperator, Builtin, Expression, ExpressionId, Function, Literal, Place, PlaceRoot, SampleLevel, SourceOrigin, Step,
     Swizzle, TextureQuery, UnaryOperator,
 };
-use crate::shader::flow::{Local, LocalId, LocalKind, Stage, Statement};
+use crate::shader::flow::{Local, LocalId, LocalKind, MatrixMemory, Shared, SharedId, Side, Stage, Statement, Sums};
 use crate::shader::interface::{
     Access, AtomicOp, Attribute, AttributeId, DataType, Element, Field, Frequency, Rate, Resource, ResourceId, ResourceKind,
     StorageBuffer, StorageId, StructDecl, StructId, Uniform, UniformId,
 };
 use crate::shader::program::{Declaration, Program};
-use crate::shader::types::Type;
-use crate::shader::validate::{self, DeclarationKind, PlaceProblem, ValidationError, ValidationErrorKind};
+use crate::shader::types::{Scalar, Type};
+use crate::shader::validate::{
+    self, DeclarationKind, MAX_BLOCKS, MatrixProblem, PlaceProblem, ValidationError, ValidationErrorKind,
+};
 
 /// Numbers every builder, so a value knows which program it belongs to.
 static NEXT_PROGRAM: AtomicU64 = AtomicU64::new(0);
@@ -308,6 +310,13 @@ impl Site<'_> {
                 }),
                 _ => None,
             },
+            PlaceRoot::Shared(_) if stage != Stage::Compute => Some(ValidationErrorKind::Matrix {
+                problem: MatrixProblem::Stage,
+            }),
+            PlaceRoot::Shared(shared) if validate::halves(program, shared) => Some(ValidationErrorKind::InvalidWrite {
+                problem: PlaceProblem::Halves,
+            }),
+            PlaceRoot::Shared(_) => None,
         };
         if target.is_some() {
             return target;
@@ -1058,6 +1067,7 @@ impl Site<'_> {
         if condition.ty != Type::Bool {
             return Err(self.error(ValidationErrorKind::ConditionType { found: condition.ty }));
         }
+        self.deeper()?;
         self.builder.open.push(Open::If {
             condition: condition.expression,
             accept: Vec::new(),
@@ -1123,6 +1133,7 @@ impl Site<'_> {
                 index: count.ty,
             }));
         }
+        self.deeper()?;
         let index = self.builder.program.local(Local {
             ty: count.ty,
             stage,
@@ -1162,6 +1173,216 @@ impl Site<'_> {
         Ok(())
     }
 
+    /// Halves the workgroup shares, zero at first.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one, or no halves, or more than any device shares.
+    pub fn halves(&mut self, length: u32) -> Result<SharedId, ValidationError> {
+        self.share(None, length)
+    }
+
+    /// An array of `length` values of `element` the workgroup shares, zero at first: a place
+    /// rooted at [`PlaceRoot::Shared`] reads and writes it.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one, an element that isn't a number or a vector of them, or
+    /// no elements, or more bytes than any device shares.
+    pub fn shared(&mut self, element: Type, length: u32) -> Result<SharedId, ValidationError> {
+        if !element.is_scalar() && !element.is_vector() || element.scalar() == Scalar::Bool {
+            return Err(self.matrix_problem(MatrixProblem::Element(element)));
+        }
+        self.share(Some(element), length)
+    }
+
+    fn share(&mut self, element: Option<Type>, length: u32) -> Result<SharedId, ValidationError> {
+        self.computing()?;
+        let shared = Shared {
+            element,
+            length,
+            origin: self.origin.clone(),
+        };
+        if length == 0 || shared.bytes() > validate::MOST_SHARED {
+            return Err(self.matrix_problem(MatrixProblem::Length(shared.bytes())));
+        }
+        Ok(self.builder.program.shared(shared))
+    }
+
+    /// Waits for the whole workgroup.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one.
+    pub fn barrier(&mut self) -> Result<(), ValidationError> {
+        self.computing()?;
+        self.statement(Statement::Barrier {
+            origin: self.origin.clone(),
+        });
+        Ok(())
+    }
+
+    /// A 16×16 matrix of zeros, its sums kept as `sums`.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one.
+    pub fn matrix(&mut self, sums: Sums) -> Result<LocalId, ValidationError> {
+        self.computing()?;
+        let matrix = self.builder.program.local(Local {
+            ty: Type::Float,
+            stage: Stage::Compute,
+            kind: LocalKind::Matrix(sums),
+            origin: self.origin.clone(),
+        });
+        // Where a loop makes it, it is zeros again each time.
+        self.statement(Statement::MatrixClear {
+            matrix,
+            origin: self.origin.clone(),
+        });
+        Ok(matrix)
+    }
+
+    /// Writes a `Float`, or a `Vec4f` as four, to shared halves.
+    ///
+    /// # Errors
+    ///
+    /// Values from another program or of another type, or a constant index past the end.
+    pub fn write_halves(&mut self, shared: SharedId, index: Value, value: Value) -> Result<(), ValidationError> {
+        let statement = Statement::SharedWrite {
+            shared,
+            index: index.expression,
+            value: value.expression,
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &[index, value])
+    }
+
+    /// Adds to `matrix` the product of a matrix of shared halves, its rows a stride apart, and one
+    /// in a buffer, its columns a stride apart: each the first half and the stride.
+    ///
+    /// # Errors
+    ///
+    /// Values from another program or of another type, a local that isn't a matrix, a buffer that
+    /// isn't `Read` and of `UInt`s, or a constant place past the end.
+    pub fn add_matrix(
+        &mut self,
+        matrix: LocalId,
+        left: (SharedId, [Value; 2]),
+        right: (StorageId, [Value; 2]),
+    ) -> Result<(), ValidationError> {
+        self.matrix_of(matrix)?;
+        let statement = Statement::MatrixAdd {
+            matrix,
+            left: left.0,
+            left_at: left.1.map(|value| value.expression),
+            right: right.0,
+            right_at: right.1.map(|value| value.expression),
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &[left.1[0], left.1[1], right.1[0], right.1[1]])
+    }
+
+    /// A 16×16 matrix of halves to load and take products of, as `side` of them.
+    ///
+    /// # Errors
+    ///
+    /// A stage other than the compute one.
+    pub fn factor(&mut self, side: Side) -> Result<LocalId, ValidationError> {
+        self.computing()?;
+        Ok(self.builder.program.local(Local {
+            ty: Type::Float,
+            stage: Stage::Compute,
+            kind: LocalKind::Factor(side),
+            origin: self.origin.clone(),
+        }))
+    }
+
+    /// Loads `factor` from shared halves or a buffer: the first half and the stride between its rows,
+    /// for a left one, or its columns, for a right one.
+    ///
+    /// # Errors
+    ///
+    /// Values from another program or of another type, a local that isn't a factor, a buffer that
+    /// isn't `Read` and of `UInt`s, or a constant place past the end.
+    pub fn load_factor(&mut self, factor: LocalId, from: MatrixMemory, at: [Value; 2]) -> Result<(), ValidationError> {
+        let side = match self.builder.program.locals.get(factor.index()).map(|local| local.kind) {
+            Some(LocalKind::Factor(side)) => side,
+            _ => Side::Left,
+        };
+        self.local_of(factor, Some(LocalKind::Factor(side)))?;
+        let statement = Statement::FactorLoad {
+            factor,
+            from,
+            at: at.map(|value| value.expression),
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &at)
+    }
+
+    /// Adds to `matrix` the product of a loaded left factor and a loaded right one.
+    ///
+    /// # Errors
+    ///
+    /// A local that isn't a matrix, or a factor of the wrong side.
+    pub fn add_product(&mut self, matrix: LocalId, left: LocalId, right: LocalId) -> Result<(), ValidationError> {
+        self.matrix_of(matrix)?;
+        self.local_of(left, Some(LocalKind::Factor(Side::Left)))?;
+        self.local_of(right, Some(LocalKind::Factor(Side::Right)))?;
+        let statement = Statement::MatrixProduct {
+            matrix,
+            left,
+            right,
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &[])
+    }
+
+    /// Writes a matrix's columns, a stride apart: one of float sums to a buffer, and one of half sums
+    /// to shared halves. `at` is the first float or half and the stride.
+    ///
+    /// # Errors
+    ///
+    /// Values from another program or of another type, a local that isn't a matrix, a buffer that
+    /// isn't `ReadWrite` and of `Float`s, or memory its sums aren't written to.
+    pub fn write_matrix(&mut self, matrix: LocalId, to: MatrixMemory, at: [Value; 2]) -> Result<(), ValidationError> {
+        self.matrix_of(matrix)?;
+        let statement = Statement::MatrixWrite {
+            matrix,
+            to,
+            at: at.map(|value| value.expression),
+            origin: self.origin.clone(),
+        };
+        self.matrix_statement(statement, &at)
+    }
+
+    /// Appends a statement about matrices if it is sound, given the values it reads.
+    fn matrix_statement(&mut self, statement: Statement, values: &[Value]) -> Result<(), ValidationError> {
+        let stage = self.stage()?;
+        let mut types = vec![None; self.builder.program.expressions.len()];
+        for value in values {
+            self.own(*value)?;
+            types[value.expression.index()] = Some(value.ty);
+        }
+        if let Some(problem) = validate::matrix_error(&self.builder.program, stage, &statement, &types) {
+            return Err(self.matrix_problem(problem));
+        }
+        self.statement(statement);
+        Ok(())
+    }
+
+    fn matrix_problem(&self, problem: MatrixProblem) -> ValidationError {
+        self.error(ValidationErrorKind::Matrix { problem })
+    }
+
+    /// An error outside the compute stage.
+    fn computing(&self) -> Result<(), ValidationError> {
+        if self.stage()? == Stage::Compute {
+            return Ok(());
+        }
+        Err(self.matrix_problem(MatrixProblem::Stage))
+    }
+
     /// Throws the fragment away here: it writes no output.
     ///
     /// # Errors
@@ -1185,6 +1406,16 @@ impl Site<'_> {
             .ok_or_else(|| self.unbalanced("a statement outside the vertex and fragment functions"))
     }
 
+    /// What a matrix of the current stage keeps its sums as.
+    fn matrix_of(&self, matrix: LocalId) -> Result<Sums, ValidationError> {
+        let sums = match self.builder.program.locals.get(matrix.index()).map(|local| local.kind) {
+            Some(LocalKind::Matrix(sums)) => sums,
+            _ => Sums::Float,
+        };
+        self.local_of(matrix, Some(LocalKind::Matrix(sums)))?;
+        Ok(sums)
+    }
+
     /// A local's type, if it is one of the current stage, and of `kind` if one is asked for.
     fn local_of(&self, local: LocalId, kind: Option<LocalKind>) -> Result<Type, ValidationError> {
         let stage = self.stage()?;
@@ -1198,6 +1429,9 @@ impl Site<'_> {
                 used: stage,
             }));
         }
+        // A matrix or a factor is never a value.
+        let kind =
+            kind.or_else(|| matches!(declared.kind, LocalKind::Matrix(_) | LocalKind::Factor(_)).then_some(LocalKind::Var));
         if let Some(expected) = kind
             && declared.kind != expected
         {
@@ -1221,6 +1455,14 @@ impl Site<'_> {
             },
         };
         block.push(statement);
+    }
+
+    /// Refuses a block inside [`MAX_BLOCKS`] others.
+    fn deeper(&self) -> Result<(), ValidationError> {
+        if self.builder.open.len() >= MAX_BLOCKS {
+            return Err(self.error(ValidationErrorKind::TooDeep));
+        }
+        Ok(())
     }
 
     fn unbalanced(&self, problem: &'static str) -> ValidationError {
