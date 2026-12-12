@@ -757,6 +757,35 @@ suite.describe('matrices', function()
     end
   end)
 
+  suite.it('finish a dense layer as a pass after their product does', function()
+    local columns, count = 256, 64
+    local bytes = weights('q4_K', columns, columns)
+    local held = device:buffer(buffer.len(bytes), 'storage')
+    held:write(0, bytes)
+    local matrix = tensor.view(held, 0, 'q4_K', { columns, columns })
+    local graph = engine:graph { name = 'dense', batch = count }
+    local rows = graph:input('rows', columns)
+    graph:keep(graph:dense('layer', rows, matrix, nil, 'tanh'))
+    graph:keep(graph:chain('apart', { graph:matmul('sums', rows, matrix) }, { { 'tanh' } }))
+    local model = graph:compile()
+    local given = buffer.create(count * columns * 4)
+    for index = 0, count * columns - 1 do
+      buffer.writef32(given, index * 4, (math.random() - 0.5) / 64)
+    end
+
+    model:write('rows', given)
+    for _, total in { count, 1 } do
+      model:run(total)
+      local layer, apart = model:read 'layer', model:read 'apart'
+      for index = 0, total * columns - 1 do
+        local found, wanted = buffer.readf32(layer, index * 4), buffer.readf32(apart, index * 4)
+        if not (math.abs(found - wanted) <= 1e-4) then
+          error(`{total} rows: number {index} is {found}, not {wanted}`)
+        end
+      end
+    end
+  end)
+
   suite.it('give no number for what halves don\'t hold', function()
     for _, case in { { 65504, true }, { 65519, true }, { 65536, false }, { -70000, false }, { math.huge, false } } do
       local largest, fits = case[1] :: number, case[2] :: boolean

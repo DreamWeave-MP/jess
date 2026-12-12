@@ -502,10 +502,11 @@ local function graph(tools: Tools, options: Options): Graph
     local called = `{input.name} halves`
     plan(called, room(input) * input.columns / 2, input.columns / 2, nil, true)
     halved[input.name] = called
-    -- The pass that made the input writes its halves too, in a run of several, where it can.
-    local last = passes[#passes]
-    local halving = last.halving
-    if halving and last.bindings.output == input.name and not last.single then
+    -- The pass that made the input writes its halves too, in a run of several, where it can. A
+    -- graph's `input` is made by none.
+    local last: Pass? = passes[#passes]
+    local halving = if last then last.halving else nil
+    if last and halving and last.bindings.output == input.name and not last.single then
       last.single, last.kernel = last.kernel, halving(true)
       last.bindings.halves, last.writes.halves, last.halved = called, true, true
       return called
