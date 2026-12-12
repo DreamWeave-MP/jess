@@ -484,7 +484,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 
 | Kernel | Spec | Reads | Writes | `at` |
 |---|---|---|---|---|
-| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
+| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup`, `finish` | `input`, `weights`, `count`, `added`, `bias`, `input2`, … | `output` | first word, first row |
 | `halves` | `columns` | `input` | `output` | |
 | `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split`, `halfSums`, `widest`, `joined` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `multiplies` | `parts`, `columns`, `packed`, `subgroup` | `input`, `weights`, `weights2`, `weights3` | `output`, `output2`, `output3` | first words of parts 1, 2 (`z`), and 3 (`w`) |
@@ -516,6 +516,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
   many positions, and `count` is a buffer that starts with how many positions the run has. A run of
   one position is faster without.
   `tensor.formats.of(format).together` is what a graph uses.
+  `finish` does to each result what a `chain` after it would, in the same pass: it adds the `bias` of
+  its row if `bias` is true, then takes `steps`, whose input 1 is that result and whose others, to
+  `inputs` in all, are bound as `input2` and on.
   With `added` true, it adds the number at each result's place in the buffer `added` to it: a
   residual sum without a pass of its own.
 - `multiplyHalves` is `multiply` on a device whose `matrices` is true, and `halves` makes the input it
@@ -669,7 +672,8 @@ A graph composes small layers of its own nodes: `graph:dense(name, input, weight
 is a `matmul` by `weights` with `bias` added and the chain step `activation` applied, and
 `graph:gru(name, input, state, weights)` the next state of a gated recurrent unit from each row of
 `input` and of `state`; `weights` is a `Recurrent`, laid out as PyTorch's GRU is, with its biases
-optional. How each is made is its own: the values it makes on the way have names beginning with its
+optional. What follows a product is done in the pass that multiplies, or in one after it where the
+device's own matrices multiply. How each is made is its own: the values it makes on the way have names beginning with its
 own, which no other node may then take, and may come and go. To carry a state from one run to the
 next, keep the result, read it, and write it to the `state` input.
 

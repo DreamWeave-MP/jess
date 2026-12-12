@@ -810,6 +810,50 @@ end
 --- holds, and the workgroup's size.
 type EachLayout = { lanes: number, count: number, size: number }
 
+--- What a multiply does to each sum before it writes it, as a chain after it would: `bias` added,
+--- then `steps`, whose inputs past the first are bound as `input2` and on.
+export type Finish = { steps: { Step }, inputs: number, bias: boolean? }
+
+local applied: (
+  result: ShaderExpr,
+  steps: { Step },
+  vectors: boolean,
+  input: (number: string | number) -> ShaderExpr
+) -> ShaderExpr
+
+--- `sum`, of column `column` and element `place` of the output, finished.
+local function finished(frame: Frame, finish: Finish?, sum: ShaderExpr, column: ShaderExpr, place: ShaderExpr): ShaderExpr
+  if not finish then
+    return sum
+  end
+
+  local result = if finish.bias then sum + frame.pass.bias[column] else sum
+  return applied(result, finish.steps, false, function(number)
+    return if tonumber(number) == 1 then sum else frame.pass[`input{number}`][place]
+  end)
+end
+
+local function finishing(finish: Finish?, reads: { [string]: ShaderType }): string
+  if not finish then
+    return ''
+  end
+
+  local names: { string } = {}
+  for index = 2, finish.inputs do
+    reads[`input{index}`] = shader.float
+  end
+
+  if finish.bias then
+    reads.bias = shader.float
+  end
+
+  for _, step in finish.steps do
+    table.insert(names, `{step[1]}:{table.concat(table.move(step, 2, #step, 1, {}), ',')}`)
+  end
+
+  return ` then{if finish.bias then ' a bias' else ''} {table.concat(names, ' ')}`
+end
+
 --- The layout of a matrix of `format` and `columns`, in a pass that multiplies `rows` rows in all.
 local function eachLayout(format: formats.Format, rows: number, columns: number): EachLayout
   local _, units = unitsOf(format, columns)
@@ -848,6 +892,7 @@ type EachPart = {
   phase: number,
   packed: boolean,
   added: boolean,
+  finish: Finish?,
   subgroup: number?,
   weights: string,
   output: string,
@@ -910,7 +955,8 @@ local function multiplyRows(
         shader.when(shader.less(row, uint(rows)), function()
           local place = frame.group.y * uint(total) + part.first(frame) + row
           local found = sum(number)
-          shader.write(frame.pass[part.output], place, if added then found + frame.pass.added[place] else found)
+          local whole = if added then found + frame.pass.added[place] else found
+          shader.write(frame.pass[part.output], place, finished(frame, part.finish, whole, part.first(frame) + row, place))
         end)
       end
     end)
@@ -1145,7 +1191,8 @@ local function multiplyEach(
   phase: number,
   packed: boolean,
   added: boolean,
-  subgroup: number?
+  subgroup: number?,
+  finish: Finish?
 ): Kernel
   local layout = eachLayout(format, rows, columns)
   local part: EachPart = {
@@ -1156,6 +1203,7 @@ local function multiplyEach(
     phase = phase,
     packed = packed,
     added = added,
+    finish = finish,
     subgroup = subgroup,
     weights = 'weights',
     output = 'output',
@@ -1163,13 +1211,16 @@ local function multiplyEach(
     first = atY,
   }
 
+  local reads: { [string]: ShaderType } = { input = elementOf(columns), weights = shader.uint }
+  if added then
+    reads.added = shader.float
+  end
+
   return compute(
-    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {layout.count} of {layout.lanes} by {subgroup or 1}{if added then ' added' else ''}`,
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {layout.count} of {layout.lanes} by {subgroup or 1}{if added then ' added' else ''}{finishing(finish, reads)}`,
     { layout.size },
     true,
-    if added
-      then { input = elementOf(columns), weights = shader.uint, added = shader.float }
-      else { input = elementOf(columns), weights = shader.uint },
+    reads,
     { output = shader.float },
     function(frame) multiplyRows(part, layout, frame, frame.group.x) end,
     function(positions) return { eachGroups(rows, layout), positions } end
@@ -1285,6 +1336,7 @@ function kernels.multiply(spec: {
   packed: boolean,
   added: boolean?,
   subgroup: number?,
+  finish: Finish?,
 }): Kernel
   local format, rows, columns = formats.of(spec.format), spec.rows, spec.columns
   local total, phase, together = spec.total or rows, spec.phase or 0, spec.together or 1
@@ -1383,7 +1435,8 @@ function kernels.multiply(spec: {
     for number, sum in sums do
       local function write()
         local place = (if size == 1 then position else position + uint(number - 1)) * uint(total) + frame.at.y + row
-        shader.write(frame.pass.output, place, if spec.added then sum.value + frame.pass.added[place] else sum.value)
+        local whole = if spec.added then sum.value + frame.pass.added[place] else sum.value
+        shader.write(frame.pass.output, place, finished(frame, spec.finish, whole, frame.at.y + row, place))
       end
 
       if left then
@@ -1395,11 +1448,11 @@ function kernels.multiply(spec: {
   end
 
   if together == 1 then
-    return multiplyEach(format, rows, columns, total, phase, spec.packed, spec.added == true, spec.subgroup)
+    return multiplyEach(format, rows, columns, total, phase, spec.packed, spec.added == true, spec.subgroup, spec.finish)
   end
 
   return compute(
-    `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed} by {together}{if spec.added then ' added' else ''}`,
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed} by {together}{if spec.added then ' added' else ''}{finishing(spec.finish, reads)}`,
     { WorkgroupSize },
     true,
     reads,
@@ -1743,6 +1796,40 @@ function kernels.stepProblem(step: Step, inputs: number): string?
   return nil
 end
 
+function applied(
+  result: ShaderExpr,
+  steps: { Step },
+  vectors: boolean,
+  input: (number: string | number) -> ShaderExpr
+): ShaderExpr
+  for _, step in steps do
+    local name, operand = step[1], step[2]
+    if name == 'add' then
+      result += input(operand)
+    elseif name == 'sub' then
+      result -= input(operand)
+    elseif name == 'mul' then
+      result *= input(operand)
+    elseif name == 'scale' then
+      result *= operand :: number
+    else
+      local shape, apply = kernels.steps[name :: string], Elementwise[name :: string]
+      local parts: { ShaderExpr }, numbers: { number } = { shader.var(result).value }, {}
+      for place = 2, 1 + shape.inputs do
+        table.insert(parts, input(step[place]))
+      end
+
+      for place = 2 + shape.inputs, #step do
+        table.insert(numbers, step[place] :: number)
+      end
+
+      result = shader.var(componentwise(parts, vectors, function(components) return apply(components, numbers) end)).value
+    end
+  end
+
+  return result
+end
+
 --- `steps` over every element, in one program: each takes the result so far, which is `input1` at
 --- first, and what `kernels.steps` says it takes after its name: inputs by number, then numbers.
 --- With `bias`, it adds the vector `bias` to every row first. With `halves`, it writes the result as
@@ -1799,31 +1886,7 @@ function kernels.chain(spec: {
           result += frame.pass.bias[frame.id.x]
         end
 
-        for _, step in spec.steps do
-          local name, operand = step[1], step[2]
-          if name == 'add' then
-            result += input(operand)
-          elseif name == 'sub' then
-            result -= input(operand)
-          elseif name == 'mul' then
-            result *= input(operand)
-          elseif name == 'scale' then
-            result *= operand :: number
-          else
-            local shape, apply = kernels.steps[name :: string], Elementwise[name :: string]
-            local parts: { ShaderExpr }, numbers: { number } = { shader.var(result).value }, {}
-            for place = 2, 1 + shape.inputs do
-              table.insert(parts, input(step[place]))
-            end
-
-            for place = 2 + shape.inputs, #step do
-              table.insert(numbers, step[place] :: number)
-            end
-
-            result = shader.var(componentwise(parts, vectors, function(components) return apply(components, numbers) end)).value
-          end
-        end
-
+        result = applied(result, spec.steps, vectors, input)
         if not spec.halves then
           shader.write(frame.pass.output, place, result)
           return

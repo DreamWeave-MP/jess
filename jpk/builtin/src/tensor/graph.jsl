@@ -658,6 +658,141 @@ local function graph(tools: Tools, options: Options): Graph
     return made(name, first.columns, first.each, first.rows)
   end
 
+  --- How the device's own matrices multiply `input` by a window of `matrix`, or nil where they don't.
+  local function byHalves(input: Value, matrix: Weights, window: Window, added: boolean): kernels.HalvesSpec?
+    -- A matrix is written to a whole number of sixteen bytes.
+    local able = device.matrices and device.packedHalves and window.first % 4 == 0
+    if not able or room(input) < LeastHalves then
+      return nil
+    end
+
+    local wide: kernels.HalvesSpec = {
+      format = matrix.format,
+      rows = window.rows,
+      columns = input.columns,
+      total = matrix.shape[1],
+      phase = window.phase,
+      positions = room(input),
+      packed = device.packedHalves,
+      added = if added then true else nil,
+    }
+
+    widen(wide)
+    return if kernels.multipliesHalves(wide) then wide else nil
+  end
+
+  --- What a product's sums are given before they are written: `added` to each, then `bias`, then
+  --- `steps`, whose first input is the sum and whose others are `others`.
+  type Given = { added: Value?, bias: Weights?, steps: { kernels.Step }?, others: { Value }? }
+
+  --- `input` by `matrix`, with all that `given` says in the pass that multiplies.
+  local function product(name: string, input: Value, matrix: Weights, given: Given): Value
+    local added = given.added
+    begin(name)
+    ofRun(name, input)
+    local rows, columns = shape(name, matrix)
+    if columns ~= input.columns then
+      fail(name, `a matrix of {rows}×{columns} can't multiply {input.name}, {input.columns} a row`)
+    end
+
+    if added then
+      ofRun(name, added)
+      if added.columns ~= rows or added.each ~= input.each then
+        fail(name, `{added.name} isn't a value of {rows} a row for each row of {input.name}`)
+      end
+    end
+
+    local steps, bias, others = given.steps, given.bias, given.others or {}
+    for _, other in others do
+      ofRun(name, other)
+      if other.columns ~= rows or other.each ~= input.each then
+        fail(name, `{other.name} isn't a value of {rows} a row for each row of {input.name}`)
+      end
+    end
+
+    plan(name, room(input) * rows, rows)
+    local finish: kernels.Finish? = if steps or bias
+      then { steps = steps or {}, inputs = 1 + #others, bias = bias ~= nil }
+      else nil
+    local biases = if bias then vector(name, bias, rows) else nil
+    -- What holds less than that at once would only ever leave positions over.
+    local together = math.min(formats.of(matrix.format).together, room(input))
+    local windows: { Window } = {}
+    local chosen: kernels.HalvesSpec? = nil
+    through(name, matrix, input.each, function(window)
+      table.insert(windows, window)
+      local function kernel(size: number): kernels.Kernel
+        return kernels.multiply {
+          format = matrix.format,
+          rows = window.rows,
+          columns = columns,
+          total = rows,
+          phase = window.phase,
+          together = size,
+          packed = device.packedHalves,
+          added = added ~= nil,
+          subgroup = tools.subgroup,
+          finish = finish,
+        }
+      end
+
+      local bindings: { [string]: Binding } = { input = input.name, output = name }
+      if added then
+        bindings.added = added.name
+      end
+
+      bindings.bias = biases
+      for index, other in others do
+        bindings[`input{index + 1}`] = other.name
+      end
+
+      local wide = if finish then nil else byHalves(input, matrix, window, added ~= nil)
+      if wide then
+        bindings.halves = asHalves(input)
+        bindings.count = runCount
+        chosen = wide
+        return kernels.multiplyHalves(wide), bindings, kernel(1)
+      end
+
+      if together == 1 then
+        return kernel(1), bindings, nil
+      end
+
+      bindings.count = runCount
+      return kernel(together), bindings, kernel(1)
+    end)
+
+    -- Only a whole matrix, of a run of one whose kernel is its own, joins others.
+    local window = windows[1]
+    if #windows == 1 and window.first == 0 and not added and not finish and input.each and passes[#passes].single then
+      passes[#passes].halves = chosen
+      join(input, matrix, window.word, window.phase)
+    end
+
+    return made(name, rows, input.each)
+  end
+
+  --- `product`, with a pass of its own for what follows the sums where the device's matrices multiply,
+  --- which write them as they are.
+  local function layer(name: string, input: Value, matrix: Weights, given: Given): Value
+    check(name, input)
+    shape(name, matrix)
+    local apart = false
+    if given.steps or given.bias then
+      for _, window in tools.windows(matrix) do
+        apart = apart or byHalves(input, matrix, window, given.added ~= nil) ~= nil
+      end
+    end
+
+    if not apart then
+      return product(name, input, matrix, given)
+    end
+
+    local others = given.others or {}
+    local sums = product(`{name} product`, input, matrix, { added = given.added })
+    return chained(name, table.move(others, 1, #others, 2, { sums }), given.steps or {}, given.bias)
+  end
+
   --- Root mean square normalization, or with a `bias` layer normalization.
   local function normalize(name: string, input: Value, weight: Weights, epsilon: number, bias: Weights?): Value
     begin(name)
@@ -744,89 +879,7 @@ local function graph(tools: Tools, options: Options): Graph
       return made(name, columns, true)
     end,
     matmul = function(_: Graph, name: string, input: Value, matrix: Weights, added: Value?): Value
-      begin(name)
-      ofRun(name, input)
-      local rows, columns = shape(name, matrix)
-      if columns ~= input.columns then
-        fail(name, `a matrix of {rows}×{columns} can't multiply {input.name}, {input.columns} a row`)
-      end
-
-      if added then
-        ofRun(name, added)
-        if added.columns ~= rows or added.each ~= input.each then
-          fail(name, `{added.name} isn't a value of {rows} a row for each row of {input.name}`)
-        end
-      end
-
-      plan(name, room(input) * rows, rows)
-      -- What holds less than that at once would only ever leave positions over.
-      local together = math.min(formats.of(matrix.format).together, room(input))
-      local windows: { Window } = {}
-      local chosen: kernels.HalvesSpec? = nil
-      through(name, matrix, input.each, function(window)
-        table.insert(windows, window)
-        local function kernel(size: number): kernels.Kernel
-          return kernels.multiply {
-            format = matrix.format,
-            rows = window.rows,
-            columns = columns,
-            total = rows,
-            phase = window.phase,
-            together = size,
-            packed = device.packedHalves,
-            added = added ~= nil,
-            subgroup = tools.subgroup,
-          }
-        end
-
-        local bindings: { [string]: Binding } = { input = input.name, output = name }
-        if added then
-          bindings.added = added.name
-        end
-
-        local wide: kernels.HalvesSpec = {
-          format = matrix.format,
-          rows = window.rows,
-          columns = columns,
-          total = rows,
-          phase = window.phase,
-          positions = room(input),
-          packed = device.packedHalves,
-          added = if added then true else nil,
-        }
-
-        widen(wide)
-
-        if
-          device.matrices
-          and device.packedHalves
-          and room(input) >= LeastHalves
-          -- A matrix is written to a whole number of sixteen bytes.
-          and window.first % 4 == 0
-          and kernels.multipliesHalves(wide)
-        then
-          bindings.halves = asHalves(input)
-          bindings.count = runCount
-          chosen = wide
-          return kernels.multiplyHalves(wide), bindings, kernel(1)
-        end
-
-        if together == 1 then
-          return kernel(1), bindings, nil
-        end
-
-        bindings.count = runCount
-        return kernel(together), bindings, kernel(1)
-      end)
-
-      -- Only a whole matrix, of a run of one whose kernel is its own, joins others.
-      local window = windows[1]
-      if #windows == 1 and window.first == 0 and not added and input.each and passes[#passes].single then
-        passes[#passes].halves = chosen
-        join(input, matrix, window.word, window.phase)
-      end
-
-      return made(name, rows, input.each)
+      return product(name, input, matrix, { added = added })
     end,
     chain = function(_: Graph, name: string, inputs: { Value }, steps: { kernels.Step }): Value
       return chained(name, inputs, steps)
@@ -988,28 +1041,25 @@ local function graph(tools: Tools, options: Options): Graph
         return self:matmul(name, input, weights)
       end
 
-      return chained(name, { self:matmul(`{name} product`, input, weights) }, steps, bias)
+      return layer(name, input, weights, { steps = steps, bias = bias })
     end,
     gru = function(self: Graph, name: string, input: Value, state: Value, weights: Recurrent): Value
       local function gate(kind: string, matrix: Weights, recurrent: Weights, bias: Weights?): Value
-        local given = self:matmul(`{name} {kind} input`, input, matrix)
-        local sum = self:matmul(`{name} {kind} sum`, state, recurrent, given)
-        return chained(`{name} {kind}`, { sum }, { { 'sigmoid' } }, bias)
+        local sums = self:matmul(`{name} {kind} input`, input, matrix)
+        return layer(`{name} {kind}`, state, recurrent, { added = sums, steps = { { 'sigmoid' } }, bias = bias })
       end
 
       local update = gate('update', weights.update, weights.updateState, weights.updateBias)
       local reset = gate('reset', weights.reset, weights.resetState, weights.resetBias)
-      local given = self:matmul(`{name} candidate input`, input, weights.candidate)
-      if weights.candidateBias then
-        given = chained(`{name} candidate biased`, { given }, {}, weights.candidateBias)
-      end
+      local sums = layer(`{name} candidate input`, input, weights.candidate, { bias = weights.candidateBias })
+      local candidate = layer(`{name} candidate`, state, weights.candidateState, {
+        bias = weights.recurrentBias,
+        steps = { { 'mul', 2 }, { 'add', 3 }, { 'tanh' } },
+        others = { reset, sums },
+      })
 
-      local recurrent = self:matmul(`{name} candidate state`, state, weights.candidateState)
-      local steps: { kernels.Step } = { { 'mul', 2 }, { 'add', 3 }, { 'tanh' } }
-      local candidate = chained(`{name} candidate`, { recurrent, reset, given }, steps, weights.recurrentBias)
       -- n + z·(state - n), which is (1 - z)·n + z·state.
-      steps = { { 'sub', 2 }, { 'mul', 3 }, { 'add', 2 } }
-      return chained(name, { state, candidate, update }, steps)
+      return chained(name, { state, candidate, update }, { { 'sub', 2 }, { 'mul', 3 }, { 'add', 2 } })
     end,
     softmax = function(_: Graph, name: string, input: Value): Value
       begin(name)

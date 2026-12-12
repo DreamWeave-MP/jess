@@ -941,24 +941,27 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     held = floats(heldBytes, #held)
     model:write('rows', givenBytes)
     model:write('state', heldBytes)
-    model:run(count)
-    local layered, stepped = floats(model:read 'layer', count * hidden), floats(model:read 'next', count * hidden)
-    for row = 0, count - 1 do
-      local entry: { number }, previous: { number } = {}, {}
-      table.move(given, row * inputs + 1, (row + 1) * inputs, 1, entry)
-      table.move(held, row * hidden + 1, (row + 1) * hidden, 1, previous)
-      local dense = product(layer, entry, plain.layer)
-      local update = product(states.update, previous, product(gates.update, entry, plain.update))
-      local reset = product(states.reset, previous, product(gates.reset, entry, plain.reset))
-      local fed = product(gates.candidate, entry, plain.candidate)
-      local recurrent = product(states.candidate, previous, plain.recurrent)
-      for column = 1, hidden do
-        local kept, forgot = sigmoid(update[column]), sigmoid(reset[column])
-        local candidate = math.tanh(fed[column] + forgot * recurrent[column])
-        local place = row * hidden + column
-        -- Sums of a few terms of under 3, and a tanh or sigmoid the device computes its own way.
-        expect(math.abs(layered[place] - math.tanh(dense[column])) <= 1e-4).toBe(true)
-        expect(math.abs(stepped[place] - ((1 - kept) * candidate + kept * previous[column])) <= 1e-4).toBe(true)
+    -- A run of one multiplies by a program of its own.
+    for _, total in { count, 1 } do
+      model:run(total)
+      local layered, stepped = floats(model:read 'layer', total * hidden), floats(model:read 'next', total * hidden)
+      for row = 0, total - 1 do
+        local entry: { number }, previous: { number } = {}, {}
+        table.move(given, row * inputs + 1, (row + 1) * inputs, 1, entry)
+        table.move(held, row * hidden + 1, (row + 1) * hidden, 1, previous)
+        local dense = product(layer, entry, plain.layer)
+        local update = product(states.update, previous, product(gates.update, entry, plain.update))
+        local reset = product(states.reset, previous, product(gates.reset, entry, plain.reset))
+        local fed = product(gates.candidate, entry, plain.candidate)
+        local recurrent = product(states.candidate, previous, plain.recurrent)
+        for column = 1, hidden do
+          local kept, forgot = sigmoid(update[column]), sigmoid(reset[column])
+          local candidate = math.tanh(fed[column] + forgot * recurrent[column])
+          local place = row * hidden + column
+          -- Sums of a few terms of under 3, and a tanh or sigmoid the device computes its own way.
+          expect(math.abs(layered[place] - math.tanh(dense[column])) <= 1e-4).toBe(true)
+          expect(math.abs(stepped[place] - ((1 - kept) * candidate + kept * previous[column])) <= 1e-4).toBe(true)
+        end
       end
     end
 
