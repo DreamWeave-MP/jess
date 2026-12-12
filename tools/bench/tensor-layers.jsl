@@ -1,0 +1,149 @@
+--!strict
+--[[
+What a dense layer and a gated recurrent unit of @jess/tensor take, beside the matrix multiplies in
+them alone, which no pass that does more could take less than:
+
+  jess run tools/bench/tensor-layers.jsl [low|high]
+
+A line is a shape: how many rows, of how many columns, to how many. `gpu` is the median of 41 runs of
+`GpuPlan:timings`, summed over the passes, and `run` that of 201 runs from `Model:run` until a read of
+its output is here, in a graph that isn't timed, so it holds what the CPU does for each pass too. Each
+is after 5 runs that warm the GPU up. It can't see how hot the GPU is or who else is using it. The
+driver isn't reported: note it with the numbers. A build without the verified toolchain is refused.
+]]
+
+local tensor = require '@jess/tensor'
+
+if not jess.bench.verified then
+  error('tensor layers bench: this jess was built without the verified toolchain: measure on a release', 0)
+end
+
+local Warm, Timed, Run = 5, 41, 201
+
+local asked = ...
+local device = jess.gpu.device { power = if asked == 'low' then 'low' else 'high' }
+local engine = tensor.engine(device)
+local arena = engine:arena()
+print(`{device.name} ({device.backend})`)
+
+local function median(list: { number }): number
+  table.sort(list)
+  return list[#list // 2 + 1]
+end
+
+--- Numbers of a pattern that isn't flat, small enough that no layer saturates.
+local function numbers(count: number): buffer
+  local bytes = buffer.create(count * 4)
+  for index = 0, count - 1 do
+    buffer.writef32(bytes, index * 4, math.sin(index * 0.618) * 0.1)
+  end
+
+  return bytes
+end
+
+local function weights(shape: { number }): tensor.Tensor
+  local made = arena:tensor('f32', shape)
+  made.buffer:write(made.offset, numbers(if #shape == 1 then shape[1] else shape[1] * shape[2]))
+  return made
+end
+
+type Build = (graph: tensor.Graph, input: tensor.Value) -> { tensor.Value }
+
+local function model(batch: number, columns: number, timed: boolean, build: Build): tensor.Model
+  local graph = engine:graph { name = 'layers', batch = batch, timed = timed }
+  for _, value in build(graph, graph:input('rows', columns)) do
+    graph:keep(value)
+  end
+
+  local made = graph:compile()
+  made:write('rows', numbers(batch * columns))
+  return made
+end
+
+local function measure(title: string, batch: number, columns: number, build: Build)
+  local timed = model(batch, columns, true, build)
+  local spent: { number } = {}
+  local passes = 0
+  for run = 1, Warm + Timed do
+    timed:run(batch)
+    local total = 0
+    passes = 0
+    for _, timing in timed.plans[1]:timings() or {} do
+      total += timing.ms or 0
+      passes += 1
+    end
+
+    if run > Warm then
+      table.insert(spent, total)
+    end
+  end
+
+  -- One number read back, so that the wait is for the GPU and not for a copy.
+  local plain = model(batch, columns, false, function(graph, input)
+    local values = build(graph, input)
+    table.insert(values, graph:sumRows('done', values[1]))
+    return values
+  end)
+
+  local whole: { number } = {}
+  for run = 1, Warm + Run do
+    local clock = os.clock()
+    plain:run(batch)
+    plain:read 'done'
+    if run > Warm then
+      table.insert(whole, (os.clock() - clock) * 1000)
+    end
+  end
+
+  print(string.format('%s: %d passes, gpu %.4f ms, run %.4f ms', title, passes, median(spent), median(whole)))
+end
+
+for _, shape in { { 1, 64, 64 }, { 64, 64, 64 }, { 1024, 64, 64 }, { 1024, 256, 256 }, { 16384, 32, 64 }, { 64, 1024, 1024 } } do
+  local batch, columns, rows = shape[1], shape[2], shape[3]
+  local matrix, bias = weights { rows, columns }, weights { rows }
+  local title = `{batch} rows, {columns} to {rows}`
+  measure(`matmul, {title}`, batch, columns, function(graph, input) return { graph:matmul('out', input, matrix) } end)
+
+  for _, activation in { 'relu', 'gelu' } do
+    measure(`dense {activation}, {title}`, batch, columns, function(graph, input)
+      return { graph:dense('out', input, matrix, bias, activation) }
+    end)
+  end
+end
+
+for _, shape in { { 1, 64 }, { 64, 64 }, { 1024, 64 }, { 1024, 256 } } do
+  local batch, size = shape[1], shape[2]
+  local unit: tensor.Recurrent = {
+    update = weights { size, size },
+    reset = weights { size, size },
+    candidate = weights { size, size },
+    updateState = weights { size, size },
+    resetState = weights { size, size },
+    candidateState = weights { size, size },
+    updateBias = weights { size },
+    resetBias = weights { size },
+    candidateBias = weights { size },
+    recurrentBias = weights { size },
+  }
+
+  local title = `{batch} rows of {size}`
+  -- The state is a value of its own, so that no pass reads it and the input as one.
+  local function stateOf(graph: tensor.Graph, input: tensor.Value): tensor.Value
+    return graph:chain('state', { input }, { { 'scale', 0.5 } })
+  end
+
+  -- In the order the unit makes them, and what each adds to.
+  measure(`six matmuls, {title}`, batch, size, function(graph, input)
+    local state = stateOf(graph, input)
+    return {
+      graph:matmul('update', state, unit.updateState, graph:matmul('update input', input, unit.update)),
+      graph:matmul('reset', state, unit.resetState, graph:matmul('reset input', input, unit.reset)),
+      graph:matmul('candidate', input, unit.candidate),
+      graph:matmul('recurrent', state, unit.candidateState),
+    }
+  end)
+
+  measure(`gru, {title}`, batch, size, function(graph, input)
+    return { graph:gru('out', input, stateOf(graph, input), unit) }
+  end)
+end

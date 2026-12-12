@@ -128,10 +128,10 @@ local function graphOf(given: Network, options: tensor.GraphOptions): tensor.Gra
   for index, layer in given.layers do
     local function name(part: string): string return `layer{index} {part}` end
 
-    local normal = graph:norm(name 'attention norm', state, layer.attentionNorm.tensor, Epsilon)
-    local query = graph:multiply(name 'query', normal, layer.query.tensor)
-    local key = graph:multiply(name 'key', normal, layer.key.tensor)
-    local value = graph:multiply(name 'value', normal, layer.value.tensor)
+    local normal = graph:rmsNorm(name 'attention norm', state, layer.attentionNorm.tensor, Epsilon)
+    local query = graph:matmul(name 'query', normal, layer.query.tensor)
+    local key = graph:matmul(name 'key', normal, layer.key.tensor)
+    local value = graph:matmul(name 'value', normal, layer.value.tensor)
     local seen = graph:attention(name 'attention', query, key, value, {
       heads = Heads,
       sharing = Sharing,
@@ -142,27 +142,27 @@ local function graphOf(given: Network, options: tensor.GraphOptions): tensor.Gra
     -- The first layer adds its residuals as it multiplies, the second in passes of their own.
     local fused = index == 1
     if fused then
-      state = graph:multiply(name 'output', seen, layer.output.tensor, state)
+      state = graph:matmul(name 'output', seen, layer.output.tensor, state)
     else
-      local told = graph:multiply(name 'output', seen, layer.output.tensor)
+      local told = graph:matmul(name 'output', seen, layer.output.tensor)
       state = graph:chain(name 'attention sum', { state, told }, { { 'add', 2 } })
     end
 
-    local inner = graph:norm(name 'hidden norm', state, layer.hiddenNorm.tensor, Epsilon)
-    local gate = graph:multiply(name 'gate', inner, layer.gate.tensor)
-    local up = graph:multiply(name 'up', inner, layer.up.tensor)
+    local inner = graph:rmsNorm(name 'hidden norm', state, layer.hiddenNorm.tensor, Epsilon)
+    local gate = graph:matmul(name 'gate', inner, layer.gate.tensor)
+    local up = graph:matmul(name 'up', inner, layer.up.tensor)
     local hidden = graph:chain(name 'hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
     if fused then
-      state = graph:multiply(name 'down', hidden, layer.down.tensor, state)
+      state = graph:matmul(name 'down', hidden, layer.down.tensor, state)
     else
-      local down = graph:multiply(name 'down', hidden, layer.down.tensor)
+      local down = graph:matmul(name 'down', hidden, layer.down.tensor)
       state = graph:chain(name 'hidden sum', { state, down }, { { 'add', 2 } })
     end
   end
 
   local last = graph:last('last', state)
-  local final = graph:norm('norm', last, given.norm.tensor, Epsilon)
-  local logits = graph:multiply('logits', final, given.embedding.tensor)
+  local final = graph:rmsNorm('norm', last, given.norm.tensor, Epsilon)
+  local logits = graph:matmul('logits', final, given.embedding.tensor)
   local best = graph:top('best', logits, 4)
   graph:keep(logits)
   graph:keep(best)
@@ -490,7 +490,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     expect(function()
       local made = graph()
-      made:multiply('gate', made:lookup('embedding', given.embedding.tensor), given.layers[1].down.tensor)
+      made:matmul('gate', made:lookup('embedding', given.embedding.tensor), given.layers[1].down.tensor)
     end).toThrow('bad\'s gate: a matrix of 32×64 can\'t multiply embedding, 32 a row')
 
     expect(function()
@@ -510,7 +510,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     expect(function()
       local made = graph()
-      made:norm('norm', made:lookup('embedding', given.embedding.tensor), given.embedding.tensor, 1e-5)
+      made:rmsNorm('norm', made:lookup('embedding', given.embedding.tensor), given.embedding.tensor, 1e-5)
     end).toThrow('bad\'s norm: takes f32 weights of 32, not f32 of 96×32')
 
     expect(function()
@@ -555,7 +555,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       local made = engine:graph { name = 'chain', positions = Positions, capacity = Capacity, limits = { bytes = bytes } }
       local state = made:lookup('embedding', given.embedding.tensor)
       for index = 1, 16 do
-        state = made:multiply(`step{index}`, state, given.layers[1].query.tensor)
+        state = made:matmul(`step{index}`, state, given.layers[1].query.tensor)
       end
 
       made:keep(state)
@@ -564,6 +564,647 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     chain(4 * 5120):compile()
     expect(function() chain(3 * 5120 - 1):compile() end).toThrow('the graph takes more than 15359 bytes')
+  end)
+
+  --- A batch graph that scores rows of 8 floats: two layers, a relu between them.
+  local function scorer(first: Matrix, second: Matrix, options: tensor.GraphOptions): tensor.Model
+    local graph = engine:graph(options)
+    local rows = graph:input('rows', 8)
+    local hidden = graph:chain('hidden', { graph:matmul('inner', rows, first.tensor) }, { { 'relu' } })
+    graph:keep(graph:matmul('scores', hidden, second.tensor))
+    return graph:compile()
+  end
+
+  suite.it('scores rows written to an input, a batch at a time', function()
+    local first, second = matrix('f32', 16, 8, 1), matrix('f32', 4, 16, 1)
+    local model = scorer(first, second, { batch = 6 })
+    local cut = scorer(first, second, { batch = 6, slices = 2 })
+    for _, count in { 6, 3, 1 } do
+      local values: { number } = {}
+      for index = 1, count * 8 do
+        values[index] = math.random() * 4 - 2
+      end
+
+      local written = words(values)
+      model:write('rows', written)
+      cut:write('rows', written)
+      model:run(count)
+      local later = model:readLater 'scores'
+      cut:run(count)
+      local scores = later:wait()
+      expect(buffer.tostring(cut:read 'scores')).toBe(buffer.tostring(scores))
+      for row = 0, count - 1 do
+        local input = table.move(values, row * 8 + 1, row * 8 + 8, 1, {})
+        local inner = multiply(first, { values = input, errors = table.create(8, 0) })
+        for index, value in inner.values do
+          inner.values[index] = math.max(value, 0)
+        end
+
+        local expected = multiply(second, inner)
+        for column = 1, 4 do
+          local found = buffer.readf32(scores, (row * 4 + column - 1) * 4)
+          expect(math.abs(found - expected.values[column]) <= expected.errors[column]).toBe(true)
+        end
+      end
+    end
+  end)
+
+  suite.it('refuses a batch it has no room for, or rows it wasn\'t given', function()
+    local first, second = matrix('f32', 16, 8, 1), matrix('f32', 4, 16, 1)
+    expect(function() engine:graph { batch = 4, positions = 4 } end).toThrow(
+      'takes a batch, or positions and a capacity, not both'
+    )
+    expect(function() engine:graph { name = 'none' } end).toThrow('none takes positions and a capacity, or a batch')
+    expect(function() engine:graph { batch = 0 } end).toThrow('takes a batch of 1 or more rows, not 0')
+    expect(function() engine:graph({ batch = 2 }):input('rows', 0) end).toThrow('rows: takes 1 or more columns a row, not 0')
+    expect(function()
+      local graph = engine:graph { name = 'rows', batch = 2 }
+      local rows = graph:input('rows', 32)
+      graph:attention('seen', rows, rows, rows, { heads = Heads, dimensions = Dimensions })
+    end).toThrow('rows\'s seen: attention takes positions and a capacity, and the graph is a batch')
+
+    local model = scorer(first, second, { name = 'scorer', batch = 6 })
+    expect(function() model:write('nothing', buffer.create(32)) end).toThrow('scorer has no input named nothing')
+    expect(function() model:write('rows', buffer.create(36)) end).toThrow(
+      'scorer\'s rows takes whole rows of 32 bytes, not 36 bytes'
+    )
+    expect(function() model:write('rows', buffer.create(0)) end).toThrow('not 0 bytes')
+    expect(function() model:write('rows', buffer.create(7 * 32)) end).toThrow('scorer\'s rows has room for 6 rows, not 7')
+    expect(function() model:run(1) end).toThrow('scorer runs 1 rows, and 0 were written to rows')
+    model:write('rows', buffer.create(3 * 32))
+    model:run(3)
+    expect(function() model:run(4) end).toThrow('scorer runs 4 rows, and 3 were written to rows')
+    expect(function() model:run(0) end).toThrow('scorer runs 1 to 6 positions inside 6, not 0 from 0')
+    expect(function() model:run(1.5) end).toThrow('not 1.5 from 0')
+    expect(function() model:run({ 1 }) end).toThrow('looks nothing up, so a run is given a count of rows, not indices')
+
+    local looking = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
+    expect(function() looking:run(1) end).toThrow('small looks up indices, so a run is given them, not a count')
+  end)
+
+  suite.it('normalizes rows, by their root mean square or less their mean, and makes probabilities of them', function()
+    local columns, count = 24, 5
+    local weight, bias = vector(columns), vector(columns)
+    local graph = engine:graph { batch = count }
+    local rows = graph:input('rows', columns)
+    graph:keep(graph:rmsNorm('root', rows, weight.tensor, Epsilon))
+    graph:keep(graph:layerNorm('layer', rows, weight.tensor, bias.tensor, Epsilon))
+    graph:keep(graph:softmax('chances', rows))
+    local model = graph:compile()
+    local values: { number } = {}
+    for index = 1, columns * count do
+      values[index] = math.random() * 6 - 3
+    end
+
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    model:write('rows', written)
+    model:run(count)
+    local chances: { number } = {}
+    for first = 1, columns * count, columns do
+      table.move(oracle.softmax(table.move(values, first, first + columns - 1, 1, {})), 1, columns, first, chances)
+    end
+
+    local expected: { [string]: { number } } = {
+      root = oracle.rmsNorm(values, columns, Epsilon, weight.values),
+      layer = oracle.layerNorm(values, columns, Epsilon, weight.values, bias.values),
+      chances = chances,
+    }
+
+    for name, wanted in expected do
+      local found = model:read(name)
+      for index, value in wanted do
+        -- A row's sums are of `columns` of them, each a few spacings off.
+        local allowed = (columns + 32) * Unit * 4 * (1 + math.abs(value))
+        local got = buffer.readf32(found, (index - 1) * 4)
+        if not (math.abs(got - value) <= allowed) then
+          error(`{name}: element {index} is {got}, not {value} within {allowed}`)
+        end
+      end
+    end
+  end)
+
+  suite.it('reduces each row to its sum, its mean, or its largest', function()
+    local columns, count = 40, 3
+    local graph = engine:graph { batch = 4 }
+    local rows = graph:input('rows', columns)
+    graph:keep(graph:sumRows('sums', rows))
+    graph:keep(graph:meanRows('means', rows))
+    graph:keep(graph:maxRows('largest', rows))
+    local model = graph:compile()
+    local values: { number } = {}
+    for index = 1, columns * count do
+      values[index] = math.random() * 6 - 3
+    end
+
+    values[columns + 7] = 0 / 0
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    model:write('rows', written)
+    model:run(count)
+    local reductions: { [string]: string } = { sums = 'sum', means = 'mean', largest = 'max' }
+    for name, reduce in reductions do
+      local found, expected = model:read(name), oracle.rows(values, columns, reduce)
+      for row, value in expected do
+        local got = buffer.readf32(found, (row - 1) * 4)
+        if value ~= value then
+          expect(got ~= got).toBe(true)
+        else
+          expect(math.abs(got - value) <= (columns + 16) * Unit * 3 * columns).toBe(true)
+        end
+      end
+    end
+  end)
+
+  suite.it('assigns each row to its nearest point, a step of k-means', function()
+    local columns, count, points = 6, 9, 4
+    local places = matrix('f32', points, columns, 8)
+    local graph = engine:graph { name = 'means', batch = count }
+    local rows = graph:input('rows', columns)
+    local apart = graph:distance('apart', rows, places.tensor)
+    graph:keep(apart)
+    graph:keep(graph:argminRows('nearest', apart))
+    local model = graph:compile()
+    local values: { number } = {}
+    for index = 1, columns * count do
+      values[index] = math.random() * 4 - 2
+    end
+
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    local centers: { number } = {}
+    for index = 1, points * columns do
+      centers[index] = buffer.readf32(places.bytes, (index - 1) * 4)
+    end
+
+    model:write('rows', written)
+    model:run(count)
+    local distances = oracle.distances(values, columns, centers)
+    local found, nearest = model:read 'apart', model:read 'nearest'
+    for index, value in distances do
+      expect(math.abs(buffer.readf32(found, (index - 1) * 4) - value) <= (columns + 4) * Unit * value).toBe(true)
+    end
+
+    -- The GPU picks from its own distances, which are the reference's within rounding.
+    local gpu: { number } = {}
+    for index in distances do
+      gpu[index] = buffer.readf32(found, (index - 1) * 4)
+    end
+
+    for row, place in oracle.argmin(gpu, points) do
+      expect(buffer.readu32(nearest, (row - 1) * 8)).toBe(place)
+    end
+
+    expect(function()
+      local other = engine:graph { name = 'means', batch = 1 }
+      other:distance('far', other:input('rows', columns), matrix('f32', points, columns + 1, 1).tensor)
+    end).toThrow(
+      'means\'s far: takes f32 points of 6, as rows has, not f32 of 7'
+    )
+  end)
+
+  suite.it('hears thousands of rows of samples in one run: spectra, mel bands, flux and centroids', function()
+    local size, count, bands, rate = 64, 2048, 8, 16000
+    local frequencies = size // 2 + 1
+    local filters = tensor.filterbank(size, bands, rate)
+    local held = device:buffer(math.ceil(buffer.len(filters) / 16) * 16, 'storage')
+    held:write(0, filters)
+    local graph = engine:graph { name = 'ears', batch = count }
+    local samples = graph:input('samples', size)
+    local spectrum = graph:spectrum('spectrum', samples)
+    graph:keep(spectrum)
+    graph:keep(graph:matmul('bands', spectrum, tensor.view(held, 0, 'f32', { bands, frequencies })))
+    graph:keep(graph:flux('flux', spectrum))
+    graph:keep(graph:centroid('centroid', spectrum, rate))
+    local model = graph:compile()
+    -- A tone that climbs row by row, and some noise.
+    local values: { number } = {}
+    for row = 0, count - 1 do
+      for sample = 0, size - 1 do
+        local tone = math.sin(2 * math.pi * (1 + row % 31) * sample / size)
+        values[row * size + sample + 1] = tone + (math.random() - 0.5) * 0.1
+      end
+    end
+
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    model:write('samples', written)
+    model:run(count)
+    local reads: { [string]: GpuRead } = {
+      spectrum = model:readLater 'spectrum',
+      bands = model:readLater 'bands',
+      flux = model:readLater 'flux',
+      centroid = model:readLater 'centroid',
+    }
+
+    local spectra = oracle.spectrum(values, size)
+    local weights: { number } = {}
+    for index = 1, bands * frequencies do
+      weights[index] = buffer.readf32(filters, (index - 1) * 4)
+    end
+
+    local energies: { number } = {}
+    for row = 0, count - 1 do
+      for band = 0, bands - 1 do
+        local sum = 0
+        for column = 1, frequencies do
+          sum += weights[band * frequencies + column] * spectra[row * frequencies + column]
+        end
+
+        table.insert(energies, sum)
+      end
+    end
+
+    -- Each sample is under 1.1, so a frequency's sum is under 71, off by a few spacings a stage.
+    local spread = (math.log(size, 2) + 8) * Unit * 71 * 4
+    local expected: { [string]: { values: { number }, allowed: (value: number) -> number } } = {
+      spectrum = { values = spectra, allowed = function() return spread end },
+      bands = { values = energies, allowed = function() return spread * frequencies end },
+      flux = { values = oracle.flux(spectra, frequencies), allowed = function() return spread * frequencies * 2 end },
+      centroid = {
+        values = oracle.centroid(spectra, frequencies, rate),
+        -- A row's magnitudes add up to 32 or more, which its error is shared out over.
+        allowed = function() return spread * frequencies * rate / 16 end,
+      },
+    }
+
+    for name, wanted in expected do
+      local found = reads[name]:wait()
+      for index, value in wanted.values do
+        local got = buffer.readf32(found, (index - 1) * 4)
+        if not (math.abs(got - value) <= wanted.allowed(value)) then
+          error(`{name}: element {index} is {got}, not {value}`)
+        end
+      end
+    end
+
+    expect(function()
+      local other = engine:graph { name = 'ears', batch = 1 }
+      other:spectrum('odd', other:input('three', 3))
+    end).toThrow(
+      'ears\'s odd: takes rows of a power of two of samples, and three has 3'
+    )
+  end)
+
+  suite.it('steps dense layers and a gated recurrent unit over a batch of rows', function()
+    local inputs, hidden, count = 6, 8, 5
+    local function floats(bytes: buffer, length: number): { number }
+      local values = table.create(length, 0)
+      for index = 1, length do
+        values[index] = buffer.readf32(bytes, (index - 1) * 4)
+      end
+
+      return values
+    end
+
+    local function vector(columns: number): (tensor.Tensor, { number })
+      local values: { number } = {}
+      for index = 1, columns do
+        values[index] = math.random() - 0.5
+      end
+
+      local held = device:buffer(math.ceil(columns / 4) * 16, 'storage')
+      local bytes = words(values)
+      held:write(0, bytes)
+      return tensor.view(held, 0, 'f32', { columns }), floats(bytes, columns)
+    end
+
+    -- Each output of `by`, a matrix, times `row`, and `bias`.
+    local function product(by: Matrix, row: { number }, bias: { number }?): { number }
+      local weights = floats(by.bytes, by.rows * by.columns)
+      local output: { number } = {}
+      for out = 1, by.rows do
+        local sum = if bias then bias[out] else 0
+        for column = 1, by.columns do
+          sum += weights[(out - 1) * by.columns + column] * row[column]
+        end
+
+        output[out] = sum
+      end
+
+      return output
+    end
+
+    local function sigmoid(value: number): number return 1 / (1 + math.exp(-value)) end
+    local layer = matrix('f32', hidden, inputs, 1)
+    local gates: { [string]: Matrix }, states: { [string]: Matrix } = {}, {}
+    local biases: { [string]: tensor.Tensor } = {}
+    local plain: { [string]: { number } } = {}
+    for _, kind in { 'update', 'reset', 'candidate' } do
+      gates[kind], states[kind] = matrix('f32', hidden, inputs, 1), matrix('f32', hidden, hidden, 1)
+    end
+
+    for _, kind in { 'layer', 'update', 'reset', 'candidate', 'recurrent' } do
+      biases[kind], plain[kind] = vector(hidden)
+    end
+
+    local graph = engine:graph { name = 'cells', batch = count }
+    local rows, state = graph:input('rows', inputs), graph:input('state', hidden)
+    graph:keep(graph:dense('layer', rows, layer.tensor, biases.layer, 'tanh'))
+    graph:keep(graph:gru('next', rows, state, {
+      update = gates.update.tensor,
+      reset = gates.reset.tensor,
+      candidate = gates.candidate.tensor,
+      updateState = states.update.tensor,
+      resetState = states.reset.tensor,
+      candidateState = states.candidate.tensor,
+      updateBias = biases.update,
+      resetBias = biases.reset,
+      candidateBias = biases.candidate,
+      recurrentBias = biases.recurrent,
+    }))
+
+    local model = graph:compile()
+    local given: { number }, held: { number } = {}, {}
+    for index = 1, count * inputs do
+      given[index] = math.random() * 2 - 1
+    end
+
+    for index = 1, count * hidden do
+      held[index] = math.random() * 2 - 1
+    end
+
+    local givenBytes, heldBytes = words(given), words(held)
+    given = floats(givenBytes, #given)
+    held = floats(heldBytes, #held)
+    model:write('rows', givenBytes)
+    model:write('state', heldBytes)
+    -- A run of one multiplies by a program of its own.
+    for _, total in { count, 1 } do
+      model:run(total)
+      local layered, stepped = floats(model:read 'layer', total * hidden), floats(model:read 'next', total * hidden)
+      for row = 0, total - 1 do
+        local entry: { number }, previous: { number } = {}, {}
+        table.move(given, row * inputs + 1, (row + 1) * inputs, 1, entry)
+        table.move(held, row * hidden + 1, (row + 1) * hidden, 1, previous)
+        local dense = product(layer, entry, plain.layer)
+        local update = product(states.update, previous, product(gates.update, entry, plain.update))
+        local reset = product(states.reset, previous, product(gates.reset, entry, plain.reset))
+        local fed = product(gates.candidate, entry, plain.candidate)
+        local recurrent = product(states.candidate, previous, plain.recurrent)
+        for column = 1, hidden do
+          local kept, forgot = sigmoid(update[column]), sigmoid(reset[column])
+          local candidate = math.tanh(fed[column] + forgot * recurrent[column])
+          local place = row * hidden + column
+          -- Sums of a few terms of under 3, and a tanh or sigmoid the device computes its own way.
+          expect(math.abs(layered[place] - math.tanh(dense[column])) <= 1e-4).toBe(true)
+          expect(math.abs(stepped[place] - ((1 - kept) * candidate + kept * previous[column])) <= 1e-4).toBe(true)
+        end
+      end
+    end
+
+    expect(function()
+      local other = engine:graph { name = 'cells', batch = 1 }
+      other:dense('bad', other:input('rows', inputs), layer.tensor, nil, 'add')
+    end).toThrow(
+      'cells\'s bad: its add takes 1 inputs and 0 numbers, not 0 of them'
+    )
+  end)
+
+  suite.it('steps k-means, finds each row\'s nearest few, and turns rows into columns', function()
+    local columns, batch, count, points = 5, 40, 33, 4
+    local places = matrix('f32', points, columns, 8)
+    local graph = engine:graph { name = 'groups', batch = batch }
+    local rows = graph:input('rows', columns)
+    local apart = graph:distance('apart', rows, places.tensor)
+    local nearest = graph:argminRows('nearest', apart)
+    local means = graph:means('means', rows, nearest, points)
+    local turned = graph:transpose('turned', rows)
+    graph:keep(apart)
+    graph:keep(nearest)
+    graph:keep(means)
+    graph:keep(graph:leastRows('closest', apart, 3))
+    graph:keep(turned)
+    -- A value of rows of its own goes on through the nodes that take a row at a time.
+    graph:keep(graph:sumRows('totals', turned))
+    graph:keep(graph:chain('scaled', { means }, { { 'scale', 2 } }))
+    local model = graph:compile()
+    local values: { number } = {}
+    for index = 1, columns * count do
+      values[index] = math.random() * 4 - 2
+    end
+
+    local written = words(values)
+    for index in values do
+      values[index] = buffer.readf32(written, (index - 1) * 4)
+    end
+
+    model:write('rows', written)
+    model:run(count)
+    local function floats(name: string, length: number): { number }
+      local bytes, found = model:read(name), table.create(length, 0)
+      for index = 1, length do
+        found[index] = buffer.readf32(bytes, (index - 1) * 4)
+      end
+
+      return found
+    end
+
+    local function words(name: string, length: number): { number }
+      local bytes, found = model:read(name), table.create(length, 0)
+      for index = 1, length do
+        found[index] = buffer.readu32(bytes, (index - 1) * 4)
+      end
+
+      return found
+    end
+
+    -- Assignments are held to the GPU's own distances, which are the reference's within rounding.
+    local distances = floats('apart', count * points)
+    local centers: { number } = {}
+    for index = 1, points * columns do
+      centers[index] = buffer.readf32(places.bytes, (index - 1) * 4)
+    end
+
+    -- Squares of differences of at most 10, five of them: a few spacings of 500.
+    for index, value in oracle.distances(values, columns, centers) do
+      expect(math.abs(distances[index] - value) <= (columns + 4) * Unit * 500).toBe(true)
+    end
+
+    local assigned = oracle.argmin(distances, points)
+    local nearestWords = words('nearest', count * 2)
+    for row, place in assigned do
+      expect(nearestWords[(row - 1) * 2 + 1]).toBe(place)
+    end
+
+    local closest = words('closest', count * 6)
+    for place, expected in oracle.least(distances, points, 3) do
+      expect(closest[(place - 1) * 2 + 1]).toBe(expected)
+    end
+
+    -- Counts exactly; means of at most 33 numbers of under 2, added in any order, within a spacing of 2
+    -- for each, and one for the division.
+    local wanted = oracle.means(values, columns, assigned, points)
+    local found, scaled = floats('means', #wanted), floats('scaled', #wanted)
+    for index, value in wanted do
+      if index % (columns + 1) == 0 then
+        expect(found[index]).toBe(value)
+      else
+        expect(math.abs(found[index] - value) <= (count + 2) * Unit * 2).toBe(true)
+      end
+
+      expect(scaled[index]).toBe(found[index] * 2)
+    end
+
+    -- The batch's rows past the run's are 0.
+    local padded = table.clone(values)
+    for index = #values + 1, columns * batch do
+      padded[index] = 0
+    end
+
+    expect(floats('turned', columns * batch)).toEqual(oracle.transpose(padded, columns))
+    local totals = floats('totals', columns)
+    for column = 1, columns do
+      local sum = 0
+      for row = 0, count - 1 do
+        sum += values[row * columns + column]
+      end
+
+      expect(math.abs(totals[column] - sum) <= 40 * Unit * 66).toBe(true)
+    end
+
+    expect(function()
+      local other = engine:graph { name = 'groups', batch = 4 }
+      other:matmul('wide', other:transpose('turned', other:input('rows', 4)), places.tensor)
+    end).toThrow('groups\'s wide: takes the rows of a run or one, and turned has 4 of its own')
+
+    expect(function()
+      local other = engine:graph { name = 'groups', batch = 1 }
+      other:leastRows('many', other:input('rows', 4), 5)
+    end).toThrow('groups\'s many: takes from 1 to the 4 of a row, not 5')
+  end)
+
+  suite.it('turns and groups a product it does not keep, at every count, cut or not', function()
+    local width, batch = 8, 64
+    local weights = matrix('f32', width, width, 1)
+    local matrixValues: { number } = {}
+    for index = 1, width * width do
+      matrixValues[index] = buffer.readf32(weights.bytes, (index - 1) * 4)
+    end
+
+    for _, slices in { 1, 2 } do
+      local graph = engine:graph { name = 'turns', batch = batch, slices = slices }
+      local product = graph:matmul('product', graph:input('rows', width), weights.tensor)
+      graph:keep(graph:transpose('turned', product))
+      graph:keep(graph:means('groups', product, graph:argminRows('nearest', product), width))
+      graph:keep(graph:distance('apart', product, weights.tensor))
+      local model = graph:compile()
+      for _, count in { 64, 7, 1, 64 } do
+        -- Rows past the run hold what a run of all of them left: far from anything this one makes.
+        local values: { number } = {}
+        for index = 1, width * count do
+          values[index] = if count == batch then 1000 + index else math.random() * 2 - 1
+        end
+
+        local written = words(values)
+        model:write('rows', written)
+        model:run(count)
+        local turned, groups = model:read 'turned', model:read 'groups'
+        local products: { number } = {}
+        for row = 0, batch - 1 do
+          for column = 0, width - 1 do
+            local found = buffer.readf32(turned, (column * batch + row) * 4)
+            if row >= count then
+              expect(found).toBe(0)
+              continue
+            end
+
+            local sum, size = 0, 0
+            for inner = 1, width do
+              local term = matrixValues[column * width + inner] * buffer.readf32(written, (row * width + inner - 1) * 4)
+              sum += term
+              size += math.abs(term)
+            end
+
+            if not (math.abs(found - sum) <= (width + 2) * Unit * size) then
+              error(`{slices} slices, {count} rows: turned row {row}, column {column} is {found}, not {sum}`)
+            end
+
+            products[row * width + column + 1] = found
+          end
+        end
+
+        -- Groups are held to the GPU's own products: their counts exactly, and their means within a
+        -- spacing of the largest product for each row added.
+        local largest = 0
+        for _, value in products do
+          largest = math.max(largest, math.abs(value))
+        end
+
+        local wanted = oracle.means(products, width, oracle.argmin(products, width), width)
+        for index, value in wanted do
+          local found = buffer.readf32(groups, (index - 1) * 4)
+          if index % (width + 1) == 0 then
+            expect(found).toBe(value)
+          elseif not (math.abs(found - value) <= (count + 2) * Unit * largest) then
+            error(`{slices} slices, {count} rows: group number {index} is {found}, not {value}`)
+          end
+        end
+
+        -- Distances from the run's products to the rows of the weights, a square of up to twice the
+        -- largest of either for each column.
+        local apart = model:read 'apart'
+        local spread = math.max(largest, 1)
+        for index, value in oracle.distances(products, width, matrixValues) do
+          local found = buffer.readf32(apart, (index - 1) * 4)
+          if not (math.abs(found - value) <= (width + 4) * Unit * 4 * spread * spread * width) then
+            error(`{slices} slices, {count} rows: distance number {index} is {found}, not {value}`)
+          end
+        end
+      end
+    end
+  end)
+
+  suite.it('refuses a batch a position, a compiled graph more nodes, and a means any assignment', function()
+    local weights = matrix('f32', 4, 4, 1)
+    local graph = engine:graph { name = 'strict', batch = 4 }
+    local rows = graph:input('rows', 4)
+    local layer = graph:dense('layer', rows, weights.tensor)
+    -- A dense layer of nothing more than its product makes nothing more, so its name is free.
+    graph:input('layer product', 4)
+    expect(function() graph:chain('mixed', { rows, graph:sumRows('sums', graph:transpose('turned', rows)) }, {}) end).toThrow(
+      'strict\'s mixed: sums is 1 a row, and rows 4'
+    )
+
+    local single = graph:last('single', rows)
+    expect(function() graph:chain('mixed', { rows, single }, {}) end).toThrow(
+      'strict\'s mixed: single has one row, and rows a row for each position'
+    )
+
+    expect(function() graph:means('groups', rows, graph:input('pairs', 2), 4) end).toThrow(
+      'strict\'s groups: takes an assignment argminRows or a leastRows of 1 made, and pairs isn\'t one'
+    )
+
+    expect(function() graph:means('groups', rows, graph:leastRows('nearest', rows, 2), 4) end).toThrow(
+      'strict\'s groups: takes an assignment argminRows or a leastRows of 1 made, and nearest isn\'t one'
+    )
+
+    graph:keep(graph:means('groups', rows, graph:leastRows('first', rows, 1), 4))
+    graph:keep(layer)
+    local model = graph:compile()
+    expect(function() graph:input('late', 4) end).toThrow('strict\'s late: the graph is compiled, and takes no more nodes')
+    expect(function() graph:keep(rows) end).toThrow('strict\'s keep: the graph is compiled, and keeps nothing more')
+    model:write('rows', words { 1, 2, 3, 4, 5, 6, 7, 8 })
+    model:write('layer product', words { 1, 2, 3, 4, 5, 6, 7, 8 })
+    model:write('pairs', words { 1, 2, 3, 4 })
+    expect(function() model:run(2, 2) end).toThrow(
+      'strict is a batch, whose rows have no positions: a run starts at none, not 2'
+    )
+
+    model:run(2)
+    model:run(2, 0)
   end)
 
   suite.it('refuses positions past what it has room for', function()
@@ -603,12 +1244,13 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local model = graph:compile()
     model:run({ 0, 1 }, 0)
     device:commit()
-    -- Room for the run's four buffers, and not for its workgroups. What fills it makes nothing on
-    -- the GPU: tens of thousands of writes leave a driver of some machines stuck.
+    -- Room for the run's three buffers (its indices, first position and last row), and not for its
+    -- workgroups. What fills it makes nothing on the GPU: tens of thousands of writes leave a driver
+    -- of some machines stuck.
     local filler = engine:graph { positions = 1, capacity = 1 }
     filler:keep(filler:lookup('rows', embedding.tensor))
     local plan = filler:compile().plans[1]
-    while device.room.changes > 4 do
+    while device.room.changes > 3 do
       plan:setWorkgroups(plan.order[1], 1)
     end
 
@@ -673,7 +1315,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local graph = engine:graph { name = 'small', positions = 2, capacity = 4 }
     local state = graph:lookup('embedding', given.embedding.tensor)
     for number, epsilon in { 0, -1, 0 / 0, 1e-300, 2 } do
-      expect(function() graph:norm(`norm {number}`, state, given.norm.tensor, epsilon) end).toThrow('its epsilon is')
+      expect(function() graph:rmsNorm(`norm {number}`, state, given.norm.tensor, epsilon) end).toThrow('its epsilon is')
     end
 
     for number, base in { 0, -1, 0 / 0, 1e300 } do
@@ -695,7 +1337,7 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       graph:attention('seen', state, state, state, { heads = Heads, dimensions = Dimensions })
     end).toThrow('another node has its name')
     local final = graph:last('final', state)
-    expect(function() graph:multiply('mixed', state, given.layers[1].query.tensor, final) end)
+    expect(function() graph:matmul('mixed', state, given.layers[1].query.tensor, final) end)
       .toThrow("final isn't a value of 32 a row for each row of")
     expect(function() graph:top('best', final, 513) end).toThrow('at most 512')
     expect(function() engine:graph { positions = 1, capacity = 4, slices = 2 ^ 40 } end).toThrow('slices')

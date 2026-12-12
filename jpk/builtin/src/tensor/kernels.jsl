@@ -810,6 +810,50 @@ end
 --- holds, and the workgroup's size.
 type EachLayout = { lanes: number, count: number, size: number }
 
+--- What a multiply does to each sum before it writes it, as a chain after it would: `bias` added,
+--- then `steps`, whose inputs past the first are bound as `input2` and on.
+export type Finish = { steps: { Step }, inputs: number, bias: boolean? }
+
+local applied: (
+  result: ShaderExpr,
+  steps: { Step },
+  vectors: boolean,
+  input: (number: string | number) -> ShaderExpr
+) -> ShaderExpr
+
+--- `sum`, of column `column` and element `place` of the output, finished.
+local function finished(frame: Frame, finish: Finish?, sum: ShaderExpr, column: ShaderExpr, place: ShaderExpr): ShaderExpr
+  if not finish then
+    return sum
+  end
+
+  local result = if finish.bias then sum + frame.pass.bias[column] else sum
+  return applied(result, finish.steps, false, function(number)
+    return if tonumber(number) == 1 then sum else frame.pass[`input{number}`][place]
+  end)
+end
+
+local function finishing(finish: Finish?, reads: { [string]: ShaderType }): string
+  if not finish then
+    return ''
+  end
+
+  local names: { string } = {}
+  for index = 2, finish.inputs do
+    reads[`input{index}`] = shader.float
+  end
+
+  if finish.bias then
+    reads.bias = shader.float
+  end
+
+  for _, step in finish.steps do
+    table.insert(names, `{step[1]}:{table.concat(table.move(step, 2, #step, 1, {}), ',')}`)
+  end
+
+  return ` then{if finish.bias then ' a bias' else ''} {table.concat(names, ' ')}`
+end
+
 --- The layout of a matrix of `format` and `columns`, in a pass that multiplies `rows` rows in all.
 local function eachLayout(format: formats.Format, rows: number, columns: number): EachLayout
   local _, units = unitsOf(format, columns)
@@ -848,6 +892,7 @@ type EachPart = {
   phase: number,
   packed: boolean,
   added: boolean,
+  finish: Finish?,
   subgroup: number?,
   weights: string,
   output: string,
@@ -910,7 +955,8 @@ local function multiplyRows(
         shader.when(shader.less(row, uint(rows)), function()
           local place = frame.group.y * uint(total) + part.first(frame) + row
           local found = sum(number)
-          shader.write(frame.pass[part.output], place, if added then found + frame.pass.added[place] else found)
+          local whole = if added then found + frame.pass.added[place] else found
+          shader.write(frame.pass[part.output], place, finished(frame, part.finish, whole, part.first(frame) + row, place))
         end)
       end
     end)
@@ -1145,7 +1191,8 @@ local function multiplyEach(
   phase: number,
   packed: boolean,
   added: boolean,
-  subgroup: number?
+  subgroup: number?,
+  finish: Finish?
 ): Kernel
   local layout = eachLayout(format, rows, columns)
   local part: EachPart = {
@@ -1156,6 +1203,7 @@ local function multiplyEach(
     phase = phase,
     packed = packed,
     added = added,
+    finish = finish,
     subgroup = subgroup,
     weights = 'weights',
     output = 'output',
@@ -1163,13 +1211,16 @@ local function multiplyEach(
     first = atY,
   }
 
+  local reads: { [string]: ShaderType } = { input = elementOf(columns), weights = shader.uint }
+  if added then
+    reads.added = shader.float
+  end
+
   return compute(
-    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {layout.count} of {layout.lanes} by {subgroup or 1}{if added then ' added' else ''}`,
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {packed} each {layout.count} of {layout.lanes} by {subgroup or 1}{if added then ' added' else ''}{finishing(finish, reads)}`,
     { layout.size },
     true,
-    if added
-      then { input = elementOf(columns), weights = shader.uint, added = shader.float }
-      else { input = elementOf(columns), weights = shader.uint },
+    reads,
     { output = shader.float },
     function(frame) multiplyRows(part, layout, frame, frame.group.x) end,
     function(positions) return { eachGroups(rows, layout), positions } end
@@ -1285,6 +1336,7 @@ function kernels.multiply(spec: {
   packed: boolean,
   added: boolean?,
   subgroup: number?,
+  finish: Finish?,
 }): Kernel
   local format, rows, columns = formats.of(spec.format), spec.rows, spec.columns
   local total, phase, together = spec.total or rows, spec.phase or 0, spec.together or 1
@@ -1383,7 +1435,8 @@ function kernels.multiply(spec: {
     for number, sum in sums do
       local function write()
         local place = (if size == 1 then position else position + uint(number - 1)) * uint(total) + frame.at.y + row
-        shader.write(frame.pass.output, place, if spec.added then sum.value + frame.pass.added[place] else sum.value)
+        local whole = if spec.added then sum.value + frame.pass.added[place] else sum.value
+        shader.write(frame.pass.output, place, finished(frame, spec.finish, whole, frame.at.y + row, place))
       end
 
       if left then
@@ -1395,11 +1448,11 @@ function kernels.multiply(spec: {
   end
 
   if together == 1 then
-    return multiplyEach(format, rows, columns, total, phase, spec.packed, spec.added == true, spec.subgroup)
+    return multiplyEach(format, rows, columns, total, phase, spec.packed, spec.added == true, spec.subgroup, spec.finish)
   end
 
   return compute(
-    `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed} by {together}{if spec.added then ' added' else ''}`,
+    `multiply {format.name} {rows}x{columns} of {total} +{phase} {spec.packed} by {together}{if spec.added then ' added' else ''}{finishing(spec.finish, reads)}`,
     { WorkgroupSize },
     true,
     reads,
@@ -1487,50 +1540,306 @@ local function one(value: ShaderExpr, vectors: boolean): ShaderExpr
   return if vectors then shader.vec4(value, value, value, value) else value
 end
 
---- The steps that take another input or a number.
-local Arithmetic: { [string | number]: boolean } = {
-  add = true,
-  sub = true,
-  mul = true,
-  scale = true,
-}
+--- What a step of a chain takes after its name: so many inputs by number, then so many numbers.
+export type StepShape = { inputs: number, numbers: number }
 
---- What is negative made 0, and a NaN kept: what gave it is wrong, and 0 would say otherwise. It
---- is judged by its bits, since a driver may take a float for never a NaN, and `x < 0` for `max`.
-local function relu(value: ShaderExpr, vectors: boolean): ShaderExpr
-  local function each(part: ShaderExpr): ShaderExpr
-    -- Below 0x80000000 a float is positive, and past 0xff800000 a NaN; this wraps both past it.
-    local bits = shader.bitcastUint(part)
-    local negative = shader.less(bits - uint(0x80000000), uint(0x7f800001))
-    return shader.bitcastFloat(shader.select(negative, uint(0), bits))
-  end
+-- A float's bits: the quiet NaN a step makes, an infinity, and its sign.
+local NotANumber, Infinity, Sign = 0x7fc00000, 0x7f800000, 0x80000000
 
-  if not vectors then
-    return each(value)
-  end
+local function floatBits(value: ShaderExpr): ShaderExpr return shader.var(shader.bitcastUint(value)).value end
 
-  return shader.vec4(each(value.x), each(value.y), each(value.z), each(value.w))
+local function float(bits: ShaderExpr | number): ShaderExpr
+  return shader.bitcastFloat(if type(bits) == 'number' then uint(bits) else bits)
 end
 
-local Activations: { [string | number]: (value: ShaderExpr, vectors: boolean) -> ShaderExpr } = {
-  relu = relu,
-  silu = function(value) return value / (shader.exp(-value) + 1) end,
-  sigmoid = function(value) return (value * 0 + 1) / (shader.exp(-value) + 1) end,
-  tanh = function(value) return shader.tanh(value) end,
-  gelu = function(value)
+--- A number as the float nearest it, made from its bits: a compiler may flush a subnormal literal
+--- to 0, and never a bit pattern.
+local function constant(value: number): ShaderExpr
+  local bytes = buffer.create(4)
+  buffer.writef32(bytes, 0, value)
+  return float(buffer.readu32(bytes, 0))
+end
+
+local function isNaN(bits: ShaderExpr): ShaderExpr
+  return shader.greater(shader.bitAnd(bits, uint(0x7fffffff)), uint(Infinity))
+end
+
+local function isZero(bits: ShaderExpr): ShaderExpr return shader.equal(shader.bitAnd(bits, uint(0x7fffffff)), uint(0)) end
+
+local function isInfinite(bits: ShaderExpr): ShaderExpr
+  return shader.equal(shader.bitAnd(bits, uint(0x7fffffff)), uint(Infinity))
+end
+
+local function isNegative(bits: ShaderExpr): ShaderExpr return shader.greaterEqual(bits, uint(Sign)) end
+
+--- The bits of a float as a key whole numbers order as the floats do: a negative one's bits turned,
+--- another's with the top bit set, -0 as +0, and a NaN past every other. Made by adding and taking
+--- away, not by masks: a driver that sees a float's sign set or cleared may do it as a float, and
+--- flush a subnormal to 0 on the way.
+local function keyOf(bits: ShaderExpr): ShaderExpr
+  local unnumbered = shader.logicalAnd(
+    shader.greater(bits, uint(Infinity)),
+    shader.logicalOr(shader.less(bits, uint(Sign)), shader.greater(bits, uint(Sign + Infinity)))
+  )
+
+  local negative = shader.greater(bits, uint(Sign))
+  -- -0 is past what top bit adding sets: its remainder is +0's.
+  local key = shader.select(negative, uint(0xffffffff) - bits, bits % uint(Sign) + uint(Sign))
+  return shader.select(unnumbered, uint(0xffffffff), key)
+end
+
+--- The lesser of two floats, or with `greater` the greater: a NaN if either is one, the first
+--- NaN, and of two zeros -0 for the lesser and +0 for the greater. Judged by bits, since a driver
+--- may take a float for never a NaN, or a subnormal for 0.
+local function extreme(one: ShaderExpr, other: ShaderExpr, greater: boolean): ShaderExpr
+  local left, right = floatBits(one), floatBits(other)
+  local leftKey, rightKey = keyOf(left), keyOf(right)
+  local first = if greater then shader.greater(leftKey, rightKey) else shader.less(leftKey, rightKey)
+  local second = if greater then shader.less(leftKey, rightKey) else shader.greater(leftKey, rightKey)
+  -- Equals have the same bits, but for zeros: either sign makes -0 lesser, and both +0 greater.
+  local tied = if greater then shader.bitAnd(left, right) else shader.bitOr(left, right)
+  local chosen = shader.select(first, left, shader.select(second, right, tied))
+  local lost = shader.select(isNaN(left), left, right)
+  return float(shader.select(shader.logicalOr(isNaN(left), isNaN(right)), lost, chosen))
+end
+
+--- `body` over each of four components of `values` where they are vectors, else over them.
+local function componentwise(values: { ShaderExpr }, vectors: boolean, body: (parts: { ShaderExpr }) -> ShaderExpr): ShaderExpr
+  if not vectors then
+    return body(values)
+  end
+
+  local made: { ShaderExpr } = {}
+  for _, component in { 'x', 'y', 'z', 'w' } do
+    local parts: { ShaderExpr } = {}
+    for index, value in values do
+      parts[index] = value[component]
+    end
+
+    table.insert(made, body(parts))
+  end
+
+  return shader.vec4(made[1], made[2], made[3], made[4])
+end
+
+--- A step over one element of each of its operands: the result so far, then its inputs, given its
+--- numbers. Whatever WGSL leaves to the device at a zero, an infinity or a NaN is decided by bits
+--- here, as IEEE 754 decides it.
+type Elementwise = (parts: { ShaderExpr }, numbers: { number }) -> ShaderExpr
+
+--- e to `value`, with what WGSL leaves to the device settled: a NaN kept, -∞ to +0, and +∞ and
+--- whatever overflows the largest float to +∞.
+local function exp(value: ShaderExpr): ShaderExpr
+  local bits = floatBits(value)
+  local overflows = shader.greaterEqual(value, shader.float(88.72283935546875))
+  local result = shader.select(overflows, float(Infinity), shader.exp(value))
+  result = shader.select(shader.equal(bits, uint(Sign + Infinity)), shader.float(0), result)
+  return shader.select(isNaN(bits), value, result)
+end
+
+--- The hyperbolic tangent of `value`, a NaN kept: ±1 past ±10, where the float rounds to ±1
+--- anyway and a device's own may overflow on the way.
+local function tanh(value: ShaderExpr): ShaderExpr
+  local bits = floatBits(value)
+  local unit = float(shader.bitOr(shader.bitAnd(bits, uint(Sign)), uint(0x3f800000)))
+  local result = shader.select(shader.greater(shader.abs(value), shader.float(10)), unit, shader.tanh(value))
+  -- A zero and a NaN are their own: some compilers take -0 for +0.
+  return shader.select(shader.logicalOr(isZero(bits), isNaN(bits)), value, result)
+end
+
+local Elementwise: { [string]: Elementwise } = {
+  -- What is negative made 0, and a NaN kept: what gave it is wrong, and 0 would say otherwise.
+  relu = function(parts)
+    local bits = floatBits(parts[1])
+    -- Below 0x80000000 a float is positive, and past 0xff800000 a NaN; this wraps both past it.
+    local negative = shader.less(bits - uint(Sign), uint(0x7f800001))
+    return float(shader.select(negative, uint(0), bits))
+  end,
+  silu = function(parts)
+    local value = parts[1]
+    -- -∞ times a sigmoid of 0 is -0, where the quotient would be ∞ over ∞.
+    local bits = floatBits(value)
+    local result = shader.select(shader.equal(bits, uint(Sign + Infinity)), float(Sign), value / (exp(-value) + 1))
+    -- A zero is its own, which some compilers would make +0.
+    return shader.select(isZero(bits), value, result)
+  end,
+  sigmoid = function(parts)
+    local value = parts[1]
+    return shader.select(isNaN(floatBits(value)), value, 1 / (exp(-value) + 1))
+  end,
+  tanh = function(parts) return tanh(parts[1]) end,
+  gelu = function(parts)
+    local value = parts[1]
     local cubed = value * value * value * 0.044715
-    return value * 0.5 * (shader.tanh((value + cubed) * math.sqrt(2 / math.pi)) + 1)
+    local inner = shader.var((value + cubed) * math.sqrt(2 / math.pi)).value
+    local result = value * 0.5 * (tanh(inner) + 1)
+    -- Where tanh is -1, it is -0: so said, since a compiler may part the product and cancel its
+    -- halves to +0, and since toward -∞ the product would be a NaN. A zero is its own.
+    local bits = floatBits(value)
+    result = shader.select(shader.less(inner, shader.float(-10)), float(Sign), result)
+    return shader.select(isZero(bits), value, result)
+  end,
+  abs = function(parts) return float(shader.bitAnd(floatBits(parts[1]), uint(0x7fffffff))) end,
+  exp = function(parts) return exp(parts[1]) end,
+  log = function(parts)
+    local value = parts[1]
+    local bits = floatBits(value)
+    local result = shader.select(shader.equal(bits, uint(Infinity)), float(Infinity), shader.log(value))
+    result = shader.select(isNegative(bits), float(NotANumber), result)
+    result = shader.select(isZero(bits), float(Sign + Infinity), result)
+    return shader.select(isNaN(bits), value, result)
+  end,
+  sqrt = function(parts)
+    local value = parts[1]
+    local bits = floatBits(value)
+    local result = shader.select(shader.equal(bits, uint(Infinity)), float(Infinity), shader.sqrt(value))
+    result = shader.select(isNegative(bits), float(NotANumber), result)
+    -- Each zero is its own root.
+    return shader.select(shader.logicalOr(isZero(bits), isNaN(bits)), value, result)
+  end,
+  rsqrt = function(parts)
+    local value = parts[1]
+    local bits = floatBits(value)
+    local result = shader.select(shader.equal(bits, uint(Infinity)), float(0), shader.inverseSqrt(value))
+    result = shader.select(isNegative(bits), float(NotANumber), result)
+    -- +0 gives +∞, and -0 -∞.
+    result = shader.select(isZero(bits), float(shader.bitOr(bits, uint(Infinity))), result)
+    return shader.select(isNaN(bits), value, result)
+  end,
+  div = function(parts)
+    local one, other = parts[1], parts[2]
+    local left, right = floatBits(one), floatBits(other)
+    local sign = shader.bitAnd(shader.bitXor(left, right), uint(Sign))
+    local infinite = float(shader.bitOr(sign, uint(Infinity)))
+    local result = shader.select(isInfinite(right), float(sign), one / other)
+    result = shader.select(isInfinite(left), infinite, result)
+    local undefined = shader.logicalOr(
+      shader.logicalAnd(isInfinite(left), isInfinite(right)),
+      shader.logicalAnd(isZero(left), isZero(right))
+    )
+    result = shader.select(isZero(right), infinite, result)
+    result = shader.select(undefined, float(NotANumber), result)
+    result = shader.select(isNaN(right), other, result)
+    return shader.select(isNaN(left), one, result)
+  end,
+  min = function(parts) return extreme(parts[1], parts[2], false) end,
+  max = function(parts) return extreme(parts[1], parts[2], true) end,
+  clamp = function(parts, numbers)
+    return extreme(extreme(parts[1], constant(numbers[1]), true), constant(numbers[2]), false)
+  end,
+  -- A condition above 0 keeps the result; 0, -0, a negative and a NaN take `other`. Above 0 is
+  -- from 1 to the bits of +∞, which taking 1 away wraps 0 out of.
+  where = function(parts)
+    local above = shader.less(floatBits(parts[2]) - uint(1), uint(Infinity))
+    return shader.select(above, parts[1], parts[3])
   end,
 }
 
+--- The steps of a chain, and what each takes after its name.
+kernels.steps = table.freeze({
+  add = { inputs = 1, numbers = 0 },
+  sub = { inputs = 1, numbers = 0 },
+  mul = { inputs = 1, numbers = 0 },
+  div = { inputs = 1, numbers = 0 },
+  min = { inputs = 1, numbers = 0 },
+  max = { inputs = 1, numbers = 0 },
+  where = { inputs = 2, numbers = 0 },
+  scale = { inputs = 0, numbers = 1 },
+  clamp = { inputs = 0, numbers = 2 },
+  relu = { inputs = 0, numbers = 0 },
+  silu = { inputs = 0, numbers = 0 },
+  sigmoid = { inputs = 0, numbers = 0 },
+  tanh = { inputs = 0, numbers = 0 },
+  gelu = { inputs = 0, numbers = 0 },
+  exp = { inputs = 0, numbers = 0 },
+  log = { inputs = 0, numbers = 0 },
+  abs = { inputs = 0, numbers = 0 },
+  sqrt = { inputs = 0, numbers = 0 },
+  rsqrt = { inputs = 0, numbers = 0 },
+} :: { [string]: StepShape })
+
+--- `value` as the nearest float holds it: what a program takes a number in a step as.
+function kernels.single(value: number): number
+  local bytes = buffer.create(4)
+  buffer.writef32(bytes, 0, value)
+  return buffer.readf32(bytes, 0)
+end
+
+--- What is wrong with `step` in a chain of `inputs` inputs, if anything.
+function kernels.stepProblem(step: Step, inputs: number): string?
+  local name = step[1]
+  local shape = if type(name) == 'string' then kernels.steps[name] else nil
+  if not shape then
+    return `no step is called {name}`
+  end
+
+  local operands = #step - 1
+  if operands ~= shape.inputs + shape.numbers then
+    return `its {name} takes {shape.inputs} inputs and {shape.numbers} numbers, not {operands} of them`
+  end
+
+  for place = 2, 1 + shape.inputs do
+    local operand = step[place]
+    if type(operand) ~= 'number' or operand < 1 or operand > inputs or operand % 1 ~= 0 then
+      return `its {name} takes input {operand}, and there are {inputs}`
+    end
+  end
+
+  for place = 2 + shape.inputs, #step do
+    local operand = step[place]
+    -- The program holds it as a float, which a number past the largest of them would make ±∞.
+    if type(operand) ~= 'number' or not (math.abs(kernels.single(operand)) < math.huge) then
+      return `its {name} takes a number a float holds, not {operand}`
+    end
+  end
+
+  return nil
+end
+
+function applied(
+  result: ShaderExpr,
+  steps: { Step },
+  vectors: boolean,
+  input: (number: string | number) -> ShaderExpr
+): ShaderExpr
+  for _, step in steps do
+    local name, operand = step[1], step[2]
+    if name == 'add' then
+      result += input(operand)
+    elseif name == 'sub' then
+      result -= input(operand)
+    elseif name == 'mul' then
+      result *= input(operand)
+    elseif name == 'scale' then
+      result *= operand :: number
+    else
+      local shape, apply = kernels.steps[name :: string], Elementwise[name :: string]
+      local parts: { ShaderExpr }, numbers: { number } = { shader.var(result).value }, {}
+      for place = 2, 1 + shape.inputs do
+        table.insert(parts, input(step[place]))
+      end
+
+      for place = 2 + shape.inputs, #step do
+        table.insert(numbers, step[place] :: number)
+      end
+
+      result = shader.var(componentwise(parts, vectors, function(components) return apply(components, numbers) end)).value
+    end
+  end
+
+  return result
+end
+
 --- `steps` over every element, in one program: each takes the result so far, which is `input1` at
---- first, and for `add`, `sub`, and `mul` another input by number, or for `scale` a
---- number. With `halves`, it writes the result as halves to `halves` too, as `halves` would: only of
---- rows of whole fours. With `floats` false as well, it writes only them.
+--- first, and what `kernels.steps` says it takes after its name: inputs by number, then numbers.
+--- With `bias`, it adds the vector `bias` to every row first. With `halves`, it writes the result as
+--- halves to `halves` too, as `halves` would: only of rows of whole fours. With `floats` false as
+--- well, it writes only them.
 function kernels.chain(spec: {
   columns: number,
   inputs: number,
   steps: { Step },
+  bias: boolean?,
   halves: boolean?,
   floats: boolean?,
 }): Kernel
@@ -1540,22 +1849,27 @@ function kernels.chain(spec: {
   local writes = written('chain', columns, spec)
 
   local count = if vectors then columns // 4 else columns
-  local reads: { [string]: ShaderType }, names: { string } = {}, {}
+  local names: { string } = {}
+  local reads: { [string]: ShaderType } = {}
   for index = 1, spec.inputs do
     reads[`input{index}`] = elementOf(columns)
   end
 
+  if spec.bias then
+    reads.bias = elementOf(columns)
+  end
+
   for _, step in spec.steps do
-    local name = step[1]
-    if not Arithmetic[name] and not Activations[name] then
-      error(`@jess/tensor: no step is called {name}`)
+    local problem = kernels.stepProblem(step, spec.inputs)
+    if problem then
+      error(`@jess/tensor: chain: {problem}`)
     end
 
-    table.insert(names, `{step[1]}:{step[2] or ''}`)
+    table.insert(names, `{step[1]}:{table.concat(table.move(step, 2, #step, 1, {}), ',')}`)
   end
 
   return compute(
-    `chain {columns} of {spec.inputs}: {table.concat(names, ' ')}{writing(spec)}`,
+    `chain {columns} of {spec.inputs}{if spec.bias then ' and a bias' else ''}: {table.concat(names, ' ')}{writing(spec)}`,
     { WorkgroupSize },
     false,
     reads,
@@ -1568,21 +1882,11 @@ function kernels.chain(spec: {
         end
 
         local result = input(1)
-        for _, step in spec.steps do
-          local name, operand = step[1], step[2]
-          if name == 'add' then
-            result += input(operand)
-          elseif name == 'sub' then
-            result -= input(operand)
-          elseif name == 'mul' then
-            result *= input(operand)
-          elseif name == 'scale' then
-            result *= operand :: number
-          else
-            result = Activations[name](result, vectors)
-          end
+        if spec.bias then
+          result += frame.pass.bias[frame.id.x]
         end
 
+        result = applied(result, spec.steps, vectors, input)
         if not spec.halves then
           shader.write(frame.pass.output, place, result)
           return
@@ -1602,6 +1906,9 @@ end
 
 --- The invocations of a workgroup that works through one row together.
 local Wide = 256
+
+--- The most `least` finds a row: each is another pass over the row.
+local MostLeast = 64
 
 --- What `combine` makes of `value` over a workgroup of `size`, a power of two: folded in memory the
 --- workgroup shares until the first invocation holds it. Every invocation reaches it, and gets it.
@@ -1665,12 +1972,24 @@ end
 
 local function add(left: ShaderExpr, right: ShaderExpr): ShaderExpr return left + right end
 
---- Runs `body` over the places of `count` that invocation `index` of `Wide` takes: its own, and
---- every `Wide`th after it.
-local function strided(count: number, index: ShaderExpr, body: (place: ShaderExpr) -> ())
-  each(math.ceil(count / Wide), function(round)
-    local place = index + round * uint(Wide)
-    if count % Wide == 0 then
+--- The invocations of a workgroup that takes a row of `count` together: as many as the row has, to
+--- a power of two, from a subgroup's 32 to `Wide`. A wider one would only wait on barriers.
+local function widthFor(count: number): number
+  local width = 32
+  while width < count and width < Wide do
+    width *= 2
+  end
+
+  return width
+end
+
+--- Runs `body` over the places of `count` that invocation `index` of `width` (`Wide`) takes: its
+--- own, and every `width`th after it.
+local function strided(count: number, index: ShaderExpr, body: (place: ShaderExpr) -> (), width: number?)
+  local across = width or Wide
+  each(math.ceil(count / across), function(round)
+    local place = index + round * uint(across)
+    if count % across == 0 then
       body(place)
       return
     end
@@ -1701,9 +2020,10 @@ function kernels.norm(spec: {
     reads.bias = element
   end
 
+  local width = widthFor(count)
   return compute(
     `norm {columns} {spec.epsilon} {spec.center} by {spec.subgroup or 1}{writing(spec)}`,
-    { Wide },
+    { width },
     false,
     reads,
     writes,
@@ -1712,9 +2032,9 @@ function kernels.norm(spec: {
       local first = frame.group.y * uint(count)
       local function total(body: (value: ShaderExpr) -> ShaderExpr): ShaderExpr
         local sum = shader.var(one(shader.float(0), vectors))
-        strided(count, index, function(place) sum:set(sum.value + body(input[first + place])) end)
+        strided(count, index, function(place) sum:set(sum.value + body(input[first + place])) end, width)
         local mine = if vectors then shader.dot(sum.value, shader.vec4(1, 1, 1, 1)) else sum.value
-        return workgroup(mine, index, Wide, add, spec.subgroup)
+        return workgroup(mine, index, width, add, spec.subgroup)
       end
 
       local mean: ShaderExpr? = nil
@@ -1747,26 +2067,70 @@ function kernels.norm(spec: {
         end
 
         writeHalves(frame.pass.halves, first + place, held)
-      end)
+      end, width)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
+--- One number for each row of `columns`: by `reduce`, `'sum'` its sum, `'mean'` its mean, or `'max'`
+--- its largest, a NaN where it has one and +0 of -0 and +0. A workgroup takes a row.
+function kernels.rows(spec: { columns: number, reduce: string, subgroup: number? }): Kernel
+  local columns, reduce = spec.columns, spec.reduce
+  positive('rows', { columns = columns })
+  if reduce ~= 'sum' and reduce ~= 'mean' and reduce ~= 'max' then
+    error(`@jess/tensor: rows reduces by sum, mean, or max, not {reduce}`)
+  end
+
+  local largest = reduce == 'max'
+  local function combine(left: ShaderExpr, right: ShaderExpr): ShaderExpr
+    return if largest then extreme(left, right, true) else left + right
+  end
+
+  local width = widthFor(columns)
+  return compute(
+    `rows {columns} {reduce} by {spec.subgroup or 1}`,
+    { width },
+    false,
+    { input = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, index, row = frame.pass.input, frame.index, frame.group.y
+      local first = row * uint(columns)
+      -- An invocation with no column of its own holds what changes nothing: 0, or the row's first.
+      local held = shader.var(if largest then input[first] else shader.float(0))
+      strided(columns, index, function(place) held:set(combine(held.value, input[first + place])) end, width)
+      local result = workgroup(held.value, index, width, combine, spec.subgroup)
+      if reduce == 'mean' then
+        result = result / columns
+      end
+
+      shader.when(shader.equal(index, uint(0)), function() shader.write(frame.pass.output, row, result) end)
     end,
     function(positions) return { 1, positions } end
   )
 end
 
 --- Each row as probabilities: `columns` of them, or with `causal` the first `at.x` + position + 1
---- of them, `heads` rows a position, the rest left as they were. A workgroup takes a row.
-function kernels.softmax(spec: { columns: number, heads: number?, causal: boolean?, subgroup: number? }): Kernel
+--- of them, `heads` rows a position, the rest left as they were. A workgroup takes a row. With
+--- `from`, of the rows of `input`, written to `values`, which it never reads.
+function kernels.softmax(
+  spec: { columns: number, heads: number?, causal: boolean?, from: boolean?, subgroup: number? }
+): Kernel
   local columns, heads = spec.columns, spec.heads or 1
   positive('softmax', { columns = columns, heads = heads })
-  local causal = spec.causal == true
+  local causal, from = spec.causal == true, spec.from == true
+  local width = widthFor(columns)
+  local reads: { [string]: ShaderType } = if from then { input = shader.float } else {}
   return compute(
-    `softmax {columns} {heads} {causal} by {spec.subgroup or 1}`,
-    { Wide },
+    `softmax {columns} {heads} {causal}{if from then ' from' else ''} by {spec.subgroup or 1}`,
+    { width },
     causal,
-    {},
+    reads,
     { values = shader.float },
     function(frame)
       local values, index = frame.pass.values, frame.index
+      local source = if from then frame.pass.input else values
       local first = (frame.group.y * uint(heads) + frame.group.x) * uint(columns)
       local count = if causal then shader.min(frame.at.x + frame.group.y + uint(1), uint(columns)) else nil
       local function within(body: (place: ShaderExpr) -> ())
@@ -1777,20 +2141,20 @@ function kernels.softmax(spec: { columns: number, heads: number?, causal: boolea
           end
 
           shader.when(shader.less(place, count), function() body(place) end)
-        end)
+        end, width)
       end
 
-      local most = shader.var(values[first])
-      within(function(place) most:set(shader.max(most.value, values[first + place])) end)
-      local largest = workgroup(most.value, index, Wide, shader.max, spec.subgroup)
+      local most = shader.var(source[first])
+      within(function(place) most:set(shader.max(most.value, source[first + place])) end)
+      local largest = workgroup(most.value, index, width, shader.max, spec.subgroup)
       local sum = shader.var(0)
       within(function(place)
-        local value = shader.exp(values[first + place] - largest)
+        local value = shader.exp(source[first + place] - largest)
         sum:set(sum.value + value)
         shader.write(values, first + place, value)
       end)
 
-      local whole = workgroup(sum.value, index, Wide, add, spec.subgroup)
+      local whole = workgroup(sum.value, index, width, add, spec.subgroup)
       within(function(place) shader.write(values, first + place, values[first + place] / whole) end)
     end,
     function(positions) return { heads, positions } end
@@ -2626,15 +2990,6 @@ local function nothing(): ShaderExpr
   return shader.vec2u(uint(Nowhere), shader.bitcastUint(shader.float(Least)))
 end
 
---- The bits of a float as a key whole numbers order as the floats do: a negative one's bits turned,
---- another's with the top bit set, -0 as +0, and a NaN past every other.
-local function keyOf(bits: ShaderExpr): ShaderExpr
-  local unnumbered = shader.greater(shader.bitAnd(bits, uint(0x7fffffff)), uint(0x7f800000))
-  local negative = shader.greater(bits, uint(0x80000000))
-  local key = shader.select(negative, shader.bitNot(bits), shader.bitOr(bits, uint(0x80000000)))
-  return shader.select(unnumbered, uint(0xffffffff), key)
-end
-
 --- The bits a key was made of: a NaN's as one NaN, and -0's as +0's.
 local function bitsOf(key: ShaderExpr): ShaderExpr
   return shader.select(shader.greaterEqual(key, uint(0x80000000)), shader.bitXor(key, uint(0x80000000)), shader.bitNot(key))
@@ -2816,6 +3171,402 @@ function kernels.topRounds(total: number, count: number): { number }
   end
 
   return rounds
+end
+
+--- The rows that count: the run's, which `count` holds, or with `counted` false all `rows`.
+local function rowsOf(frame: Frame, rows: number, counted: boolean?): ShaderExpr
+  if counted then
+    return shader.min(frame.pass.count[uint(0)], uint(rows))
+  end
+
+  return uint(rows)
+end
+
+--- The squared distance from each of `rows` rows of `columns` to each of `points` rows of `points`,
+--- the sum of each difference's square in the order of the columns: no cancellation, as there would
+--- be in |x|² - 2x·p + |p|². A workgroup takes 16 rows by 16 points, 16 columns at a time through
+--- the memory it shares, so a row and a point are each read once for every 16 of the others. With
+--- `counted`, only the rows before what `count` holds are read or written.
+function kernels.distances(spec: { rows: number, columns: number, points: number, counted: boolean? }): Kernel
+  local rows, columns, count = spec.rows, spec.columns, spec.points
+  positive('distances', { rows = rows, columns = columns, points = count })
+  local reads: { [string]: ShaderType } = { input = shader.float, points = shader.float }
+  if spec.counted then
+    reads.count = shader.uint
+  end
+
+  return compute(
+    `distances {rows} by {columns} to {count}{if spec.counted then ' counted' else ''}`,
+    { Side * Side },
+    false,
+    reads,
+    { output = shader.float },
+    function(frame)
+      local index, input, points = frame.index, frame.pass.input, frame.pass.points
+      local across, down = index % uint(Side), index / uint(Side)
+      local firstRow, firstPoint = frame.group.y * uint(Side), frame.group.x * uint(Side)
+      local point = firstPoint + across
+      local counting = rowsOf(frame, rows, spec.counted)
+      -- A column more than the tile, so a column of it falls in every bank.
+      local rowTile = shader.shared(shader.float, Side * (Side + 1))
+      local pointTile = shader.shared(shader.float, Side * (Side + 1))
+      local sum = shader.var(shader.float(0))
+      shader.loop(math.ceil(columns / Side), function(chunk)
+        -- Each invocation loads a column of a row and of a point, neighbours reading neighbours;
+        -- what lies past the rows, the points, or the columns is 0, which adds nothing.
+        local column = chunk * uint(Side) + across
+        local loadRow, loadPoint = firstRow + down, firstPoint + down
+        local place = down * uint(Side + 1) + across
+        shader.write(rowTile, place, shader.float(0))
+        shader.write(pointTile, place, shader.float(0))
+        shader.when(shader.logicalAnd(shader.less(loadRow, counting), shader.less(column, uint(columns))), function()
+          shader.write(rowTile, place, input[loadRow * uint(columns) + column])
+        end)
+
+        shader.when(shader.logicalAnd(shader.less(loadPoint, uint(count)), shader.less(column, uint(columns))), function()
+          shader.write(pointTile, place, points[loadPoint * uint(columns) + column])
+        end)
+
+        shader.barrier()
+        for offset = 0, Side - 1 do
+          local apart = rowTile[down * uint(Side + 1) + uint(offset)] - pointTile[across * uint(Side + 1) + uint(offset)]
+          sum:set(sum.value + apart * apart)
+        end
+
+        -- Every invocation is done with the tiles before the next chunk writes over them.
+        shader.barrier()
+      end)
+
+      local outputRow = firstRow + down
+      shader.when(shader.logicalAnd(shader.less(outputRow, counting), shader.less(point, uint(count))), function()
+        shader.write(frame.pass.output, outputRow * uint(count) + point, sum.value)
+      end)
+    end,
+    function(positions) return { math.ceil(count / Side), math.ceil(positions / Side) } end
+  )
+end
+
+--- The least of each row of `columns`: its index and the bits of its value, any NaN first, then the
+--- least, the first of equals first. It is `least` of one.
+function kernels.argmin(spec: { columns: number }): Kernel
+  positive('argmin', { columns = spec.columns })
+  return kernels.least { columns = spec.columns, most = 1 }
+end
+
+--- The cosine and sine of each angle a `spectrum` of `size` turns by, -2πk/`size` for k from 0 to
+--- half of `size`, as floats in pairs: made on the CPU, where they round once.
+function kernels.twiddles(size: number): buffer
+  local bytes = buffer.create(size * 4)
+  for index = 0, size // 2 - 1 do
+    local angle = -2 * math.pi * index / size
+    buffer.writef32(bytes, index * 8, math.cos(angle))
+    buffer.writef32(bytes, index * 8 + 4, math.sin(angle))
+  end
+
+  return bytes
+end
+
+--- The magnitude of each frequency of each row of `size` samples, a power of two: `size` / 2 + 1 of
+--- them, by a radix-2 fast Fourier transform in the memory a workgroup shares, 8 bytes a sample.
+--- `twiddles` holds what `kernels.twiddles` makes. A workgroup takes a row.
+function kernels.spectrum(spec: { size: number }): Kernel
+  local size = spec.size
+  local bits = math.log(size, 2)
+  if size < 2 or bits % 1 ~= 0 then
+    error(`@jess/tensor: spectrum takes a power of two of at least 2 samples, not {size}`)
+  end
+
+  local frequencies = size // 2 + 1
+  return compute(
+    `spectrum {size}`,
+    { Wide },
+    false,
+    { input = shader.float, twiddles = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, twiddles, index, row = frame.pass.input, frame.pass.twiddles, frame.index, frame.group.y
+      local real, imaginary = shader.shared(shader.float, size), shader.shared(shader.float, size)
+      -- Each sample goes to the place its index's bits reversed say, which the stages undo.
+      strided(size, index, function(place)
+        local reversed = uint(0)
+        for bit = 0, bits - 1 do
+          local set = shader.bitAnd(shader.shiftRight(place, uint(bit)), uint(1))
+          reversed = shader.bitOr(reversed, shader.shiftLeft(set, uint(bits - 1 - bit)))
+        end
+
+        shader.write(real, reversed, input[row * uint(size) + place])
+        shader.write(imaginary, reversed, shader.float(0))
+      end)
+
+      -- Stage by stage, each butterfly of two places `half` apart is one invocation's.
+      local half = 1
+      while half < size do
+        shader.barrier()
+        local stride = size // (half * 2)
+        strided(size // 2, index, function(butterfly)
+          local within = butterfly % uint(half)
+          local first = (butterfly / uint(half)) * uint(half * 2) + within
+          local second = first + uint(half)
+          local turn = within * uint(stride * 2)
+          local cosine, sine = twiddles[turn], twiddles[turn + uint(1)]
+          local otherReal, otherImaginary = real[second], imaginary[second]
+          local turnedReal = shader.var(cosine * otherReal - sine * otherImaginary).value
+          local turnedImaginary = shader.var(cosine * otherImaginary + sine * otherReal).value
+          local ownReal, ownImaginary = shader.var(real[first]).value, shader.var(imaginary[first]).value
+          shader.write(real, first, ownReal + turnedReal)
+          shader.write(imaginary, first, ownImaginary + turnedImaginary)
+          shader.write(real, second, ownReal - turnedReal)
+          shader.write(imaginary, second, ownImaginary - turnedImaginary)
+        end)
+
+        half *= 2
+      end
+
+      shader.barrier()
+      strided(frequencies, index, function(frequency)
+        local realValue, imaginaryValue = real[frequency], imaginary[frequency]
+        -- Scaled by the larger part, so no square overflows or underflows where the magnitude fits.
+        local larger = shader.var(shader.max(shader.abs(realValue), shader.abs(imaginaryValue))).value
+        local ratio = shader.min(shader.abs(realValue), shader.abs(imaginaryValue)) / larger
+        local scaled = larger * shader.sqrt(ratio * ratio + 1)
+        local magnitude = shader.select(shader.greater(larger, shader.float(0)), scaled, shader.float(0))
+        shader.write(frame.pass.output, row * uint(frequencies) + frequency, magnitude)
+      end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
+--- How much each row of `columns` magnitudes, a spectrum, grew from the row before: the sum of
+--- what each rose by, and 0 for the first row of a run. A workgroup takes a row.
+function kernels.flux(spec: { columns: number, subgroup: number? }): Kernel
+  local columns = spec.columns
+  positive('flux', { columns = columns })
+  return compute(
+    `flux {columns} by {spec.subgroup or 1}`,
+    { Wide },
+    false,
+    { input = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, index, row = frame.pass.input, frame.index, frame.group.y
+      local first = row * uint(columns)
+      -- The first row is compared with itself, which rose by nothing.
+      local before = first - shader.select(shader.equal(row, uint(0)), uint(0), uint(columns))
+      local sum = shader.var(shader.float(0))
+      strided(columns, index, function(place)
+        sum:set(sum.value + shader.max(input[first + place] - input[before + place], shader.float(0)))
+      end)
+
+      local total = workgroup(sum.value, index, Wide, add, spec.subgroup)
+      shader.when(shader.equal(index, uint(0)), function() shader.write(frame.pass.output, row, total) end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
+--- The frequency at the center of each row of `columns` magnitudes, a spectrum of samples taken
+--- `rate` times a second: the mean of the frequencies, each weighed by its magnitude, and 0 for a
+--- silent row. A workgroup takes a row.
+function kernels.centroid(spec: { columns: number, rate: number, subgroup: number? }): Kernel
+  local columns, rate = spec.columns, spec.rate
+  positive('centroid', { columns = columns })
+  if not (rate > 0 and kernels.single(rate) < math.huge) then
+    error(`@jess/tensor: centroid takes a rate above 0, not {rate}`)
+  end
+
+  -- A spectrum of `columns` frequencies is of (columns - 1) * 2 samples.
+  local spacing = rate / math.max((columns - 1) * 2, 1)
+  return compute(
+    `centroid {columns} {rate} by {spec.subgroup or 1}`,
+    { Wide },
+    false,
+    { input = shader.float },
+    { output = shader.float },
+    function(frame)
+      local input, index, row = frame.pass.input, frame.index, frame.group.y
+      local first = row * uint(columns)
+      local weighed, whole = shader.var(shader.float(0)), shader.var(shader.float(0))
+      strided(columns, index, function(place)
+        local magnitude = input[first + place]
+        weighed:set(weighed.value + shader.float(place) * spacing * magnitude)
+        whole:set(whole.value + magnitude)
+      end)
+
+      local top = workgroup(weighed.value, index, Wide, add, spec.subgroup)
+      local bottom = workgroup(whole.value, index, Wide, add, spec.subgroup)
+      local center = shader.select(shader.greater(bottom, shader.float(0)), top / bottom, shader.float(0))
+      shader.when(shader.equal(index, uint(0)), function() shader.write(frame.pass.output, row, center) end)
+    end,
+    function(positions) return { 1, positions } end
+  )
+end
+
+--- `rows` rows of `columns` as `columns` rows of `rows`, a tile of 16 by 16 at a time through the
+--- memory a workgroup shares. With `counted`, the rows from what `count` holds on are written as 0.
+function kernels.transpose(spec: { rows: number, columns: number, counted: boolean? }): Kernel
+  local rows, columns = spec.rows, spec.columns
+  positive('transpose', { rows = rows, columns = columns })
+  local reads: { [string]: ShaderType } = { input = shader.float }
+  if spec.counted then
+    reads.count = shader.uint
+  end
+
+  return compute(
+    `transpose {rows} by {columns}{if spec.counted then ' counted' else ''}`,
+    { Side * Side },
+    false,
+    reads,
+    { output = shader.float },
+    function(frame)
+      local index, input = frame.index, frame.pass.input
+      -- A column more than the tile, so a column of it falls in every bank.
+      local tile = shader.shared(shader.float, Side * (Side + 1))
+      local across, down = index % uint(Side), index / uint(Side)
+      local row = frame.group.y * uint(Side) + down
+      local column = frame.group.x * uint(Side) + across
+      local counting = rowsOf(frame, rows, spec.counted)
+      shader.when(shader.logicalAnd(shader.less(row, uint(rows)), shader.less(column, uint(columns))), function()
+        -- A row past the run may lie past what its buffer holds in a run of one: only read before it.
+        local place = down * uint(Side + 1) + across
+        shader.write(tile, place, shader.float(0))
+        shader.when(shader.less(row, counting), function()
+          shader.write(tile, place, input[row * uint(columns) + column])
+        end)
+      end)
+
+      shader.barrier()
+      local outputRow = frame.group.x * uint(Side) + down
+      local outputColumn = frame.group.y * uint(Side) + across
+      local inside = shader.logicalAnd(shader.less(outputRow, uint(columns)), shader.less(outputColumn, uint(rows)))
+      shader.when(inside, function()
+        shader.write(frame.pass.output, outputRow * uint(rows) + outputColumn, tile[across * uint(Side + 1) + down])
+      end)
+    end,
+    function() return { math.ceil(columns / Side), math.ceil(rows / Side) } end
+  )
+end
+
+--- The mean of each of `groups` groups of rows of `columns`, a group a row: those of the rows that
+--- count, as `transpose` says, whose `assignment` row, an index and bits as `argmin` gives, names
+--- it, and in a last column how many they are. A group of none is 0. A workgroup takes a column of
+--- a group: its invocations take every so many rows, and add theirs up in a fixed tree, so a mean
+--- is the same every run, though not added in the order of the rows.
+function kernels.means(spec: { rows: number, columns: number, groups: number, counted: boolean? }): Kernel
+  local rows, columns, groups = spec.rows, spec.columns, spec.groups
+  positive('means', { rows = rows, columns = columns, groups = groups })
+  local reads: { [string]: ShaderType } = { input = shader.float, assignment = shader.uint }
+  if spec.counted then
+    reads.count = shader.uint
+  end
+
+  local width = widthFor(rows)
+  return compute(
+    `means {groups} of {rows} by {columns}{if spec.counted then ' counted' else ''}`,
+    { width },
+    false,
+    reads,
+    { output = shader.float },
+    function(frame)
+      local input, assignment = frame.pass.input, frame.pass.assignment
+      local column, group, index = frame.group.x, frame.group.y, frame.index
+      local counting = rowsOf(frame, rows, spec.counted)
+      local sum, taken = shader.var(shader.float(0)), shader.var(shader.float(0))
+      strided(rows, index, function(row)
+        shader.when(shader.logicalAnd(shader.less(row, counting), shader.equal(assignment[row * uint(2)], group)), function()
+          sum:set(sum.value + input[row * uint(columns) + shader.min(column, uint(columns - 1))])
+          taken:set(taken.value + 1)
+        end)
+      end, width)
+
+      local whole = workgroup(sum.value, index, width, add)
+      local count = workgroup(taken.value, index, width, add)
+      local mean = shader.select(shader.greater(count, shader.float(0)), whole / count, shader.float(0))
+      shader.when(shader.equal(index, uint(0)), function()
+        local result = shader.select(shader.equal(column, uint(columns)), count, mean)
+        shader.write(frame.pass.output, group * uint(columns + 1) + column, result)
+      end)
+    end,
+    function() return { columns + 1, groups } end
+  )
+end
+
+--- The `most` least of each row of `columns`, least first, each an index and the bits of its value as
+--- `argmin` gives them: any NaN first, then the least, the first of equals first. A workgroup takes a
+--- row, in `most` rounds, each a pass over the row and a reduction of its own: the cost grows
+--- with `most` times `columns`, which is why `most` is at most `MostLeast`.
+function kernels.least(spec: { columns: number, most: number }): Kernel
+  local columns, most = spec.columns, spec.most
+  positive('least', { columns = columns, most = most })
+  if most > columns then
+    error(`@jess/tensor: least takes at most the {columns} of a row, not {most}`)
+  end
+
+  if most > MostLeast then
+    error(`@jess/tensor: least finds at most {MostLeast} a row, not {most}: sort for more`)
+  end
+
+  local width = widthFor(columns)
+  return compute(
+    `least {most} of {columns}`,
+    { width },
+    false,
+    { input = shader.float },
+    { output = shader.vec2u },
+    function(frame)
+      local input, index, row = frame.pass.input, frame.index, frame.group.y
+      local first = row * uint(columns)
+      local keys, places = shader.shared(shader.uint, width), shader.shared(shader.uint, width)
+      local function key(value: ShaderExpr): ShaderExpr
+        return shader.select(notNumber(value), uint(0), keyOf(shader.bitcastUint(value)))
+      end
+
+      -- Whether (key, place) comes before (otherKey, otherPlace).
+      local function before(left: ShaderExpr, at: ShaderExpr, right: ShaderExpr, other: ShaderExpr): ShaderExpr
+        return shader.logicalOr(shader.less(left, right), shader.logicalAnd(shader.equal(left, right), shader.less(at, other)))
+      end
+
+      local lastKey, lastPlace = shader.var(uint(0)), shader.var(uint(0))
+      shader.loop(most, function(round)
+        -- Past every key, +∞ included, until a place of the row is found.
+        local bestKey, bestPlace = shader.var(uint(0xffffffff)), shader.var(uint(0xffffffff))
+        strided(columns, index, function(place)
+          local found = shader.var(key(input[first + place])).value
+          local past = shader.logicalOr(shader.equal(round, uint(0)), before(lastKey.value, lastPlace.value, found, place))
+          local better = shader.logicalAnd(past, before(found, place, bestKey.value, bestPlace.value))
+          bestKey:set(shader.select(better, found, bestKey.value))
+          bestPlace:set(shader.select(better, place, bestPlace.value))
+        end, width)
+
+        shader.write(keys, index, bestKey.value)
+        shader.write(places, index, bestPlace.value)
+        local remaining = width
+        while remaining > 1 do
+          remaining //= 2
+          shader.barrier()
+          shader.when(shader.less(index, uint(remaining)), function()
+            local otherKey, otherPlace = keys[index + uint(remaining)], places[index + uint(remaining)]
+            shader.when(before(otherKey, otherPlace, keys[index], places[index]), function()
+              shader.write(keys, index, otherKey)
+              shader.write(places, index, otherPlace)
+            end)
+          end)
+        end
+
+        shader.barrier()
+        local place = places[uint(0)]
+        lastKey:set(keys[uint(0)])
+        lastPlace:set(place)
+        shader.when(shader.equal(index, uint(0)), function()
+          shader.write(frame.pass.output, row * uint(most) + round, shader.vec2u(place, shader.bitcastUint(input[first + place])))
+        end)
+
+        -- Every invocation has read the least before the next round writes over it.
+        shader.barrier()
+      end)
+    end,
+    function(positions) return { 1, positions } end
+  )
 end
 
 return table.freeze(kernels)

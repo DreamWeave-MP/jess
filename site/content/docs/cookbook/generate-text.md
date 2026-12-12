@@ -93,7 +93,7 @@ end
 local embedding, head = random(Vocabulary, Width), random(Vocabulary, Width)
 local graph = engine:graph { name = 'small', positions = 1, capacity = 64, slices = Slices }
 local state = graph:lookup('embedding', embedding)
-local best = graph:top('best', graph:multiply('logits', graph:last('last', state), head), 1)
+local best = graph:top('best', graph:matmul('logits', graph:last('last', state), head), 1)
 graph:keep(best)
 local model = graph:compile()
 
@@ -153,5 +153,6 @@ It prints an index for each position, 64 in all. The weights are random, so the 
 - **Pick the slices by the frame.** A slice takes about a run's time divided by `slices`, and a picture waits for at most one. Make the graph `timed` while you choose, and ask `model.plans[i]:timings()` how long each takes on the adapter you care about. More slices also mean more frames for each index.
 - **Read later.** `model:read` waits for the GPU and belongs in a script without frames. `readLater` is polled.
 - **Give the GPU one slice at a time.** Nothing starts here until the answer before it has arrived, and only one slice is submitted a frame. Ten runs queued at once would hold every picture behind them.
+- **Or give the model a device of its own.** A [worker](@/docs/cookbook/worker.md) granted `gpu.device` opens its own when it calls `jess.gpu.device`. It can wait for each answer with `model:read` and send it back as a message, and the graph needs no slices. Load the weights in the worker, since no buffer crosses between devices, and allow for the memory a second device takes. Don't spawn it with `shareServices`: then it has the window's device, and its waits can hold up the window. On OpenGL every device is the same one, so there the slices above are the way.
 
 The fixture is `tests/fixtures/docs/generate-text`. It was run with a display. The [tensor reference](@/docs/api/tensor.md) describes graphs and their slices.

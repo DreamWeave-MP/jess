@@ -10,17 +10,26 @@ local formats = require './formats'
 local kernels = require './kernels'
 
 --- A run of rows an operation gives: one for each position, or one alone.
-export type Value = { read name: string, read columns: number, read each: boolean }
+--- A value of a graph: `columns` numbers a row, and a row for each position of a run where `each`
+--- holds, `rows` of them where it has them, or one.
+export type Value = { read name: string, read columns: number, read each: boolean, read rows: number? }
 
 export type Limits = { nodes: number?, passes: number?, bytes: number? }
 
 export type Options = {
   name: string?,
-  --- The most positions a run takes, and that a cache holds.
-  positions: number,
-  capacity: number,
+  --- The most positions a run takes, and that a cache holds: a sequence, which attention looks back
+  --- over.
+  positions: number?,
+  capacity: number?,
+  --- Or the most rows a run takes, each apart from the others: no position, no cache, and no
+  --- attention.
+  batch: number?,
   --- How many parts a run is cut into, each a plan and a submission of its own: 1 by default. What
-  --- goes from one part to another shares no memory, so more parts hold more.
+  --- goes from one part to another shares no memory, so more parts hold more. A part holds whole
+  --- passes, cut by the bytes of weights they read, a pass that reads none as 64 KiB: a pass of much
+  --- work and no weights, a `spectrum` say, weighs as little, and no part is cheaper than its
+  --- dearest pass. Time the plans to choose.
   slices: number?,
   --- How many parts a run of one position is cut into: `slices` by default. Its plans are its own,
   --- and hold one position, so more of them cost little memory, and the GPU starts on the first
@@ -58,6 +67,22 @@ export type Weights = {
   read shape: { number },
 }
 
+--- The weights of a gated recurrent unit: matrices of as many rows as the state has columns, of the
+--- input's columns and then of the state's, and vectors of the state's columns. `candidateState`
+--- adds `recurrentBias` before the reset gate scales it, as a GRU of PyTorch does.
+export type Recurrent = {
+  update: Weights,
+  reset: Weights,
+  candidate: Weights,
+  updateState: Weights,
+  resetState: Weights,
+  candidateState: Weights,
+  updateBias: Weights?,
+  resetBias: Weights?,
+  candidateBias: Weights?,
+  recurrentBias: Weights?,
+}
+
 export type Window = { first: number, rows: number, range: GpuBufferRange, word: number, phase: number }
 
 export type Tools = {
@@ -70,8 +95,9 @@ export type Tools = {
   subgroup: number?,
 }
 
---- A compiled graph. `run` runs it over `indices`, the first of them at `position`. `start` runs only
---- the first of its slices and `step` the next, saying whether that was the last; a run started ends
+--- A compiled graph. `run` runs it over `indices`, the first of them at `position`, in a graph that
+--- looks them up; in one that doesn't, over `count` rows of what `write` wrote to its inputs, from
+--- `position` or 0. `start` runs only the first of its slices and `step` the next, saying whether that was the last; a run started ends
 --- before another begins. `plans` are its slices, the one plan of a graph that isn't cut. A run of
 --- one position is `single` instead where the graph has room for more and multiplies several
 --- positions at once, which is slower for one; else the two are the same. `read` and `readLater` read
@@ -79,8 +105,10 @@ export type Tools = {
 export type Model = {
   plans: { GpuPlan },
   single: { GpuPlan },
-  run: (self: Model, indices: { number }, position: number) -> (),
-  start: (self: Model, indices: { number }, position: number) -> boolean,
+  run: (self: Model, given: { number } | number, position: number?) -> (),
+  start: (self: Model, given: { number } | number, position: number?) -> boolean,
+  --- Writes whole rows of floats to an input, from its first row, for the runs after.
+  write: (self: Model, name: string, rows: buffer) -> (),
   step: (self: Model) -> boolean,
   read: (self: Model, name: string) -> buffer,
   readLater: (self: Model, name: string) -> GpuRead,
@@ -89,18 +117,60 @@ export type Model = {
 export type Graph = {
   --- The rows of a matrix the run's indices name.
   lookup: (self: Graph, name: string, matrix: Weights) -> Value,
-  multiply: (self: Graph, name: string, input: Value, matrix: Weights, added: Value?) -> Value,
+  --- Rows of `columns` floats, one a position, that `Model:write` writes.
+  input: (self: Graph, name: string, columns: number) -> Value,
+  --- Each row of `input` times `matrix`, plus the row of `added` where it is given.
+  matmul: (self: Graph, name: string, input: Value, matrix: Weights, added: Value?) -> Value,
   --- Input 1 is the first of `inputs`.
   chain: (self: Graph, name: string, inputs: { Value }, steps: { kernels.Step }) -> Value,
-  --- Root mean square normalization, or with a `bias` layer normalization.
-  norm: (
+  --- Each row over the root of its mean square, times `weight`.
+  rmsNorm: (self: Graph, name: string, input: Value, weight: Weights, epsilon: number) -> Value,
+  --- Each row less its mean, over the root of its variance, times `weight`, plus `bias`.
+  layerNorm: (
     self: Graph,
     name: string,
     input: Value,
     weight: Weights,
-    epsilon: number,
-    bias: Weights?
+    bias: Weights,
+    epsilon: number
   ) -> Value,
+  --- Each row as probabilities, which add up to 1.
+  softmax: (self: Graph, name: string, input: Value) -> Value,
+  --- The sum of each row, its mean, or its largest, a NaN where it has one: one column a row.
+  sumRows: (self: Graph, name: string, input: Value) -> Value,
+  meanRows: (self: Graph, name: string, input: Value) -> Value,
+  maxRows: (self: Graph, name: string, input: Value) -> Value,
+  --- The squared distance from each row to each of the rows of `points`, f32 weights of as many
+  --- columns: one column a point.
+  distance: (self: Graph, name: string, input: Value, points: Weights) -> Value,
+  --- The least of each row: its index and the bits of its value, any NaN first, then the least, the
+  --- first of equals first.
+  argminRows: (self: Graph, name: string, input: Value) -> Value,
+  --- The `most` least of each row, least first, as `argminRows` finds the least: an index and bits
+  --- each.
+  leastRows: (self: Graph, name: string, input: Value, most: number) -> Value,
+  --- The rows of `input` as columns: as many rows as it has columns, each of a number for each of its
+  --- rows. Of a value of a run, the positions past the run's are 0.
+  transpose: (self: Graph, name: string, input: Value) -> Value,
+  --- The mean of each of `groups` groups of the rows of `input`, a row each: of the rows whose row of
+  --- `assignment`, as `argminRows` gives, names the group, added in a fixed tree, and then how many
+  --- they are.
+  means: (self: Graph, name: string, input: Value, assignment: Value, groups: number) -> Value,
+  --- The magnitude of each frequency of each row of samples, a power of two of them: half as many
+  --- and 1 a row.
+  spectrum: (self: Graph, name: string, input: Value) -> Value,
+  --- How much each row of a spectrum grew from the row before it: 0 for the first of a run.
+  flux: (self: Graph, name: string, input: Value) -> Value,
+  --- The frequency at the center of each row of a spectrum of samples taken `rate` times a second.
+  centroid: (self: Graph, name: string, input: Value, rate: number) -> Value,
+  --- `matmul` by `weights`, the vector `bias` added, then the chain step `activation`. The passes it
+  --- takes and the values it makes on the way are its own business: their names begin with `name`,
+  --- and they may change.
+  dense: (self: Graph, name: string, input: Value, weights: Weights, bias: Weights?, activation: string?) -> Value,
+  --- The next state of a gated recurrent unit, from each row of `input` and of `state`: z and r the
+  --- sigmoids of the update and reset gates, n the tanh of the candidate, (1 - z)·n + z·state. As
+  --- `dense`, what it makes on the way is its own business.
+  gru: (self: Graph, name: string, input: Value, state: Value, weights: Recurrent) -> Value,
   --- The answer of each head, over a cache of its own.
   attention: (
     self: Graph,
@@ -149,6 +219,8 @@ type Pass = {
   halves: kernels.HalvesSpec?,
   --- Its kernel, writing its output as halves to `halves` too, or only there, where it has one.
   halving: ((floats: boolean) -> kernels.Kernel)?,
+  --- The rows it takes, where its input has a number of its own of them.
+  rows: number?,
   --- It writes halves, and only them where no other pass of a run of several reads its output.
   halved: boolean?,
 }
@@ -164,8 +236,29 @@ local MaximumNodes, MaximumPasses, MaximumBytes = 4096, 16384, 4 * 2 ^ 30
 local function whole(value: number): boolean return value >= 1 and value % 1 == 0 end
 
 local function graph(tools: Tools, options: Options): Graph
-  local device, positions, capacity = tools.device, options.positions, options.capacity
+  local device, batch = tools.device, options.batch
   local title = options.name or 'graph'
+  local positions: number, capacity: number
+  if batch then
+    if options.positions or options.capacity then
+      error(`@jess/tensor: {title} takes a batch, or positions and a capacity, not both`)
+    end
+
+    if not whole(batch) then
+      error(`@jess/tensor: {title} takes a batch of 1 or more rows, not {batch}`)
+    end
+
+    -- A batch is a run of positions from 0 that nothing looks back over.
+    positions, capacity = batch, batch
+  else
+    local given, room = options.positions, options.capacity
+    if not given or not room then
+      error(`@jess/tensor: {title} takes positions and a capacity, or a batch`)
+    end
+
+    positions, capacity = given, room
+  end
+
   local slices = options.slices or 1
   if not whole(slices) or slices > MaximumPasses then
     error(`@jess/tensor: {title} is cut into 1 to {MaximumPasses} slices, not {slices}`)
@@ -192,6 +285,8 @@ local function graph(tools: Tools, options: Options): Graph
   local passes: { Pass } = {}
   local turns: { [string]: GpuBuffer } = {}
   local caches: { [string]: boolean } = {}
+  -- The columns of each input.
+  local inputs: { [string]: number } = {}
   -- The values that are held as halves too.
   local halved: { [string]: string } = {}
   local isHalves: { [string]: boolean } = {}
@@ -199,6 +294,8 @@ local function graph(tools: Tools, options: Options): Graph
   -- The rows of the smallest matrix an index is looked up in.
   local rowsLeast = math.huge
   local compiled = false
+  -- The values of an index and the bits of a value, as argmin and least make them.
+  local indexed: { [string]: boolean } = {}
 
   local function fail(name: string, problem: string): never
     error(`@jess/tensor: {title}'s {name}: {problem}`)
@@ -254,6 +351,11 @@ local function graph(tools: Tools, options: Options): Graph
   local runCount = device:buffer(16, 'storage')
 
   local function begin(name: string)
+    -- The model holds what the graph was when it compiled: a node after it would be in neither.
+    if compiled then
+      fail(name, 'the graph is compiled, and takes no more nodes')
+    end
+
     if values[name] then
       fail(name, 'another node has its name')
     end
@@ -264,8 +366,8 @@ local function graph(tools: Tools, options: Options): Graph
     end
   end
 
-  local function made(name: string, columns: number, each: boolean): Value
-    local value: Value = table.freeze { name = name, columns = columns, each = each }
+  local function made(name: string, columns: number, each: boolean, rows: number?): Value
+    local value: Value = table.freeze { name = name, columns = columns, each = each, rows = rows }
     values[name] = value
     return value
   end
@@ -273,6 +375,14 @@ local function graph(tools: Tools, options: Options): Graph
   local function check(name: string, value: Value)
     if values[value.name] ~= value then
       fail(name, `{value.name} isn't a value of this graph`)
+    end
+  end
+
+  --- Refuses a value of a number of rows of its own, which only nodes that take a row at a time take.
+  local function ofRun(name: string, value: Value)
+    check(name, value)
+    if value.rows then
+      fail(name, `takes the rows of a run or one, and {value.name} has {value.rows} of its own`)
     end
   end
 
@@ -331,13 +441,8 @@ local function graph(tools: Tools, options: Options): Graph
     )
   end
 
-  --- The range of a vector of `columns` floats.
-  local function vector(name: string, weights: Weights, columns: number): GpuPlanRange
-    if weights.format ~= 'f32' or #weights.shape ~= 1 or weights.shape[1] ~= columns then
-      local shape = table.concat(weights.shape, '×')
-      fail(name, `takes f32 weights of {columns}, not {weights.format} of {shape}`)
-    end
-
+  --- The range of `weights`, which a pass binds.
+  local function bound(name: string, weights: Weights): GpuPlanRange
     local alignment = device.limits.storageOffsetAlignment
     if weights.offset % alignment ~= 0 then
       fail(name, `its weights start at {weights.offset}, which isn't a multiple of {alignment}`)
@@ -345,6 +450,16 @@ local function graph(tools: Tools, options: Options): Graph
 
     local size = math.min(math.ceil(weights.bytes / 16) * 16, weights.buffer.size - weights.offset)
     return { buffer = weights.buffer, offset = weights.offset, size = size }
+  end
+
+  --- The range of a vector of `columns` floats.
+  local function vector(name: string, weights: Weights, columns: number): GpuPlanRange
+    if weights.format ~= 'f32' or #weights.shape ~= 1 or weights.shape[1] ~= columns then
+      local shape = table.concat(weights.shape, '×')
+      fail(name, `takes f32 weights of {columns}, not {weights.format} of {shape}`)
+    end
+
+    return bound(name, weights)
   end
 
   local function shape(name: string, matrix: Weights): (number, number)
@@ -360,7 +475,22 @@ local function graph(tools: Tools, options: Options): Graph
   end
 
   --- The rows a value has room for.
-  local function room(value: Value): number return if value.each then positions else 1 end
+  local function room(value: Value): number return value.rows or if value.each then positions else 1 end
+
+  --- What rows `value` has, said.
+  local function rowsOf(value: Value): string
+    if value.rows then
+      return `{value.rows} rows of its own`
+    end
+
+    return if value.each then 'a row for each position' else 'one row'
+  end
+
+  --- Plans `name`, of `columns` a row and as many rows as `like`: all of them in a run of one too,
+  --- where `like` has a number of its own.
+  local function sized(name: string, like: Value, columns: number): string
+    return plan(name, room(like) * columns, (like.rows or 1) * columns)
+  end
 
   --- The name `input` has as halves.
   local function asHalves(input: Value): string
@@ -372,10 +502,11 @@ local function graph(tools: Tools, options: Options): Graph
     local called = `{input.name} halves`
     plan(called, room(input) * input.columns / 2, input.columns / 2, nil, true)
     halved[input.name] = called
-    -- The pass that made the input writes its halves too, in a run of several, where it can.
-    local last = passes[#passes]
-    local halving = last.halving
-    if halving and last.bindings.output == input.name and not last.single then
+    -- The pass that made the input writes its halves too, in a run of several, where it can. A
+    -- graph's `input` is made by none.
+    local last: Pass? = passes[#passes]
+    local halving = if last then last.halving else nil
+    if last and halving and last.bindings.output == input.name and not last.single then
       last.single, last.kernel = last.kernel, halving(true)
       last.bindings.halves, last.writes.halves, last.halved = called, true, true
       return called
@@ -473,6 +604,249 @@ local function graph(tools: Tools, options: Options): Graph
     end
   end
 
+  --- `steps` over `inputs`, with the vector `bias` added to each row first.
+  local function chained(name: string, inputs: { Value }, steps: { kernels.Step }, bias: Weights?): Value
+    begin(name)
+    local first = inputs[1]
+    if not first then
+      fail(name, 'a chain takes at least one input')
+    end
+
+    local bindings: { [string]: Binding } = { output = name }
+    for index, input in inputs do
+      check(name, input)
+      if input.columns ~= first.columns then
+        fail(name, `{input.name} is {input.columns} a row, and {first.name} {first.columns}`)
+      end
+
+      if input.each ~= first.each or input.rows ~= first.rows then
+        fail(name, `{input.name} has {rowsOf(input)}, and {first.name} {rowsOf(first)}`)
+      end
+
+      bindings[`input{index}`] = input.name
+    end
+
+    for _, step in steps do
+      local problem = kernels.stepProblem(step, #inputs)
+      if problem then
+        fail(name, problem)
+      end
+    end
+
+    sized(name, first, first.columns)
+    if bias then
+      bindings.bias = vector(name, bias, first.columns)
+    end
+
+    local biased = bias ~= nil
+    local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps, bias = biased }
+    add(name, kernel, first.each, bindings)
+    passes[#passes].rows = first.rows
+    if first.each and first.columns % 4 == 0 then
+      passes[#passes].halving = function(floats)
+        return kernels.chain {
+          columns = first.columns,
+          inputs = #inputs,
+          steps = steps,
+          bias = biased,
+          halves = true,
+          floats = floats,
+        }
+      end
+    end
+
+    return made(name, first.columns, first.each, first.rows)
+  end
+
+  --- How the device's own matrices multiply `input` by a window of `matrix`, or nil where they don't.
+  local function byHalves(input: Value, matrix: Weights, window: Window, added: boolean): kernels.HalvesSpec?
+    -- A matrix is written to a whole number of sixteen bytes.
+    local able = device.matrices and device.packedHalves and window.first % 4 == 0
+    if not able or room(input) < LeastHalves then
+      return nil
+    end
+
+    local wide: kernels.HalvesSpec = {
+      format = matrix.format,
+      rows = window.rows,
+      columns = input.columns,
+      total = matrix.shape[1],
+      phase = window.phase,
+      positions = room(input),
+      packed = device.packedHalves,
+      added = if added then true else nil,
+    }
+
+    widen(wide)
+    return if kernels.multipliesHalves(wide) then wide else nil
+  end
+
+  --- What a product's sums are given before they are written: `added` to each, then `bias`, then
+  --- `steps`, whose first input is the sum and whose others are `others`.
+  type Given = { added: Value?, bias: Weights?, steps: { kernels.Step }?, others: { Value }? }
+
+  --- `input` by `matrix`, with all that `given` says in the pass that multiplies.
+  local function product(name: string, input: Value, matrix: Weights, given: Given): Value
+    local added = given.added
+    begin(name)
+    ofRun(name, input)
+    local rows, columns = shape(name, matrix)
+    if columns ~= input.columns then
+      fail(name, `a matrix of {rows}×{columns} can't multiply {input.name}, {input.columns} a row`)
+    end
+
+    if added then
+      ofRun(name, added)
+      if added.columns ~= rows or added.each ~= input.each then
+        fail(name, `{added.name} isn't a value of {rows} a row for each row of {input.name}`)
+      end
+    end
+
+    local steps, bias, others = given.steps, given.bias, given.others or {}
+    for _, other in others do
+      ofRun(name, other)
+      if other.columns ~= rows or other.each ~= input.each then
+        fail(name, `{other.name} isn't a value of {rows} a row for each row of {input.name}`)
+      end
+    end
+
+    plan(name, room(input) * rows, rows)
+    local finish: kernels.Finish? = if steps or bias
+      then { steps = steps or {}, inputs = 1 + #others, bias = bias ~= nil }
+      else nil
+    local biases = if bias then vector(name, bias, rows) else nil
+    -- What holds less than that at once would only ever leave positions over.
+    local together = math.min(formats.of(matrix.format).together, room(input))
+    local windows: { Window } = {}
+    local chosen: kernels.HalvesSpec? = nil
+    through(name, matrix, input.each, function(window)
+      table.insert(windows, window)
+      local function kernel(size: number): kernels.Kernel
+        return kernels.multiply {
+          format = matrix.format,
+          rows = window.rows,
+          columns = columns,
+          total = rows,
+          phase = window.phase,
+          together = size,
+          packed = device.packedHalves,
+          added = added ~= nil,
+          subgroup = tools.subgroup,
+          finish = finish,
+        }
+      end
+
+      local bindings: { [string]: Binding } = { input = input.name, output = name }
+      if added then
+        bindings.added = added.name
+      end
+
+      bindings.bias = biases
+      for index, other in others do
+        bindings[`input{index + 1}`] = other.name
+      end
+
+      local wide = if finish then nil else byHalves(input, matrix, window, added ~= nil)
+      if wide then
+        bindings.halves = asHalves(input)
+        bindings.count = runCount
+        chosen = wide
+        return kernels.multiplyHalves(wide), bindings, kernel(1)
+      end
+
+      if together == 1 then
+        return kernel(1), bindings, nil
+      end
+
+      bindings.count = runCount
+      return kernel(together), bindings, kernel(1)
+    end)
+
+    -- Only a whole matrix, of a run of one whose kernel is its own, joins others.
+    local window = windows[1]
+    if #windows == 1 and window.first == 0 and not added and not finish and input.each and passes[#passes].single then
+      passes[#passes].halves = chosen
+      join(input, matrix, window.word, window.phase)
+    end
+
+    return made(name, rows, input.each)
+  end
+
+  --- `product`, with a pass of its own for what follows the sums where the device's matrices multiply,
+  --- which write them as they are.
+  local function layer(name: string, input: Value, matrix: Weights, given: Given): Value
+    check(name, input)
+    shape(name, matrix)
+    local apart = false
+    if given.steps or given.bias then
+      for _, window in tools.windows(matrix) do
+        apart = apart or byHalves(input, matrix, window, given.added ~= nil) ~= nil
+      end
+    end
+
+    if not apart then
+      return product(name, input, matrix, given)
+    end
+
+    local others = given.others or {}
+    local sums = product(`{name} product`, input, matrix, { added = given.added })
+    return chained(name, table.move(others, 1, #others, 2, { sums }), given.steps or {}, given.bias)
+  end
+
+  --- Root mean square normalization, or with a `bias` layer normalization.
+  local function normalize(name: string, input: Value, weight: Weights, epsilon: number, bias: Weights?): Value
+    begin(name)
+    check(name, input)
+    if not (epsilon >= Smallest and epsilon <= 1) then
+      fail(name, `its epsilon is above 0 and at most 1, not {epsilon}`)
+    end
+
+    local bindings: { [string]: Binding } = {
+      input = input.name,
+      weight = vector(name, weight, input.columns),
+      output = name,
+    }
+
+    if bias then
+      bindings.bias = vector(name, bias, input.columns)
+    end
+
+    sized(name, input, input.columns)
+    local kernel = kernels.norm {
+      columns = input.columns,
+      epsilon = epsilon,
+      center = bias ~= nil,
+      subgroup = tools.subgroup,
+    }
+    add(name, kernel, input.each, bindings)
+    passes[#passes].rows = input.rows
+    if input.each and input.columns % 4 == 0 then
+      passes[#passes].halving = function(floats)
+        return kernels.norm {
+          columns = input.columns,
+          epsilon = epsilon,
+          center = bias ~= nil,
+          subgroup = tools.subgroup,
+          halves = true,
+          floats = floats,
+        }
+      end
+    end
+
+    return made(name, input.columns, input.each, input.rows)
+  end
+
+  --- One number for each row of `input`, as `kernels.rows` reduces it.
+  local function reduced(name: string, input: Value, reduce: string): Value
+    begin(name)
+    check(name, input)
+    sized(name, input, 1)
+    local kernel = kernels.rows { columns = input.columns, reduce = reduce, subgroup = tools.subgroup }
+    add(name, kernel, input.each, { input = input.name, output = name })
+    passes[#passes].rows = input.rows
+    return made(name, 1, input.each, input.rows)
+  end
+
   return {
     lookup = function(_: Graph, name: string, matrix: Weights): Value
       begin(name)
@@ -493,178 +867,208 @@ local function graph(tools: Tools, options: Options): Graph
 
       return made(name, columns, true)
     end,
-    multiply = function(_: Graph, name: string, input: Value, matrix: Weights, added: Value?): Value
+    input = function(_: Graph, name: string, columns: number): Value
       begin(name)
-      check(name, input)
-      local rows, columns = shape(name, matrix)
-      if columns ~= input.columns then
-        fail(name, `a matrix of {rows}×{columns} can't multiply {input.name}, {input.columns} a row`)
+      if not whole(columns) then
+        fail(name, `takes 1 or more columns a row, not {columns}`)
       end
 
-      if added then
-        check(name, added)
-        if added.columns ~= rows or added.each ~= input.each then
-          fail(name, `{added.name} isn't a value of {rows} a row for each row of {input.name}`)
-        end
-      end
-
-      plan(name, room(input) * rows, rows)
-      -- What holds less than that at once would only ever leave positions over.
-      local together = math.min(formats.of(matrix.format).together, room(input))
-      local windows: { Window } = {}
-      local chosen: kernels.HalvesSpec? = nil
-      through(name, matrix, input.each, function(window)
-        table.insert(windows, window)
-        local function kernel(size: number): kernels.Kernel
-          return kernels.multiply {
-            format = matrix.format,
-            rows = window.rows,
-            columns = columns,
-            total = rows,
-            phase = window.phase,
-            together = size,
-            packed = device.packedHalves,
-            added = added ~= nil,
-            subgroup = tools.subgroup,
-          }
-        end
-
-        local bindings: { [string]: Binding } = { input = input.name, output = name }
-        if added then
-          bindings.added = added.name
-        end
-
-        local wide: kernels.HalvesSpec = {
-          format = matrix.format,
-          rows = window.rows,
-          columns = columns,
-          total = rows,
-          phase = window.phase,
-          positions = room(input),
-          packed = device.packedHalves,
-          added = if added then true else nil,
-        }
-
-        widen(wide)
-
-        if
-          device.matrices
-          and device.packedHalves
-          and room(input) >= LeastHalves
-          -- A matrix is written to a whole number of sixteen bytes.
-          and window.first % 4 == 0
-          and kernels.multipliesHalves(wide)
-        then
-          bindings.halves = asHalves(input)
-          bindings.count = runCount
-          chosen = wide
-          return kernels.multiplyHalves(wide), bindings, kernel(1)
-        end
-
-        if together == 1 then
-          return kernel(1), bindings, nil
-        end
-
-        bindings.count = runCount
-        return kernel(together), bindings, kernel(1)
-      end)
-
-      -- Only a whole matrix, of a run of one whose kernel is its own, joins others.
-      local window = windows[1]
-      if #windows == 1 and window.first == 0 and not added and input.each and passes[#passes].single then
-        passes[#passes].halves = chosen
-        join(input, matrix, window.word, window.phase)
-      end
-
-      return made(name, rows, input.each)
+      -- Kept, so that what was written stays from run to run.
+      plan(name, positions * columns, columns, true)
+      inputs[name] = columns
+      return made(name, columns, true)
+    end,
+    matmul = function(_: Graph, name: string, input: Value, matrix: Weights, added: Value?): Value
+      return product(name, input, matrix, { added = added })
     end,
     chain = function(_: Graph, name: string, inputs: { Value }, steps: { kernels.Step }): Value
-      begin(name)
-      local first = inputs[1]
-      if not first then
-        fail(name, 'a chain takes at least one input')
-      end
-
-      local bindings: { [string]: Binding } = { output = name }
-      for index, input in inputs do
-        check(name, input)
-        if input.columns ~= first.columns or input.each ~= first.each then
-          fail(name, `{input.name} is {input.columns} a row, and {first.name} {first.columns}`)
-        end
-
-        bindings[`input{index}`] = input.name
-      end
-
-      for _, part in steps do
-        local operand = part[2]
-        local takesInput = part[1] == 'add' or part[1] == 'sub' or part[1] == 'mul'
-        if takesInput and (type(operand) ~= 'number' or not inputs[operand]) then
-          fail(name, `its {part[1]} takes input {operand}, and there are {#inputs}`)
-        end
-      end
-
-      plan(name, room(first) * first.columns, first.columns)
-      local kernel = kernels.chain { columns = first.columns, inputs = #inputs, steps = steps }
-      add(name, kernel, first.each, bindings)
-      if first.each and first.columns % 4 == 0 then
-        passes[#passes].halving = function(floats)
-          return kernels.chain {
-            columns = first.columns,
-            inputs = #inputs,
-            steps = steps,
-            halves = true,
-            floats = floats,
-          }
-        end
-      end
-      return made(name, first.columns, first.each)
+      return chained(name, inputs, steps)
     end,
-    norm = function(
-      _: Graph,
-      name: string,
-      input: Value,
-      weight: Weights,
-      epsilon: number,
-      bias: Weights?
-    ): Value
+    rmsNorm = function(_: Graph, name: string, input: Value, weight: Weights, epsilon: number): Value
+      return normalize(name, input, weight, epsilon)
+    end,
+    layerNorm = function(_: Graph, name: string, input: Value, weight: Weights, bias: Weights, epsilon: number): Value
+      return normalize(name, input, weight, epsilon, bias)
+    end,
+    sumRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'sum') end,
+    meanRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'mean') end,
+    maxRows = function(_: Graph, name: string, input: Value): Value return reduced(name, input, 'max') end,
+    distance = function(_: Graph, name: string, input: Value, points: Weights): Value
       begin(name)
       check(name, input)
-      if not (epsilon >= Smallest and epsilon <= 1) then
-        fail(name, `its epsilon is above 0 and at most 1, not {epsilon}`)
+      local count, columns = shape(name, points)
+      if points.format ~= 'f32' or columns ~= input.columns then
+        fail(name, `takes f32 points of {input.columns}, as {input.name} has, not {points.format} of {columns}`)
       end
 
-      local bindings: { [string]: Binding } = {
-        input = input.name,
-        weight = vector(name, weight, input.columns),
-        output = name,
-      }
-
-      if bias then
-        bindings.bias = vector(name, bias, input.columns)
+      sized(name, input, count)
+      local kernel = kernels.distances { rows = room(input), columns = columns, points = count, counted = input.each }
+      local bindings: { [string]: Binding } = { input = input.name, points = bound(name, points), output = name }
+      if input.each then
+        bindings.count = runCount
       end
 
-      plan(name, room(input) * input.columns, input.columns)
-      local kernel = kernels.norm {
-        columns = input.columns,
-        epsilon = epsilon,
-        center = bias ~= nil,
-        subgroup = tools.subgroup,
-      }
       add(name, kernel, input.each, bindings)
-      if input.each and input.columns % 4 == 0 then
-        passes[#passes].halving = function(floats)
-          return kernels.norm {
-            columns = input.columns,
-            epsilon = epsilon,
-            center = bias ~= nil,
-            subgroup = tools.subgroup,
-            halves = true,
-            floats = floats,
-          }
-        end
+      passes[#passes].rows = input.rows
+      return made(name, count, input.each, input.rows)
+    end,
+    argminRows = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      sized(name, input, 2)
+      add(name, kernels.argmin { columns = input.columns }, input.each, { input = input.name, output = name })
+      passes[#passes].rows = input.rows
+      indexed[name] = true
+      return made(name, 2, input.each, input.rows)
+    end,
+    leastRows = function(_: Graph, name: string, input: Value, most: number): Value
+      begin(name)
+      check(name, input)
+      if most < 1 or most % 1 ~= 0 or most > input.columns then
+        fail(name, `takes from 1 to the {input.columns} of a row, not {most}`)
       end
 
-      return made(name, input.columns, input.each)
+      sized(name, input, most * 2)
+      add(name, kernels.least { columns = input.columns, most = most }, input.each, { input = input.name, output = name })
+      passes[#passes].rows = input.rows
+      indexed[name] = true
+      return made(name, most * 2, input.each, input.rows)
+    end,
+    transpose = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      local rows = room(input)
+      plan(name, rows * input.columns, rows * input.columns)
+      local kernel = kernels.transpose { rows = rows, columns = input.columns, counted = input.each }
+      local bindings: { [string]: Binding } = { input = input.name, output = name }
+      if input.each then
+        bindings.count = runCount
+      end
+
+      add(name, kernel, false, bindings)
+      return made(name, rows, false, input.columns)
+    end,
+    means = function(_: Graph, name: string, input: Value, assignment: Value, groups: number): Value
+      begin(name)
+      check(name, input)
+      check(name, assignment)
+      -- Any value of two columns has the shape of one: only what argminRows made reads as indices.
+      if not indexed[assignment.name] or assignment.columns ~= 2 then
+        fail(name, `takes an assignment argminRows or a leastRows of 1 made, and {assignment.name} isn't one`)
+      end
+
+      if assignment.each ~= input.each or assignment.rows ~= input.rows then
+        fail(name, `takes an assignment for each row of {input.name}, which has {rowsOf(input)}`)
+      end
+
+      if groups < 1 or groups % 1 ~= 0 then
+        fail(name, `takes 1 or more whole groups, not {groups}`)
+      end
+
+      local rows = room(input)
+      plan(name, groups * (input.columns + 1), groups * (input.columns + 1))
+      local spec: { rows: number, columns: number, groups: number, counted: boolean? } =
+        { rows = rows, columns = input.columns, groups = groups, counted = input.each }
+      local bindings: { [string]: Binding } = { input = input.name, assignment = assignment.name, output = name }
+      if input.each then
+        bindings.count = runCount
+      end
+
+      add(name, kernels.means(spec), false, bindings)
+      return made(name, input.columns + 1, false, groups)
+    end,
+    spectrum = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      local size, limit = input.columns, device.limits.workgroupMemory
+      if size < 2 or math.log(size, 2) % 1 ~= 0 then
+        fail(name, `takes rows of a power of two of samples, and {input.name} has {size}`)
+      end
+
+      if size * 8 > limit then
+        fail(name, `a spectrum of {size} shares {size * 8} bytes a workgroup, past the device's workgroupMemory of {limit}`)
+      end
+
+      local frequencies = size // 2 + 1
+      sized(name, input, frequencies)
+      -- The angles it turns by, made once and kept with the graph.
+      local twiddles = device:buffer(size * 4, 'storage')
+      twiddles:write(0, kernels.twiddles(size))
+      count(`{name} twiddles`, size * 4)
+      local bindings = { input = input.name, twiddles = twiddles, output = name }
+      add(name, kernels.spectrum { size = size }, input.each, bindings)
+      passes[#passes].rows = input.rows
+      return made(name, frequencies, input.each, input.rows)
+    end,
+    flux = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      sized(name, input, 1)
+      local kernel = kernels.flux { columns = input.columns, subgroup = tools.subgroup }
+      add(name, kernel, input.each, { input = input.name, output = name })
+      passes[#passes].rows = input.rows
+      return made(name, 1, input.each, input.rows)
+    end,
+    centroid = function(_: Graph, name: string, input: Value, rate: number): Value
+      begin(name)
+      check(name, input)
+      if not (rate > 0 and kernels.single(rate) < math.huge) then
+        fail(name, `takes a rate above 0, not {rate}`)
+      end
+
+      sized(name, input, 1)
+      local kernel = kernels.centroid { columns = input.columns, rate = rate, subgroup = tools.subgroup }
+      add(name, kernel, input.each, { input = input.name, output = name })
+      passes[#passes].rows = input.rows
+      return made(name, 1, input.each, input.rows)
+    end,
+    dense = function(
+      self: Graph,
+      name: string,
+      input: Value,
+      weights: Weights,
+      bias: Weights?,
+      activation: string?
+    ): Value
+      local steps: { kernels.Step } = if activation then { { activation } } else {}
+      local problem = if activation then kernels.stepProblem(steps[1], 1) else nil
+      if problem then
+        fail(name, problem)
+      end
+
+      -- With nothing to add or apply, the product is all of it, and no pass copies it.
+      if not bias and not activation then
+        return self:matmul(name, input, weights)
+      end
+
+      return layer(name, input, weights, { steps = steps, bias = bias })
+    end,
+    gru = function(self: Graph, name: string, input: Value, state: Value, weights: Recurrent): Value
+      local function gate(kind: string, matrix: Weights, recurrent: Weights, bias: Weights?): Value
+        local sums = self:matmul(`{name} {kind} input`, input, matrix)
+        return layer(`{name} {kind}`, state, recurrent, { added = sums, steps = { { 'sigmoid' } }, bias = bias })
+      end
+
+      local update = gate('update', weights.update, weights.updateState, weights.updateBias)
+      local reset = gate('reset', weights.reset, weights.resetState, weights.resetBias)
+      local sums = layer(`{name} candidate input`, input, weights.candidate, { bias = weights.candidateBias })
+      local candidate = layer(`{name} candidate`, state, weights.candidateState, {
+        bias = weights.recurrentBias,
+        steps = { { 'mul', 2 }, { 'add', 3 }, { 'tanh' } },
+        others = { reset, sums },
+      })
+
+      -- n + z·(state - n), which is (1 - z)·n + z·state.
+      return chained(name, { state, candidate, update }, { { 'sub', 2 }, { 'mul', 3 }, { 'add', 2 } })
+    end,
+    softmax = function(_: Graph, name: string, input: Value): Value
+      begin(name)
+      check(name, input)
+      sized(name, input, input.columns)
+      local kernel = kernels.softmax { columns = input.columns, from = true, subgroup = tools.subgroup }
+      add(name, kernel, input.each, { input = input.name, values = name })
+      passes[#passes].rows = input.rows
+      return made(name, input.columns, input.each, input.rows)
     end,
     attention = function(
       _: Graph,
@@ -675,6 +1079,10 @@ local function graph(tools: Tools, options: Options): Graph
       looking: Looking
     ): Value
       begin(name)
+      if batch then
+        fail(name, 'attention takes positions and a capacity, and the graph is a batch')
+      end
+
       local heads, dimensions, sharing = looking.heads, looking.dimensions, looking.sharing or 1
       local held = heads / sharing * dimensions
       if not whole(heads) or not whole(heads / sharing) or not whole(dimensions / 4) then
@@ -683,7 +1091,7 @@ local function graph(tools: Tools, options: Options): Graph
 
       for _, part in { { query, heads * dimensions }, { key, held }, { value, held } } do
         local given, columns = part[1] :: Value, part[2] :: number
-        check(name, given)
+        ofRun(name, given)
         if given.columns ~= columns or not given.each then
           fail(name, `{given.name} is {given.columns} a row, and it takes {columns} a position`)
         end
@@ -790,7 +1198,7 @@ local function graph(tools: Tools, options: Options): Graph
     end,
     last = function(_: Graph, name: string, input: Value): Value
       begin(name)
-      check(name, input)
+      ofRun(name, input)
       if not input.each then
         fail(name, `{input.name} is one row already`)
       end
@@ -802,7 +1210,7 @@ local function graph(tools: Tools, options: Options): Graph
     end,
     top = function(_: Graph, name: string, input: Value, most: number): Value
       begin(name)
-      check(name, input)
+      ofRun(name, input)
       if input.each then
         fail(name, `takes one row, and {input.name} is one for each position`)
       end
@@ -826,6 +1234,10 @@ local function graph(tools: Tools, options: Options): Graph
     end,
     keep = function(_: Graph, value: Value)
       check('keep', value)
+      if compiled then
+        fail('keep', 'the graph is compiled, and keeps nothing more')
+      end
+
       local described = buffers[value.name]
       if not described.kept then
         -- Counted as transient when it was made: kept, it is held all the while.
@@ -872,14 +1284,20 @@ local function graph(tools: Tools, options: Options): Graph
       -- A pass is in the slice its place among the bytes of weights read says. A pass that reads
       -- none costs as much as a small matrix.
       local total, smallest = 0, 2 ^ 16
-      local several = false
+      local several, counts = false, false
       for _, pass in passes do
         total += math.max(pass.cost, smallest)
         several = several or pass.single ~= nil or pass.alone == true
+        counts = counts or pass.bindings.count == runCount
       end
 
       -- What goes from one slice to another, in either cut, is in a buffer the plans share.
       local crossing: { [string]: GpuBuffer } = {}
+      -- An input is written apart from any plan, so every plan that reads it shares it.
+      for name in inputs do
+        crossing[name] = device:buffer(assert(buffers[name].size), 'storage')
+      end
+
       local user: { [string]: number } = {}
       local function cut(count: number): { { Pass } }
         local parts: { { Pass } } = {}
@@ -1026,7 +1444,7 @@ local function graph(tools: Tools, options: Options): Graph
           pass = bound,
           reads = reads,
           storage = storage,
-          workgroups = kernel.workgroups(if pass.each and not alone then positions else 1, capacity),
+          workgroups = kernel.workgroups(pass.rows or if pass.each and not alone then positions else 1, capacity),
         }
       end
 
@@ -1123,38 +1541,76 @@ local function graph(tools: Tools, options: Options): Graph
         reached = now
       end
 
-      local function start(given: { number }, position: number): boolean
+      -- How many rows of each input were written last.
+      local rowsWritten: { [string]: number } = {}
+
+      local function start(given: { number } | number, position: number?): boolean
         if reached ~= 0 then
           error(`@jess/tensor: {title} is in the middle of a run`)
         end
 
-        local now = #given
-        local counted = now >= 1 and now <= positions
-        if not counted or position < 0 or position % 1 ~= 0 or position + now > capacity then
-          local allowed = `1 to {positions} positions inside {capacity}`
-          error(`@jess/tensor: {title} runs {allowed}, not {now} from {position}`)
+        local looks = rowsLeast ~= math.huge
+        local now: number, first = 0, position or 0
+        if batch and first ~= 0 then
+          error(`@jess/tensor: {title} is a batch, whose rows have no positions: a run starts at none, not {first}`)
         end
 
-        for number = 1, now do
-          local index: unknown = given[number]
-          if type(index) ~= 'number' or not (index >= 0 and index < rowsLeast and index % 1 == 0) then
-            local allowed = `whole numbers from 0 to {rowsLeast - 1}`
-            error(`@jess/tensor: {title} looks up {allowed}, not {tostring(index)}`)
+        if type(given) == 'number' then
+          if looks then
+            error(`@jess/tensor: {title} looks up indices, so a run is given them, not a count`)
           end
 
-          buffer.writeu32(indexNumbers, (number - 1) * 4, index)
+          now = given
+        else
+          if not looks then
+            error(`@jess/tensor: {title} looks nothing up, so a run is given a count of rows, not indices`)
+          end
+
+          now = #given
         end
 
-        buffer.writeu32(stepNumbers, 0, position)
-        buffer.writeu32(finalNumbers, 4, now - 1)
-        step:write(0, stepNumbers)
-        final:write(0, finalNumbers)
-        buffer.writeu32(countNumbers, 0, now)
-        runCount:write(0, countNumbers)
-        indices:write(0, indexNumbers, 0, now * 4)
+        local counted = now >= 1 and now <= positions and now % 1 == 0
+        if not counted or first < 0 or first % 1 ~= 0 or first + now > capacity then
+          local allowed = `1 to {positions} positions inside {capacity}`
+          error(`@jess/tensor: {title} runs {allowed}, not {now} from {first}`)
+        end
+
+        for name in inputs do
+          local rows = rowsWritten[name] or 0
+          if rows < now then
+            error(`@jess/tensor: {title} runs {now} rows, and {rows} were written to {name}`)
+          end
+        end
+
+        if type(given) == 'table' then
+          for number = 1, now do
+            local index: unknown = given[number]
+            if type(index) ~= 'number' or not (index >= 0 and index < rowsLeast and index % 1 == 0) then
+              local allowed = `whole numbers from 0 to {rowsLeast - 1}`
+              error(`@jess/tensor: {title} looks up {allowed}, not {tostring(index)}`)
+            end
+
+            buffer.writeu32(indexNumbers, (number - 1) * 4, index)
+          end
+
+          indices:write(0, indexNumbers, 0, now * 4)
+        end
+
+        -- A batch has no positions, and only a pass that counts its rows reads how many there are.
+        if not batch then
+          buffer.writeu32(stepNumbers, 0, first)
+          buffer.writeu32(finalNumbers, 4, now - 1)
+          step:write(0, stepNumbers)
+          final:write(0, finalNumbers)
+        end
+
+        if counts then
+          buffer.writeu32(countNumbers, 0, now)
+          runCount:write(0, countNumbers)
+        end
         running = if now == 1 then single else full
         for _, one in running.moving do
-          local workgroups = one.kernel.workgroups(now, position + now)
+          local workgroups = one.kernel.workgroups(now, first + now)
           local before = one.workgroups
           if workgroups[1] ~= before[1] or workgroups[2] ~= before[2] or workgroups[3] ~= before[3] then
             one.plan:setWorkgroups(one.pass.name, workgroups)
@@ -1189,6 +1645,29 @@ local function graph(tools: Tools, options: Options): Graph
         single = single.plans,
         start = function(_, given, position) return start(given, position) end,
         step = function(_) return follow() end,
+        write = function(_, name, rows)
+          local columns = inputs[name]
+          if not columns then
+            error(`@jess/tensor: {title} has no input named {name}`)
+          end
+
+          if reached ~= 0 then
+            error(`@jess/tensor: {title} is in the middle of a run`)
+          end
+
+          local size, row = buffer.len(rows), columns * 4
+          if size == 0 or size % row ~= 0 then
+            error(`@jess/tensor: {title}'s {name} takes whole rows of {row} bytes, not {size} bytes`)
+          end
+
+          local count = size // row
+          if count > positions then
+            error(`@jess/tensor: {title}'s {name} has room for {positions} rows, not {count}`)
+          end
+
+          crossing[name]:write(0, rows)
+          rowsWritten[name] = count
+        end,
         run = function(_, given, position)
           if start(given, position) then
             return

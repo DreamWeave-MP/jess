@@ -18,6 +18,7 @@ export type Model = makeGraph.Model
 export type Value = makeGraph.Value
 export type GraphOptions = makeGraph.Options
 export type Looking = makeGraph.Looking
+export type Recurrent = makeGraph.Recurrent
 
 --- A tensor: `shape` from the slowest dimension to the fastest, `bytes` bytes from `offset`.
 export type Tensor = {
@@ -212,6 +213,46 @@ local function bindable(given: Bindable): GpuBuffer | GpuBufferRange
 end
 
 type Made = { pipeline: GpuPipeline, numbers: { [string]: number } }
+
+--- The weights of `bands` triangular filters on the mel scale, 2595·log10(1 + f/700), over a
+--- spectrum of `size` samples taken `rate` times a second: `bands` rows of `size` / 2 + 1 floats,
+--- which a graph's `matmul` multiplies a `spectrum` by. Each peaks at 1 at its center, where the
+--- filters beside it start and end, and the edges are evenly spaced from 0 to half of `rate`.
+function tensor.filterbank(size: number, bands: number, rate: number): buffer
+  if size < 2 or math.log(size, 2) % 1 ~= 0 then
+    error(`@jess/tensor: a filterbank is of a power of two of samples, not {size}`)
+  end
+
+  if bands < 1 or bands % 1 ~= 0 or not (rate > 0 and rate < math.huge) then
+    error(`@jess/tensor: a filterbank takes 1 or more whole bands and a rate above 0, not {bands} and {rate}`)
+  end
+
+  local function mel(frequency: number): number return 2595 * math.log10(1 + frequency / 700) end
+  local function hertz(value: number): number return 700 * (10 ^ (value / 2595) - 1) end
+  local frequencies, most = size // 2 + 1, mel(rate / 2)
+  local edges: { number } = {}
+  for index = 0, bands + 1 do
+    edges[index + 1] = hertz(most * index / (bands + 1))
+  end
+
+  local bytes = buffer.create(bands * frequencies * 4)
+  for band = 1, bands do
+    local left, center, right = edges[band], edges[band + 1], edges[band + 2]
+    for column = 0, frequencies - 1 do
+      local frequency = column * rate / size
+      local weight = 0
+      if frequency > left and frequency <= center then
+        weight = (frequency - left) / (center - left)
+      elseif frequency > center and frequency < right then
+        weight = (right - frequency) / (right - center)
+      end
+
+      buffer.writef32(bytes, ((band - 1) * frequencies + column) * 4, weight)
+    end
+  end
+
+  return bytes
+end
 
 --- The kernels of `device`.
 function tensor.engine(device: GpuDevice): Engine
@@ -443,14 +484,23 @@ has four whole numbers a run can change without a pipeline or a bind group being
 
 | Kernel | Spec | Reads | Writes | `at` |
 |---|---|---|---|---|
-| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup` | `input`, `weights`, `count`, `added` | `output` | first word, first row |
+| `multiply` | `format`, `rows`, `columns`, `total`, `phase`, `together`, `packed`, `added`, `subgroup`, `finish` | `input`, `weights`, `count`, `added`, `bias`, `input2`, … | `output` | first word, first row |
 | `halves` | `columns` | `input` | `output` | |
 | `multiplyHalves` | `format`, `rows`, `columns`, `total`, `phase`, `positions`, `packed`, `added`, `split`, `halfSums`, `widest`, `joined` | `halves`, `weights`, `count`, `added` | `output` | first word, first row |
 | `multiplies` | `parts`, `columns`, `packed`, `subgroup` | `input`, `weights`, `weights2`, `weights3` | `output`, `output2`, `output3` | first words of parts 1, 2 (`z`), and 3 (`w`) |
 | `lookup` | `format`, `rows`, `columns`, `phase`, `packed` | `indices`, `weights` | `output` | first word, first row |
 | `chain` | `columns`, `inputs`, `steps`, `halves`, `floats` | `input1` and on | `output`, `halves` | |
 | `norm` | `columns`, `epsilon`, `center`, `subgroup`, `halves`, `floats` | `input`, `weight`, `bias` | `output`, `halves` | |
-| `softmax` | `columns`, `heads`, `causal`, `subgroup` | | `values` | first position |
+| `softmax` | `columns`, `heads`, `causal`, `from`, `subgroup` | `input` with `from` | `values` | first position |
+| `rows` | `columns`, `reduce`, `subgroup` | `input` | `output` | |
+| `distances` | `rows`, `columns`, `points`, `counted` | `input`, `points`, `count` | `output` | |
+| `argmin` | `columns` | `input` | `output` | |
+| `least` | `columns`, `most` | `input` | `output` | |
+| `transpose` | `rows`, `columns`, `counted` | `input`, `count` | `output` | |
+| `means` | `rows`, `columns`, `groups`, `counted` | `input`, `assignment`, `count` | `output` | |
+| `spectrum` | `size` | `input`, `twiddles` | `output` | |
+| `flux` | `columns`, `subgroup` | `input` | `output` | |
+| `centroid` | `columns`, `rate`, `subgroup` | `input` | `output` | |
 | `rotate` | `heads`, `dimensions`, `halves` | `input`, `turns` | `output` | first position |
 | `store` | `columns` | `input` | `cache` | first position |
 | `subgroups` | | | `places` | |
@@ -466,6 +516,9 @@ has four whole numbers a run can change without a pipeline or a bind group being
   many positions, and `count` is a buffer that starts with how many positions the run has. A run of
   one position is faster without.
   `tensor.formats.of(format).together` is what a graph uses.
+  `finish` does to each result what a `chain` after it would, in the same pass: it adds the `bias` of
+  its row if `bias` is true, then takes `steps`, whose input 1 is that result and whose others, to
+  `inputs` in all, are bound as `input2` and on.
   With `added` true, it adds the number at each result's place in the buffer `added` to it: a
   residual sum without a pass of its own.
 - `multiplyHalves` is `multiply` on a device whose `matrices` is true, and `halves` makes the input it
@@ -491,9 +544,48 @@ has four whole numbers a run can change without a pipeline or a bind group being
   joins the multiplies a run of one joins where each would be by halves.
   `tensor.kernels.joining(number)` names the `weights` and `output` the `number`th matrix of either
   binds, up to 3.
-- `chain` fuses its steps into one program: `{ 'add', 2 }`, `{ 'sub', 2 }`, and
-  `{ 'mul', 2 }` take input 2, `{ 'scale', 0.5 }` a number, and `relu`, `silu`, `sigmoid`,
-  `tanh`, and `gelu` (its `tanh` approximation) nothing.
+- `chain` fuses its steps into one program. `tensor.kernels.steps` says what each takes after its
+  name: `add`, `sub`, `mul`, `div`, `min`, and `max` an input by number (`{ 'div', 2 }`);
+  `where` two (`{ 'where', 2, 3 }` keeps the result where input 2 is above 0, and takes input 3
+  where it is 0, -0, negative, or a NaN); `scale` a number; `clamp` two, the least and the most;
+  and `relu`, `silu`, `sigmoid`, `tanh`, `gelu` (its `tanh` approximation), `exp`, `log`, `abs`,
+  `sqrt`, and `rsqrt` nothing. Each number is one a float holds, which `chain` checks: a NaN, an
+  infinity, or anything past the largest float is refused. The edges WGSL leaves to the device are
+  settled by bits, as IEEE 754 settles them:
+  - `div`, `log`, and `sqrt` as their IEEE operations; `rsqrt` of +0 is +∞ and of -0 -∞; `exp` of
+    -∞ is +0, and of anything a float can't hold the result of, +∞.
+  - `sigmoid`, `tanh`, `silu`, and `gelu` keep a NaN and take their limits at ±∞: `silu` and `gelu`
+    of -∞ are -0. `tanh`, `silu`, and `gelu` give back a zero as it is, `tanh` is ±1 past ±10, and
+    `gelu` is -0 wherever its `tanh` is -1. `relu` keeps a NaN and gives +0 for either zero.
+  - The selecting steps, `abs`, `relu`, `min`, `max`, `clamp`, and `where`, give back the very bits
+    they choose, subnormals included. `min` and `max` give a NaN where either is one, the first if
+    both are; of -0 and +0 `min` gives -0 and `max` +0; `clamp` is `min(max(x, least), most)`.
+  - The arithmetic steps may take a subnormal for 0, as WGSL lets a device do, so `div` by one is
+    ±∞ on some devices and not others.
+
+  `tensor.kernels.stepProblem(step, inputs)` says what is wrong with a step, as `chain` refuses it.
+  With `bias`, `chain` adds the vector `bias` to every row of its first input before its steps.
+- `distances` gives the squared distance from each row to each row of `points`, a sum of squared
+  differences in column order, without the cancellation of expanding it. `argmin` gives the least of
+  each row as `top` does its largest, an index and the bits of its value: any NaN first, then the
+  least, the first of equals first. It is `least` of 1.
+- `least` gives the `most` least of each row the same way, least first: a workgroup as wide as the
+  row (to 256) takes it, in `most` rounds that each pass over the row, so `most` is at most 64.
+  `transpose` turns `rows` rows into columns through tiles in workgroup memory; `means` gives the
+  mean of each of `groups` groups of rows, those whose `assignment` row names it, and then how many
+  they are: a workgroup a column of a group, whose invocations add in a fixed tree with no atomics,
+  so it is the same every run, though not added in the order of the rows. With `counted`, both
+  take the rows before what `count` holds, and `transpose` writes 0 for the rest.
+  A sum is a float's: where it overflows, the mean of `means` and of `rows` is ±∞, though the mean
+  itself would fit, so a mean of numbers near the largest float is ±∞.
+- `spectrum` gives the magnitude of each frequency of each row of `size` samples, a power of two:
+  `size` / 2 + 1 of them, by a fast Fourier transform in the memory a workgroup shares, 8 bytes a
+  sample, which a device's `workgroupMemory` bounds (2048 samples on every device). `twiddles`
+  holds `tensor.kernels.twiddles(size)`. `flux` gives how much each row of a spectrum rose from the
+  row before, the sum of what each frequency rose by, and 0 for the first row of a run; `centroid`
+  the mean frequency of each row weighed by its magnitudes, 0 for a silent row.
+- `rows` reduces each row of `columns` to one number: with `reduce` `'sum'` its sum, `'mean'` its
+  mean, or `'max'` its largest, a NaN where the row has one.
 - `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it
   takes the row's mean away first, and adds `bias`.
 - With `halves`, `chain` and `norm` write their results to `halves` too, as `halves` would, for rows
@@ -544,7 +636,7 @@ beside a node called `<name>`, which a device with matrices may hold as halves u
 forward pass is one submission, and a graph made `timed` gives `model.plans[1]:timings()` naming every kernel. Weights stay the
 buffers they are. Activations are the plan's, and share memory; what `keep` names, and the keys and
 values of each attention, stay from run to run.
-`graph:multiply(name, input, matrix, added)` adds `added` to the product as it writes it: a value of
+`graph:matmul(name, input, matrix, added)` adds `added` to the product as it writes it: a value of
 as many columns as the product, a row for each of `input`'s.
 
 A graph has room for `positions` a run and takes any number up to that, and a run makes nothing once
@@ -557,6 +649,33 @@ A graph compiles once. `limits` bounds what a graph from a file may ask for, and
 `bytes` counts what its plans hold at once: what is kept, and the values a run makes from the first pass
 that uses each to the last, which share memory where no pass uses them together. The most of those
 at once is known when the graph compiles, which refuses one past it.
+
+A graph takes floats as well as indices. `graph:input(name, columns)` is rows of `columns` floats,
+one a position, which `model:write(name, rows)` writes from a buffer of whole rows, and keeps until
+the next write. A graph that looks nothing up runs `model:run(count, position)` over the first
+`count` rows written, and refuses more than were written to any input. `position` is where in a
+sequence those rows fall, for its cache: it never moves where in what was written a run starts. A
+graph made with `batch` instead of `positions` and `capacity` holds that many rows, each apart from
+the others: no position, which a run of it refuses, no cache, and no attention, which it refuses
+too. A graph takes no node, and keeps no value, once it is compiled.
+
+Most values have a row for each position of a run, or one row. `transpose` and `means` make values
+with a number of rows of their own: the columns of what they were given, or the groups. Those go on
+through every node that takes a row at a time (`chain`, the norms, `softmax`, the row reductions,
+`distance`, `argminRows`, `leastRows`, `spectrum`, `flux`, and `centroid`), and `matmul`, attention,
+`last`, and `top` refuse them. `distance`, `argminRows`, `means`, and `leastRows` are the steps of
+k-means and of nearest neighbours: `means` takes its assignment only from `argminRows` or a
+`leastRows` of 1, since any value of two columns has the shape of one. Ties go to the lowest index,
+and nothing depends on the order the GPU runs in.
+
+A graph composes small layers of its own nodes: `graph:dense(name, input, weights, bias, activation)`
+is a `matmul` by `weights` with `bias` added and the chain step `activation` applied, and
+`graph:gru(name, input, state, weights)` the next state of a gated recurrent unit from each row of
+`input` and of `state`; `weights` is a `Recurrent`, laid out as PyTorch's GRU is, with its biases
+optional. What follows a product is done in the pass that multiplies, or in one after it where the
+device's own matrices multiply. How each is made is its own: the values it makes on the way have names beginning with its
+own, which no other node may then take, and may come and go. To carry a state from one run to the
+next, keep the result, read it, and write it to the `state` input.
 
 {{ api_symbol(value="@jess/tensor.Model") }}
 
@@ -600,17 +719,17 @@ local value, scale = random { Width, Width }, random { Width }
 
 local graph = engine:graph { name = 'small', positions = 4, capacity = 64 }
 local state = graph:lookup('embedding', embedding)
-local normal = graph:norm('norm', state, scale, 1e-5)
+local normal = graph:rmsNorm('norm', state, scale, 1e-5)
 local seen = graph:attention(
   'attention',
-  graph:multiply('query', normal, query),
-  graph:multiply('key', normal, key),
-  graph:multiply('value', normal, value),
+  graph:matmul('query', normal, query),
+  graph:matmul('key', normal, key),
+  graph:matmul('value', normal, value),
   { heads = 4, dimensions = 8, base = 10000 }
 )
 
 local sum = graph:chain('sum', { state, seen }, { { 'add', 2 } })
-local logits = graph:multiply('logits', graph:last('last', sum), embedding)
+local logits = graph:matmul('logits', graph:last('last', sum), embedding)
 local best = graph:top('best', logits, 1)
 graph:keep(best)
 
@@ -630,4 +749,10 @@ Every kernel is tested against a slow reference in Luau. Whole numbers are exact
 bits are read exactly, and an index always is. Floats are as close as rounding allows: WGSL says
 neither how an operation rounds nor in which order a sum is taken, so a sum of `n` products may be
 off by about `n` times 2^-23 times the sum of their sizes, in any order.
+Of a chain's steps, `abs`, `relu`, `min`, `max`, `clamp`, and `where` are exact; `div` is within
+2.5 of the result's spacings (2^-23 of its size each) where the divisor is between 2^-126 and
+2^126, `rsqrt` within 2, `sqrt` as close as 1 over `rsqrt`, `log` within 3, or 2^-21 where its input
+is between 0.5 and 2, and `exp` within 3 + 2|x|: what WGSL promises. `sigmoid`, `silu`, `tanh`, and
+`gelu` are as close as the `exp` and `tanh` they are made of. The reference, `@jess/tensor/oracle`,
+rounds each step to a float as the program does, so a step that overflows overflows in both.
 ]========]

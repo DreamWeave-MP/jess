@@ -437,6 +437,348 @@ suite.describe('@jess/tensor on a GPU', function()
     expect({ found[2], found[3], found[4] }).toEqual({ 0, 3, 0 })
   end)
 
+  suite.it('selects exactly: abs, relu, min, max, clamp and where keep the bits they choose', function()
+    -- Subnormals too, which a device may take for 0 in arithmetic, and so in a comparison.
+    local tiny, smallest = 2 ^ -149, 2 ^ -126
+    local specials = exactly {
+      0,
+      -0.0,
+      tiny,
+      2 * tiny,
+      -tiny,
+      -2 * tiny,
+      smallest,
+      -smallest,
+      math.huge,
+      -math.huge,
+      0 / 0,
+      1,
+      -1,
+      3,
+      3.5,
+    }
+
+    local lefts: { number }, rights: { number }, others: { number } = {}, {}, {}
+    for _, left in specials do
+      for _, right in specials do
+        table.insert(lefts, left)
+        table.insert(rights, right)
+        table.insert(others, -right)
+      end
+    end
+
+    local steps: { { number | string } } = {
+      { 'abs' },
+      { 'relu' },
+      { 'min', 2 },
+      { 'max', 2 },
+      { 'clamp', -1, 3 },
+      { 'clamp', -tiny, tiny },
+      { 'where', 2, 3 },
+    }
+
+    for _, columns in { #lefts, #lefts - 1 } do
+      for _, step in steps do
+        local kernel = tensor.kernels.chain({ columns = columns, inputs = 3, steps = { step } })
+        local output = held(nil, columns)
+        local bindings = { input1 = held(lefts), input2 = held(rights), input3 = held(others), output = output }
+        engine:bind(kernel, bindings):run(1)
+        local found = read(output, columns)
+        for index = 1, columns do
+          local given = { lefts[index], rights[index], others[index] }
+          local expected, got = oracle.chain({ step }, given), found[index]
+          local same = if expected ~= expected then got ~= got else got == expected and 1 / got == 1 / expected
+          if not same then
+            error(`{step[1]} of {given[1]} and {given[2]} is {got}, not {expected}`)
+          end
+        end
+      end
+    end
+  end)
+
+  suite.it('takes zeros, infinities and NaNs as IEEE 754 does, at each step of every pair', function()
+    local specials = exactly { 0, -0.0, math.huge, -math.huge, 0 / 0, -2, 2, 0.25, 1e-3, 5e3, -7.5 }
+    local lefts: { number }, rights: { number }, others: { number } = {}, {}, {}
+    for _, left in specials do
+      for _, right in specials do
+        table.insert(lefts, left)
+        table.insert(rights, right)
+        table.insert(others, 7)
+      end
+    end
+
+    -- A zero is its sign too, and an infinity exact; any other result is as close as WGSL's
+    -- exponential, the loosest of them, promises: 3 + 2|x| of its spacings.
+    local function close(found: number, expected: number, given: number): boolean
+      if expected ~= expected then
+        return found ~= found
+      end
+
+      if expected == 0 then
+        return found == 0 and 1 / found == 1 / expected
+      end
+
+      if math.abs(expected) == math.huge then
+        return found == expected
+      end
+
+      -- A step that took no notice of a NaN or an infinity given it is held to the spacings of others.
+      local spread = if math.abs(given) < math.huge then math.abs(given) else 0
+      return math.abs(found - expected) <= math.abs(expected) * Unit * (4 + 2 * spread) + 2 ^ -21
+    end
+
+    local steps: { { number | string } } = {
+      { 'div', 2 },
+      { 'min', 2 },
+      { 'max', 2 },
+      { 'exp' },
+      { 'log' },
+      { 'abs' },
+      { 'sqrt' },
+      { 'rsqrt' },
+      { 'clamp', -1, 3 },
+      { 'where', 2, 3 },
+      { 'relu' },
+      { 'sigmoid' },
+      { 'silu' },
+      { 'tanh' },
+      { 'gelu' },
+    }
+
+    -- One element short of whole fours, and whole fours, which a program takes as vectors.
+    for _, columns in { #lefts, #lefts - 1 } do
+      for _, step in steps do
+        local kernel = tensor.kernels.chain({ columns = columns, inputs = 3, steps = { step } })
+        local output = held(nil, columns)
+        local bindings = { input1 = held(lefts), input2 = held(rights), input3 = held(others), output = output }
+        engine:bind(kernel, bindings):run(1)
+        local found = read(output, columns)
+        for index = 1, columns do
+          local given = { lefts[index], rights[index], others[index] }
+          local expected = oracle.chain({ step }, given)
+          if not close(found[index], expected, given[1]) then
+            error(`{step[1]} of {given[1]} and {given[2]} is {found[index]}, not {expected}`)
+          end
+        end
+      end
+    end
+  end)
+
+  suite.it('finds the spectrum of each row, of every size a workgroup holds on any device', function()
+    for _, size in { 2, 8, 256, 2048 } do
+      local input = random(size * 2, 1)
+      local frequencies = size // 2 + 1
+      local twiddles = arena:tensor('f32', { size })
+      twiddles.buffer:write(twiddles.offset, tensor.kernels.twiddles(size))
+      local output = held(nil, frequencies * 2)
+      local bindings = { input = held(input), twiddles = twiddles, output = output }
+      engine:bind(tensor.kernels.spectrum { size = size }, bindings):run(2)
+      -- Each stage adds a few spacings of a sum of at most `size`.
+      within(`spectrum {size}`, read(output, frequencies * 2), oracle.spectrum(input, size), function()
+        return (math.log(size, 2) + 4) * Unit * size * 4
+      end)
+    end
+
+    expect(function() tensor.kernels.spectrum { size = 12 } end).toThrow(
+      'spectrum takes a power of two of at least 2 samples, not 12'
+    )
+  end)
+
+  suite.it('finds the spectrum of silence, a constant, an impulse, Nyquist and a pure tone', function()
+    local size = 64
+    local frequencies = size // 2 + 1
+    local rows: { { values: { number }, expected: { number } } } = {}
+    local function row(sample: (index: number) -> number, expected: (frequency: number) -> number)
+      local values: { number }, wanted: { number } = {}, {}
+      for index = 0, size - 1 do
+        values[index + 1] = sample(index)
+      end
+
+      for frequency = 0, size // 2 do
+        wanted[frequency + 1] = expected(frequency)
+      end
+
+      table.insert(rows, { values = values, expected = wanted })
+    end
+
+    row(function() return 0 end, function() return 0 end)
+    row(function() return 1 end, function(frequency) return if frequency == 0 then size else 0 end)
+    row(function(index) return if index == 0 then 1 else 0 end, function() return 1 end)
+    row(function(index) return if index % 2 == 0 then 1 else -1 end, function(frequency)
+      return if frequency == size // 2 then size else 0
+    end)
+
+    row(function(index) return math.cos(2 * math.pi * 5 * index / size) end, function(frequency)
+      return if frequency == 5 then size / 2 else 0
+    end)
+
+    -- Magnitudes whose squares would overflow, or underflow, a float.
+    row(function(index) return if index == 0 then 1e20 else 0 end, function() return 1e20 end)
+    row(function(index) return if index == 0 then 1e-30 else 0 end, function() return 1e-30 end)
+    local input: { number } = {}
+    for _, each in rows do
+      table.move(each.values, 1, size, #input + 1, input)
+    end
+
+    local twiddles = arena:tensor('f32', { size })
+    twiddles.buffer:write(twiddles.offset, tensor.kernels.twiddles(size))
+    local output = held(nil, frequencies * #rows)
+    local bindings = { input = held(input), twiddles = twiddles, output = output }
+    engine:bind(tensor.kernels.spectrum { size = size }, bindings):run(#rows)
+    local found = read(output, frequencies * #rows)
+    for number, each in rows do
+      -- What a few spacings of a stage's rounding allows, of the row's largest magnitude.
+      local largest = 0
+      for _, value in each.expected do
+        largest = math.max(largest, value)
+      end
+
+      for frequency, value in each.expected do
+        local got = found[(number - 1) * frequencies + frequency]
+        if not (math.abs(got - value) <= (math.log(size, 2) + 2) * Unit * largest) then
+          error(`row {number}, frequency {frequency - 1}: {got}, not {value}`)
+        end
+      end
+    end
+  end)
+
+  suite.it('sums a group as floats, so a mean whose sum overflows is infinite', function()
+    local input = held { 3e38, 3e38, 1 }
+    local assignment = arena:tensor('u32', { 6 })
+    local bytes = buffer.create(24)
+    buffer.writeu32(bytes, 0, 0)
+    buffer.writeu32(bytes, 8, 0)
+    buffer.writeu32(bytes, 16, 1)
+    assignment.buffer:write(assignment.offset, bytes)
+    local output = held(nil, 4)
+    local kernel = tensor.kernels.means { rows = 3, columns = 1, groups = 2 }
+    engine:bind(kernel, { input = input, assignment = assignment, output = output }):run(1)
+    expect(read(output, 4)).toEqual { math.huge, 2, 1, 1 }
+  end)
+
+  suite.it('makes mel filters that peak at 1 at their centers, evenly spaced in mels', function()
+    local size, bands, rate = 512, 10, 16000
+    local frequencies = size // 2 + 1
+    local filters = tensor.filterbank(size, bands, rate)
+    local function mel(frequency: number): number return 2595 * math.log10(1 + frequency / 700) end
+    local centers: { number } = {}
+    for band = 0, bands - 1 do
+      local peak, at, first, last = 0, 0, math.huge, -1
+      for column = 0, frequencies - 1 do
+        local weight = buffer.readf32(filters, (band * frequencies + column) * 4)
+        expect(weight >= 0 and weight <= 1).toBe(true)
+        if weight > 0 then
+          first, last = math.min(first, column), math.max(last, column)
+        end
+
+        if weight > peak then
+          peak, at = weight, column
+        end
+      end
+
+      -- Its peak is the column nearest its center, which is a column's spacing wide at most.
+      expect(peak > 0.9).toBe(true)
+      expect(first < at and at < last).toBe(true)
+      centers[band + 1] = mel(at * rate / size)
+    end
+
+    -- Centers a mel spacing apart, within the column the peak was rounded to.
+    local spacing = mel(rate / 2) / (bands + 1)
+    for band = 2, bands do
+      local apart = centers[band] - centers[band - 1]
+      expect(math.abs(apart - spacing) <= mel(rate / size) * 2).toBe(true)
+    end
+
+    -- The column nearest the fifth band's center is in it, and perhaps a neighbour, and no other.
+    local center = math.floor(700 * (10 ^ (spacing * 5 / 2595) - 1) * size / rate + 0.5)
+    for band = 0, bands - 1 do
+      local energy = buffer.readf32(filters, (band * frequencies + center) * 4)
+      if band == 4 then
+        expect(energy > 0.9).toBe(true)
+      elseif band < 3 or band > 5 then
+        expect(energy).toBe(0)
+      end
+    end
+  end)
+
+  suite.it('finds the squared distance from each row to each point', function()
+    -- Within a tile, and past several in every direction.
+    for _, shape in { { 5, 7, 3 }, { 37, 21, 40 } } do
+      local columns, points, rows = shape[1], shape[2], shape[3]
+      local input, places = random(rows * columns, 3), random(points * columns, 3)
+      local output = held(nil, rows * points)
+      local kernel = tensor.kernels.distances { rows = rows, columns = columns, points = points }
+      engine:bind(kernel, { input = held(input), points = held(places), output = output }):run(rows)
+      -- Each square is at most 36, so the sum at most 36 a column, a few spacings off at each addition.
+      within('distances', read(output, rows * points), oracle.distances(input, columns, places), function()
+        return (columns + 4) * Unit * 36 * columns
+      end)
+    end
+  end)
+
+  suite.it('finds the least of each row, a NaN first and the first of equals', function()
+    local nan, infinity = 0 / 0, math.huge
+    local input = {
+      { 3, -1, -1, 2 },
+      { 1, nan, -5, nan },
+      { 0, -0.0, 5, 6 },
+      { -infinity, -infinity, 0, 1 },
+      { 2, 1, 0.5, -infinity },
+    }
+
+    local flat: { number } = {}
+    for _, row in input do
+      table.move(row, 1, 4, #flat + 1, flat)
+    end
+
+    local output = arena:tensor('u32', { #input * 2 })
+    engine:bind(tensor.kernels.argmin { columns = 4 }, { input = held(flat), output = output }):run(#input)
+    local bytes = output.buffer:read(output.offset, #input * 8)
+    -- The very bits written of the value each index names, -0 as -0.
+    local written = floats(flat)
+    for row, place in oracle.argmin(flat, 4) do
+      expect(buffer.readu32(bytes, (row - 1) * 8)).toBe(place)
+      expect(buffer.readu32(bytes, (row - 1) * 8 + 4)).toBe(buffer.readu32(written, ((row - 1) * 4 + place) * 4))
+    end
+
+    expect(oracle.argmin(flat, 4)).toEqual { 1, 1, 0, 0, 3 }
+  end)
+
+  suite.it('finds the least few of each row, NaNs first and the first of equals first', function()
+    local nan, infinity = 0 / 0, math.huge
+    local cases: { { columns: number, most: number, values: { number } } } = {
+      {
+        columns = 5,
+        most = 3,
+        values = { 3, -1, -1, 2, nan, 1, nan, -5, nan, 0, 0, -0.0, 5, -infinity, 0, -infinity, -infinity, 1, 1, 0 },
+      },
+      { columns = 600, most = 7, values = random(600 * 2, 4) },
+    }
+
+    for _, case in cases do
+      local rows = #case.values // case.columns
+      local output = arena:tensor('u32', { rows * case.most * 2 })
+      local kernel = tensor.kernels.least { columns = case.columns, most = case.most }
+      engine:bind(kernel, { input = held(case.values), output = output }):run(rows)
+      local bytes = output.buffer:read(output.offset, rows * case.most * 8)
+      -- Each index, and the very bits written of the value it names: -0 as -0, a NaN as it was.
+      local written = floats(case.values)
+      for place, expected in oracle.least(case.values, case.columns, case.most) do
+        expect(buffer.readu32(bytes, (place - 1) * 8)).toBe(expected)
+        local row = (place - 1) // case.most
+        local bits = buffer.readu32(written, (row * case.columns + expected) * 4)
+        expect(buffer.readu32(bytes, (place - 1) * 8 + 4)).toBe(bits)
+      end
+    end
+
+    expect(function() tensor.kernels.least { columns = 4, most = 5 } end).toThrow(
+      'least takes at most the 4 of a row, not 5'
+    )
+    expect(function() tensor.kernels.least { columns = 100, most = 65 } end).toThrow(
+      'least finds at most 64 a row, not 65: sort for more'
+    )
+  end)
+
   suite.it('multiplies several matrices by one position in one pass', function()
     local columns = 256
     local input = random(columns, 1)
@@ -513,6 +855,10 @@ suite.describe('@jess/tensor on a GPU', function()
         { { 'sigmoid' } },
         { { 'tanh' } },
         { { 'gelu' }, { 'add', 3 }, { 'add', 1 } },
+        { { 'min', 2 }, { 'max', 3 }, { 'clamp', -1, 1.5 } },
+        { { 'where', 2, 3 }, { 'abs' } },
+        { { 'abs' }, { 'sqrt' }, { 'exp' }, { 'log' } },
+        { { 'scale', 0.25 }, { 'exp' }, { 'rsqrt' }, { 'mul', 2 } },
       }
 
       local inputs = { random(columns * 2, 6), random(columns * 2, 2), random(columns * 2, 2) }
@@ -628,6 +974,30 @@ suite.describe('@jess/tensor on a GPU', function()
       within(`softmax {columns}`, read(values, columns * 2), expected, function(index)
         return (columns + 32) * Unit * expected[index]
       end)
+    end)
+
+    suite.it(`reduces rows of {columns}`, function()
+      -- The third row has a NaN in its last column, which its largest is.
+      local input = random(columns * 3, 4)
+      input[columns * 3] = 0 / 0
+      -- An odd number of columns folds by shuffling, where the device can.
+      local subgroup = if columns % 2 == 1 then engine.subgroup else nil
+      for _, reduce in { 'sum', 'mean', 'max' } do
+        local output = held(nil, 3)
+        local kernel = tensor.kernels.rows { columns = columns, reduce = reduce, subgroup = subgroup }
+        engine:bind(kernel, { input = held(input), output = output }):run(3)
+        local found, expected = read(output, 3), oracle.rows(input, columns, reduce)
+        expect(found[3] ~= found[3]).toBe(true)
+        if reduce == 'max' then
+          expect({ found[1], found[2] }).toEqual { expected[1], expected[2] }
+          continue
+        end
+
+        -- A sum of `columns` of up to 4 each, a few spacings off at each addition.
+        within(`{reduce} of {columns}`, { found[1], found[2] }, { expected[1], expected[2] }, function()
+          return (columns + 16) * Unit * 4 * columns
+        end)
+      end
     end)
   end
 
@@ -1006,6 +1376,21 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(function()
       tensor.kernels.chain({ columns = 4, inputs = 2, steps = { { 'multiply', 2 } } })
     end).toThrow('no step is called multiply')
+
+    for _, case in {
+      { { 'where', 2 }, 'its where takes 2 inputs and 0 numbers, not 1 of them' },
+      { { 'clamp', 1 }, 'its clamp takes 0 inputs and 2 numbers, not 1 of them' },
+      { { 'abs', 1 }, 'its abs takes 0 inputs and 0 numbers, not 1 of them' },
+      { { 'div', 3 }, 'its div takes input 3, and there are 2' },
+      { { 'min', 1.5 }, 'its min takes input 1.5, and there are 2' },
+      { { 'scale', 0 / 0 }, 'its scale takes a number a float holds, not' },
+      { { 'scale', math.huge }, 'its scale takes a number a float holds, not inf' },
+      { { 'clamp', -1e39, 1 }, 'its clamp takes a number a float holds, not -1e+39' },
+    } do
+      expect(function()
+        tensor.kernels.chain({ columns = 4, inputs = 2, steps = { case[1] :: { number | string } } })
+      end).toThrow(case[2] :: string)
+    end
 
     expect(function()
       engine:bind(tensor.kernels.store({ columns = 4 }), { input = held { 1, 2, 3, 4 } })
