@@ -497,7 +497,7 @@ suite.describe('@jess/tensor on a GPU', function()
   end)
 
   suite.it('refuses a finish as a chain refuses its steps, and tells those of other inputs apart', function()
-    local function kernel(finish: { steps: { { number | string } }, inputs: number }): tensor.Kernel
+    local function kernel(finish: { steps: { { number | string } }, inputs: number, bias: boolean? }): tensor.Kernel
       return tensor.kernels.multiply {
         format = 'f32',
         rows = 4,
