@@ -1923,6 +1923,10 @@ end
 --- The invocations of a workgroup that works through one row together.
 local Wide = 256
 
+--- The columns of a group a workgroup of `means` adds up, so that they share one look at which rows
+--- are the group's.
+local Columns = 8
+
 --- The most `least` finds a row: each is another pass over the row.
 local MostLeast = 64
 
@@ -3474,9 +3478,10 @@ end
 
 --- The mean of each of `groups` groups of rows of `columns`, a group a row: those of the rows that
 --- count, as `transpose` says, whose `assignment` row, an index and bits as `argmin` gives, names
---- it, and in a last column how many they are. A group of none is 0. A workgroup takes a column of
---- a group: its invocations take every so many rows, and add theirs up in a fixed tree, so a mean
---- is the same every run, though not added in the order of the rows.
+--- it, and in a last column how many they are. A group of none is 0. A workgroup takes `Columns`
+--- columns of a group, and how many rows it has: its invocations take every so many rows of the
+--- run's, and add theirs up in a fixed tree, so a mean is the same every run, though not added in
+--- the order of the rows.
 function kernels.means(spec: { rows: number, columns: number, groups: number, counted: boolean? }): Kernel
   local rows, columns, groups = spec.rows, spec.columns, spec.groups
   positive('means', { rows = rows, columns = columns, groups = groups })
@@ -3486,6 +3491,7 @@ function kernels.means(spec: { rows: number, columns: number, groups: number, co
   end
 
   local width = widthFor(rows)
+  local across = math.min(columns, Columns)
   return compute(
     `means {groups} of {rows} by {columns}{if spec.counted then ' counted' else ''}`,
     { width },
@@ -3494,25 +3500,71 @@ function kernels.means(spec: { rows: number, columns: number, groups: number, co
     { output = shader.float },
     function(frame)
       local input, assignment = frame.pass.input, frame.pass.assignment
-      local column, group, index = frame.group.x, frame.group.y, frame.index
-      local counting = rowsOf(frame, rows, spec.counted)
-      local sum, taken = shader.var(shader.float(0)), shader.var(shader.float(0))
-      strided(rows, index, function(row)
-        shader.when(shader.logicalAnd(shader.less(row, counting), shader.equal(assignment[row * uint(2)], group)), function()
-          sum:set(sum.value + input[row * uint(columns) + shader.min(column, uint(columns - 1))])
-          taken:set(taken.value + 1)
-        end)
-      end, width)
+      local opening, group, index = frame.group.x * uint(Columns), frame.group.y, frame.index
+      -- A row past the run's is neither read nor looked up, in a run of few as of all.
+      local counting = shader.var(rowsOf(frame, rows, spec.counted)).value
+      local sums = [for _ in range(1, across) => shader.var(shader.float(0))]
+      local taken = shader.var(shader.float(0))
+      shader.loop((counting + uint(width - 1)) / uint(width), function(round)
+        local row = shader.var(index + round * uint(width)).value
+        shader.when(shader.less(row, counting), function()
+          shader.when(shader.equal(assignment[row * uint(2)], group), function()
+            local first = shader.var(row * uint(columns) + opening).value
+            for place, sum in sums do
+              -- Of the last columns a workgroup takes, those past the row read its last again.
+              local at = if columns % Columns == 0
+                then first + uint(place - 1)
+                else shader.min(first + uint(place - 1), row * uint(columns) + uint(columns - 1))
+              sum:set(sum.value + input[at])
+            end
 
-      local whole = workgroup(sum.value, index, width, add)
-      local count = workgroup(taken.value, index, width, add)
-      local mean = shader.select(shader.greater(count, shader.float(0)), whole / count, shader.float(0))
-      shader.when(shader.equal(index, uint(0)), function()
-        local result = shader.select(shader.equal(column, uint(columns)), count, mean)
-        shader.write(frame.pass.output, group * uint(columns + 1) + column, result)
+            taken:set(taken.value + 1)
+          end)
+        end)
+      end)
+
+      -- A row of `stride` a place: its columns, then its count.
+      local stride = across + 1
+      local found = [for place in range(1, stride) => if place == stride then taken else sums[place]]
+      local held = shader.shared(shader.float, width * stride)
+      for place, each in found do
+        shader.write(held, index * uint(stride) + uint(place - 1), each.value)
+      end
+
+      local remaining = width
+      while remaining > 1 do
+        local kept = remaining // math.min(Fold, remaining)
+        shader.barrier()
+        shader.when(shader.less(index, uint(kept)), function()
+          for place = 0, stride - 1 do
+            local folded = held[index * uint(stride) + uint(place)]
+            for other = 1, remaining // kept - 1 do
+              folded += held[(index + uint(other * kept)) * uint(stride) + uint(place)]
+            end
+
+            shader.write(held, index * uint(stride) + uint(place), folded)
+          end
+        end)
+
+        remaining = kept
+      end
+
+      shader.barrier()
+      shader.when(shader.less(index, uint(stride)), function()
+        local count = held[uint(stride - 1)]
+        local column = opening + index
+        local mean = shader.select(shader.greater(count, shader.float(0)), held[index] / count, shader.float(0))
+        local output = group * uint(columns + 1)
+        shader.when(shader.logicalAnd(shader.less(index, uint(across)), shader.less(column, uint(columns))), function()
+          shader.write(frame.pass.output, output + column, mean)
+        end)
+
+        shader.when(shader.logicalAnd(shader.equal(index, uint(across)), shader.equal(frame.group.x, uint(0))), function()
+          shader.write(frame.pass.output, output + uint(columns), count)
+        end)
       end)
     end,
-    function() return { columns + 1, groups } end
+    function() return { math.ceil(columns / Columns), groups } end
   )
 end
 

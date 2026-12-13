@@ -711,6 +711,37 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('finds the means of a run\'s rows alone, however few of them there are', function()
+    local rows, groups = 300, 3
+    for _, columns in { 1, 7, 8, 9, 17 } do
+      local input = random(rows * columns, 2)
+      local chosen = [for _ in range(1, rows) => math.random(0, groups - 1)]
+      local words = buffer.create(rows * 8)
+      for index, group in chosen do
+        buffer.writeu32(words, (index - 1) * 8, group)
+      end
+
+      local assignment = arena:tensor('u32', { rows * 2 })
+      assignment.buffer:write(assignment.offset, words)
+      local count = arena:tensor('u32', { 4 })
+      local kernel = tensor.kernels.means { rows = rows, columns = columns, groups = groups, counted = true }
+      local size = groups * (columns + 1)
+      local source = held(input)
+      for _, now in { 1, 31, 32, 33, 257, rows } do
+        -- The rows past the run's are of its groups, and of numbers that would show in their means.
+        local said = buffer.create(16)
+        buffer.writeu32(said, 0, now)
+        count.buffer:write(count.offset, said)
+        local output = held(table.create(size, 7))
+        engine:bind(kernel, { input = source, assignment = assignment, count = count, output = output }):run(1)
+        local expected = oracle.means(input[1:(now * columns)], columns, chosen[1:now], groups)
+        within(`means of {now} by {columns}`, read(output, size), expected, function(index)
+          return if index % (columns + 1) == 0 then 0 else (now + 2) * Unit * 2
+        end)
+      end
+    end
+  end)
+
   suite.it('finds the spectrum of each row, of every size a workgroup holds on any device', function()
     for _, size in { 2, 8, 256, 2048 } do
       local input = random(size * 2, 1)
