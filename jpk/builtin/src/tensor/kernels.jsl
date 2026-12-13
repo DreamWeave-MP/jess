@@ -3388,7 +3388,8 @@ end
 --- The frequency at the center of each row of `columns` magnitudes, a spectrum of samples taken
 --- `rate` times a second: the mean of the frequencies, each weighed by its magnitude, and 0 for a
 --- silent row. A workgroup takes a row. It brings magnitudes of a very large or small row nearer to 1
---- first, by a power of two, so that their sums are numbers a float holds and divides by.
+--- first, by 2^64, so that their sums are numbers a float holds and divides by: in the bits of each,
+--- since a compiler may take a factor of every term out of a sum, which would then overflow as it did.
 function kernels.centroid(spec: { columns: number, rate: number, subgroup: number? }): Kernel
   local columns, rate = spec.columns, spec.rate
   positive('centroid', { columns = columns })
@@ -3412,11 +3413,16 @@ function kernels.centroid(spec: { columns: number, rate: number, subgroup: numbe
       local most = shader.var(workgroup(largest.value, index, Wide, shader.max, spec.subgroup)).value
       local large = shader.greater(most, shader.float(2 ^ 64))
       local small = shader.less(most, shader.float(2 ^ -64))
-      local lifted = shader.select(small, shader.float(2 ^ 64), shader.float(1))
-      local unit = shader.var(shader.select(large, shader.float(2 ^ -64), lifted)).value
+      -- What is added to each number's exponent, wrapping, and the least that has one left after.
+      local lifted = shader.select(small, uint(64 * 2 ^ 23), uint(0))
+      local moved = shader.var(shader.select(large, uint(2 ^ 32 - 64 * 2 ^ 23), lifted)).value
+      local least = shader.var(shader.select(large, uint(65 * 2 ^ 23), uint(2 ^ 23))).value
       local weighed, whole = shader.var(shader.float(0)), shader.var(shader.float(0))
       strided(columns, index, function(place)
-        local part = shader.var(input[first + place] * unit).value
+        local bits = shader.var(floatBits(input[first + place])).value
+        local size = shader.bitAnd(bits, uint(0x7fffffff))
+        local shifted = shader.select(shader.less(size, least), uint(0), bits + moved)
+        local part = shader.var(float(shader.select(shader.less(size, uint(Infinity)), shifted, bits))).value
         weighed:set(weighed.value + shader.float(place) * part)
         whole:set(whole.value + part)
       end)
