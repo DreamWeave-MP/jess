@@ -1640,6 +1640,25 @@ local function exp(value: ShaderExpr): ShaderExpr
   return shader.select(isNaN(bits), value, result)
 end
 
+--- `value` times 1 / (1 + e^-`turn`), for a `turn` of its sign. Where that is negative it is
+--- `value`·h / (1/h + h), of h = e^(`turn` / 2): e^-`turn` overflows, and e^`turn` is 0, well before
+--- the answer is too small for a float. Nor is there an h·h for a compiler to take first.
+local function gated(value: ShaderExpr, turn: ShaderExpr): ShaderExpr
+  -- Never so small that 1/h is past what WGSL divides by.
+  local half = shader.var(shader.max(exp(shader.abs(turn) * -0.5), shader.float(2 ^ -100))).value
+  local result = shader.select(
+    shader.less(turn, shader.float(0)),
+    value * half / (shader.float(1) / half + half),
+    value / (half * half + 1)
+  )
+
+  -- The answer is too small for a float long before this, of any value that has such a turn: -0, as it
+  -- is toward -∞. A zero and a NaN are their own.
+  local bits = floatBits(value)
+  result = shader.select(shader.less(turn, shader.float(-300)), float(Sign), result)
+  return shader.select(shader.logicalOr(isZero(bits), isNaN(bits)), value, result)
+end
+
 --- The hyperbolic tangent of `value`, a NaN kept: ±1 past ±10, where the float rounds to ±1
 --- anyway and a device's own may overflow on the way.
 local function tanh(value: ShaderExpr): ShaderExpr
@@ -1658,14 +1677,7 @@ local Elementwise: { [string]: Elementwise } = {
     local negative = shader.less(bits - uint(Sign), uint(0x7f800001))
     return float(shader.select(negative, uint(0), bits))
   end,
-  silu = function(parts)
-    local value = parts[1]
-    -- -∞ times a sigmoid of 0 is -0, where the quotient would be ∞ over ∞.
-    local bits = floatBits(value)
-    local result = shader.select(shader.equal(bits, uint(Sign + Infinity)), float(Sign), value / (exp(-value) + 1))
-    -- A zero is its own, which some compilers would make +0.
-    return shader.select(isZero(bits), value, result)
-  end,
+  silu = function(parts) return gated(parts[1], parts[1]) end,
   sigmoid = function(parts)
     local value = parts[1]
     return shader.select(isNaN(floatBits(value)), value, 1 / (exp(-value) + 1))
@@ -1674,13 +1686,8 @@ local Elementwise: { [string]: Elementwise } = {
   gelu = function(parts)
     local value = parts[1]
     local cubed = value * value * value * 0.044715
-    local inner = shader.var((value + cubed) * math.sqrt(2 / math.pi)).value
-    local result = value * 0.5 * (tanh(inner) + 1)
-    -- Where tanh is -1, it is -0: so said, since a compiler may part the product and cancel its
-    -- halves to +0, and since toward -∞ the product would be a NaN. A zero is its own.
-    local bits = floatBits(value)
-    result = shader.select(shader.less(inner, shader.float(-10)), float(Sign), result)
-    return shader.select(isZero(bits), value, result)
+    -- 0.5x(1 + tanh t) is x / (1 + e^-2t), which keeps the digits 1 + tanh t loses as it nears 0.
+    return gated(value, shader.var((value + cubed) * (2 * math.sqrt(2 / math.pi))).value)
   end,
   abs = function(parts) return float(shader.bitAnd(floatBits(parts[1]), uint(0x7fffffff))) end,
   exp = function(parts) return exp(parts[1]) end,

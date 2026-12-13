@@ -564,6 +564,33 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('keeps the digits of silu and gelu where they near 0', function()
+    local given = exactly { -0.5, -2, -4, -5.5, -6, -7, -8, -9, -10, -20, -50, -80, -87, -88.75, -90 }
+    for _, name in { 'silu', 'gelu' } do
+      for _, columns in { #given, #given - 1 } do
+        local output = held(nil, columns)
+        local kernel = tensor.kernels.chain { columns = columns, inputs = 1, steps = { { name } } }
+        engine:bind(kernel, { input1 = held(given), output = output }):run(1)
+        for index, found in read(output, columns) do
+          local value = given[index]
+          local expected = oracle.chain({ { name } }, { value })
+          -- What WGSL promises of the exponential, of the half of this that it is taken of, twice over,
+          -- and of as many roundings of what it is taken of. A float too small to have all its digits
+          -- may be 0.
+          local turn = if name == 'silu' then value else 1.6 * (value + 0.044715 * value ^ 3)
+          local allowed = math.abs(expected) * Unit * (16 + 8 * math.abs(turn))
+          if math.abs(expected) < 2 ^ -126 then
+            allowed = 2 ^ -126
+          end
+
+          if not (math.abs(found - expected) <= allowed) then
+            error(`{name} of {value} is {found}, not {expected}`)
+          end
+        end
+      end
+    end
+  end)
+
   suite.it('finds the spectrum of each row, of every size a workgroup holds on any device', function()
     for _, size in { 2, 8, 256, 2048 } do
       local input = random(size * 2, 1)
@@ -919,7 +946,7 @@ suite.describe('@jess/tensor on a GPU', function()
       end
     end)
 
-    -- Halves beside the floats are what `halves` makes of them, a NaN of what is past 65504, and
+    -- Halves beside the floats are what `halves` makes of them, a NaN of what is 65520 and up, and
     -- halves alone the same.
     if columns % 4 == 0 then
       suite.it(`writes halves of {columns} beside its floats, or alone`, function()

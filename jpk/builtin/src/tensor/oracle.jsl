@@ -168,6 +168,11 @@ local function single(value: number): number
   return buffer.readf32(bytes, 0)
 end
 
+--- `value` times the sigmoid of `turn`, which is of its sign: -0 toward -∞, not ∞ over ∞.
+local function gated(value: number, turn: number): number
+  return if value == -math.huge then -0.0 else value / (1 + math.exp(-turn))
+end
+
 --- One element of a chain of `steps`, over the elements of its inputs. The activations' formulas,
 --- and IEEE 754 at every zero, infinity and NaN. Each step's result is rounded to a float, as the
 --- program holds it: exp then log of 100 is ∞, as it is on the GPU, and not 100.
@@ -188,16 +193,15 @@ function oracle.chain(steps: { { number | string } }, values: { number }): numbe
       -- Both zeros give +0.
       result = if result <= 0 then 0 else result
     elseif name == 'silu' then
-      result = if result == -math.huge then -0.0 else result / (1 + math.exp(-result))
+      result = gated(result, result)
     elseif name == 'sigmoid' then
       result = 1 / (1 + math.exp(-result))
     elseif name == 'tanh' then
       result = math.tanh(result)
     elseif name == 'gelu' then
-      -- The tanh form, 0.5x(1 + tanh(√(2/π)(x + 0.044715x³))): -0 where the tanh's argument is
-      -- below -10, as the GPU's, whose tanh is -1 there, and so toward -∞.
-      local inner = math.sqrt(2 / math.pi) * (result + 0.044715 * result ^ 3)
-      result = if inner < -10 then -0.0 else result * 0.5 * (1 + math.tanh(inner))
+      -- The tanh form, 0.5x(1 + tanh t) of t = √(2/π)(x + 0.044715x³), which is x times the
+      -- sigmoid of 2t.
+      result = gated(result, 2 * math.sqrt(2 / math.pi) * (result + 0.044715 * result ^ 3))
     elseif name == 'div' then
       result /= other
     elseif name == 'min' or name == 'max' then
