@@ -87,10 +87,8 @@ impl Gpu {
     where
         W: Into<wgpu::SurfaceTarget<'static>> + Clone + Send + 'static,
     {
-        // OpenGL makes its context current for a surface and what it offers.
-        let _entered = super::gate::enter();
         let raw = self.raw_surface(window.clone().into())?;
-        let capabilities = raw.get_capabilities(&self.adapter);
+        let capabilities = guarded(&self.device, || raw.get_capabilities(&self.adapter))?;
         if capabilities.formats.is_empty() {
             return Err(GpuError::Device("the adapter can't present to this window".to_owned()));
         }
@@ -124,7 +122,7 @@ impl Gpu {
         };
         self.checked(|| raw.configure(&self.device, &config))?;
         Ok(Surface {
-            raw: Some(Contained::new(raw)),
+            raw: Some(raw),
             config,
             format: chosen,
             modes: capabilities.present_modes,
@@ -132,9 +130,9 @@ impl Gpu {
         })
     }
 
-    fn raw_surface(&self, window: wgpu::SurfaceTarget<'static>) -> Result<wgpu::Surface<'static>, GpuError> {
-        self.instance
-            .create_surface(window)
+    fn raw_surface(&self, window: wgpu::SurfaceTarget<'static>) -> Result<Contained<wgpu::Surface<'static>>, GpuError> {
+        guarded(&self.device, || self.instance.create_surface(window))?
+            .map(Contained::new)
             .map_err(|problem| GpuError::Device(format!("no surface on the window: {problem}")))
     }
 
@@ -263,7 +261,7 @@ impl Surface {
             |problem: GpuError| GpuError::Device(format!("the window's surface was lost and isn't back yet: {problem}"));
         let raw = gpu.raw_surface((self.window)()).map_err(lost)?;
         gpu.checked(|| raw.configure(&gpu.device, &self.config)).map_err(lost)?;
-        self.raw = Some(Contained::new(raw));
+        self.raw = Some(raw);
         Ok(())
     }
 }

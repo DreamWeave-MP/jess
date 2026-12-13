@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::buffer::check_range;
-use super::contained::Contained;
+use super::contained::{Contained, contain};
 use super::live::{Kind, Live, Token};
 use super::{Buffer, Gpu, GpuError, checked_on, guarded, polled};
 
@@ -171,7 +171,7 @@ impl Drop for Loader {
         self.stopping.store(true, Ordering::Release);
         self.jobs = None;
         if let Some(thread) = self.thread.take() {
-            // It reports through its loads; a panic has nobody else to tell.
+            // It reports through its loads, and contains what panics in it.
             drop(thread.join());
         }
     }
@@ -291,9 +291,7 @@ impl Worker {
     /// inside it, after a panic too.
     fn run(mut self, waiting: &Receiver<Job>) {
         let mut job = None;
-        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.serve(waiting, &mut job);
-        })));
+        drop(contain(|| self.serve(waiting, &mut job)));
         let _inside = inside_driver();
         drop(job);
         // Each waiting load may hold the last of its buffer too.
