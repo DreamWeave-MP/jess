@@ -386,7 +386,7 @@ impl Worker {
                 None => {}
             }
             let inside = inside_driver();
-            polled(&self.device, wgpu::PollType::Poll)?;
+            polled(&self.device)?;
             drop(inside);
             std::thread::sleep(REST);
         }

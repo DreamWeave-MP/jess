@@ -676,10 +676,13 @@ fn compile_thread() -> Result<mpsc::Sender<Job>, GpuError> {
     Ok(sender)
 }
 
-/// Polls `device` inside [`guarded`].
-fn polled(device: &wgpu::Device, how: wgpu::PollType) -> Result<(), GpuError> {
-    guarded(device, || device.poll(how))?
-        .map(drop)
+/// Asks `device` what the GPU has finished, and runs what waited for it: whether that is everything.
+///
+/// Nothing here ever asks wgpu to wait. It waits holding a lock, for all that was ever submitted,
+/// and whoever submits or frees anything meanwhile waits with it.
+fn polled(device: &wgpu::Device) -> Result<bool, GpuError> {
+    guarded(device, || device.poll(wgpu::PollType::Poll))?
+        .map(|status| status.is_queue_empty())
         .map_err(|error| GpuError::Backend(error.to_string()))
 }
 

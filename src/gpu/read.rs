@@ -2,7 +2,7 @@
 //! a frame never waits on the GPU to finish what it is drawing to learn what it drew.
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::contained::Contained;
 use super::plan::Live;
@@ -11,9 +11,19 @@ use super::{Buffer, Gpu, GpuError, Plan, Texture, guarded, polled};
 /// What a mapping callback reports, once the GPU has copied the bytes and the buffer is mapped.
 type Mapped = Arc<(Mutex<Option<Result<(), wgpu::BufferAsyncError>>>, Condvar)>;
 
-/// How long a wait gives a callback that another thread's poll took to run. Only one that never
-/// does takes it all.
+/// How long a wait gives a callback that another thread's poll took to run, once the GPU has nothing
+/// left to do. Only one that never does takes it all.
 const TAKEN: Duration = Duration::from_secs(30);
+
+/// The least and the most a wait rests between looking at what the GPU has finished.
+const SHORTEST: Duration = Duration::from_micros(50);
+const LONGEST: Duration = Duration::from_micros(500);
+
+/// How long a wait that has gone on for `waited` rests before it looks again: a sixteenth of that, so
+/// a short read comes back soon and a long one costs the CPU little.
+fn rest(waited: Duration) -> Duration {
+    (waited / 16).clamp(SHORTEST, LONGEST)
+}
 
 /// Bytes on their way back from the GPU: a buffer's range, or a level of a layer of a texture,
 /// as the copy saw it when it was submitted.
@@ -23,7 +33,8 @@ const TAKEN: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 pub struct PendingRead {
     device: Contained<wgpu::Device>,
-    staging: Contained<wgpu::Buffer>,
+    /// What the GPU copies into, until its bytes are here.
+    staging: Option<Contained<wgpu::Buffer>>,
     mapped: Mapped,
     /// A texture's rows: their bytes, and how far apart the copy laid them.
     rows: Option<(usize, usize)>,
@@ -41,13 +52,14 @@ impl PendingRead {
     pub fn poll(&mut self) -> Result<Option<&[u8]>, GpuError> {
         if self.bytes.is_none() {
             self.failed.clone().map_or(Ok(()), Err)?;
-            polled(&self.device, wgpu::PollType::Poll)?;
+            polled(&self.device)?;
             self.take()?;
         }
         Ok(self.bytes.as_deref())
     }
 
-    /// The bytes, waiting for the GPU to finish everything submitted so far if it hasn't.
+    /// The bytes, waiting for the GPU to copy them if it hasn't. Other threads draw and submit
+    /// meanwhile, and what they submit is not waited for.
     ///
     /// # Errors
     ///
@@ -55,14 +67,7 @@ impl PendingRead {
     pub fn wait(&mut self) -> Result<&[u8], GpuError> {
         if self.bytes.is_none() {
             self.failed.clone().map_or(Ok(()), Err)?;
-            polled(&self.device, wgpu::PollType::wait_indefinitely())?;
-            // The GPU has finished, and the loading thread's poll may be what hears of it.
-            let (mapped, reported) = &*self.mapped;
-            drop(
-                reported.wait_timeout_while(mapped.lock().unwrap_or_else(PoisonError::into_inner), TAKEN, |mapped| {
-                    mapped.is_none()
-                }),
-            );
+            self.reported()?;
             self.take()?;
         }
         self.bytes
@@ -88,20 +93,55 @@ impl PendingRead {
         self.bytes.is_some()
     }
 
-    /// The bytes out of the mapped staging buffer, if the mapping finished.
-    fn take(&mut self) -> Result<(), GpuError> {
-        let taken = self.copied();
-        self.failed = taken.as_ref().err().cloned();
-        taken
+    /// Waits until the mapping finished, whichever thread's poll hears of it.
+    fn reported(&self) -> Result<(), GpuError> {
+        let began = Instant::now();
+        let mut finished: Option<Instant> = None;
+        let (mapped, reported) = &*self.mapped;
+        loop {
+            let all = polled(&self.device)?;
+            let held = mapped.lock().unwrap_or_else(PoisonError::into_inner);
+            let (held, _) = reported
+                .wait_timeout_while(held, rest(began.elapsed()), |mapped| mapped.is_none())
+                .unwrap_or_else(PoisonError::into_inner);
+            if held.is_some() {
+                return Ok(());
+            }
+            drop(held);
+            if all && finished.get_or_insert_with(Instant::now).elapsed() > TAKEN {
+                return Ok(());
+            }
+        }
     }
 
-    fn copied(&mut self) -> Result<(), GpuError> {
+    /// The bytes out of the mapped staging buffer, if the mapping finished. However that went, the
+    /// staging buffer is done with: a read kept for its bytes holds them once.
+    fn take(&mut self) -> Result<(), GpuError> {
         let finished = self.mapped.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Some(finished) = finished else {
             return Ok(());
         };
-        finished.map_err(|error| GpuError::Backend(error.to_string()))?;
-        let mapped = guarded(&self.device, || self.staging.slice(..).get_mapped_range())?
+        let Some(staging) = self.staging.take() else {
+            return Ok(());
+        };
+        let copied = finished
+            .map_err(|error| GpuError::Backend(error.to_string()))
+            .and_then(|()| self.copied(&staging));
+        match copied {
+            Ok(bytes) => {
+                self.bytes = Some(bytes);
+                Ok(())
+            }
+            Err(problem) => {
+                self.failed = Some(problem.clone());
+                Err(problem)
+            }
+        }
+    }
+
+    /// The bytes of `staging`, which is mapped, and then isn't.
+    fn copied(&self, staging: &wgpu::Buffer) -> Result<Vec<u8>, GpuError> {
+        let mapped = guarded(&self.device, || staging.slice(..).get_mapped_range())?
             .map_err(|error| GpuError::Backend(error.to_string()))?;
         // A row at a time, or all at once where rows aren't padded: copied byte by byte, a frame's
         // worth of pixels took longer to come back than to draw.
@@ -117,10 +157,9 @@ impl PendingRead {
         };
         guarded(&self.device, || {
             drop(mapped);
-            self.staging.unmap();
+            staging.unmap();
         })?;
-        self.bytes = Some(bytes);
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -157,7 +196,7 @@ impl Gpu {
         })?;
         Ok(PendingRead {
             device: Contained::new((*self.device).clone()),
-            staging: Contained::new(staging),
+            staging: Some(Contained::new(staging)),
             mapped,
             rows,
             bytes: None,
@@ -222,5 +261,97 @@ impl Gpu {
     /// As [`Gpu::read_kept_later`].
     pub fn read_kept(&self, plan: &Plan, name: &str, level: u32, layer: u32) -> Result<Vec<u8>, GpuError> {
         self.read_kept_later(plan, name, level, layer)?.into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::BufferUsage;
+
+    /// The machine's GPU and a buffer of it that holds `bytes`, if it has one.
+    fn holding(test: &str, bytes: &[u8]) -> Option<(Gpu, Buffer)> {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("SKIPPED {test}: no wgpu adapter on this machine");
+            return None;
+        };
+        let buffer = gpu.buffer(bytes.len() as u64, BufferUsage::STORAGE).unwrap();
+        gpu.write_buffer(&buffer, 0, bytes).unwrap();
+        Some((gpu, buffer))
+    }
+
+    #[test]
+    fn a_read_keeps_its_bytes_and_not_what_the_gpu_copied_them_into() {
+        let Some((gpu, buffer)) = holding("a_read_keeps_its_bytes", &[7; 16]) else {
+            return;
+        };
+        let mut waited = gpu.read_buffer_later(&buffer, 0, 16).unwrap();
+        assert!(waited.staging.is_some());
+        for _ in 0..3 {
+            assert_eq!(waited.wait().unwrap(), [7; 16]);
+            assert_eq!(waited.poll().unwrap(), Some(&[7; 16][..]));
+            assert!(waited.staging.is_none());
+        }
+        assert_eq!(waited.into_bytes().unwrap(), [7; 16]);
+
+        let mut failed = gpu.read_buffer_later(&buffer, 0, 16).unwrap();
+        failed.wait().unwrap();
+        failed.bytes = None;
+        failed.staging = Some(Contained::new((*buffer.raw).clone()));
+        *failed.mapped.0.lock().unwrap() = Some(Err(wgpu::BufferAsyncError));
+        let problem = failed.wait().unwrap_err();
+        assert!(failed.staging.is_none(), "a failed one is done with it too");
+        assert_eq!(failed.poll().unwrap_err(), problem);
+        assert_eq!(failed.wait().unwrap_err(), problem);
+    }
+
+    #[test]
+    fn the_device_is_anyones_while_a_read_waits() {
+        let Some((gpu, buffer)) = holding("the_device_is_anyones", &[7; 16]) else {
+            return;
+        };
+        let mut read = gpu.read_buffer_later(&buffer, 0, 16).unwrap();
+        while read.mapped.0.lock().unwrap().is_none() {
+            polled(&gpu.device).unwrap();
+        }
+        // Mapped, and not told so until this thread has used the device.
+        let told: Mapped = Arc::default();
+        let finished = std::mem::replace(&mut read.mapped, Arc::clone(&told));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(move || read.into_bytes());
+            for round in 0..20_u8 {
+                gpu.write_buffer(&buffer, 0, &[round; 16]).unwrap();
+                assert_eq!(gpu.read_buffer(&buffer, 0, 16).unwrap(), [round; 16]);
+            }
+            *told.0.lock().unwrap() = finished.0.lock().unwrap().take();
+            told.1.notify_all();
+            assert_eq!(waiting.join().unwrap().unwrap(), [7; 16]);
+        });
+    }
+
+    #[test]
+    fn a_read_outlives_its_device() {
+        let Some((gpu, buffer)) = holding("a_read_outlives", &[7; 16]) else {
+            return;
+        };
+        let read = gpu.read_buffer_later(&buffer, 0, 16).unwrap();
+        drop(buffer);
+        drop(gpu);
+        assert_eq!(read.into_bytes().unwrap(), [7; 16]);
+
+        let Some((gpu, buffer)) = holding("a_read_outlives", &[7; 16]) else {
+            return;
+        };
+        let read = gpu.read_buffer_later(&buffer, 0, 16).unwrap();
+        gpu.device.destroy();
+        // The copy may have finished first. Either way it ends.
+        drop(read.into_bytes());
+    }
+
+    #[test]
+    fn a_wait_rests_longer_the_longer_it_has_gone_on() {
+        assert_eq!(rest(Duration::ZERO), SHORTEST);
+        assert_eq!(rest(Duration::from_micros(1600)), Duration::from_micros(100));
+        assert_eq!(rest(Duration::from_secs(1)), LONGEST);
     }
 }
