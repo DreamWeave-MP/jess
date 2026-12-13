@@ -163,7 +163,8 @@ pub struct GpuInfo {
     /// The preference it answers to: asking for a device of this power again gets this one, and
     /// asking for the other is refused. Where it was asked for one, that one. `None` only for a
     /// device [`Gpu::for_windows`] moved to the GPU an X server renders on that neither
-    /// preference chooses here, since wgpu's preferences only sort adapters.
+    /// preference chooses here, since wgpu's preferences only sort adapters, and for one on
+    /// another adapter because the low-power one opened no device.
     pub power: Option<Power>,
     /// Whether [`Gpu::for_windows`] moved it off the adapter [`Gpu::headless`] would have opened,
     /// onto the GPU the X server renders on.
@@ -366,23 +367,26 @@ impl fmt::Debug for Gpu {
 
 impl Gpu {
     /// Opens a device on whatever adapter the machine has: a hardware one if there is one, else
-    /// a software one, and of several hardware ones the one that draws the least power. Nothing
-    /// is drawn to a window; everything is offscreen.
+    /// a software one, and of several hardware ones the one that draws the least power. Where that
+    /// one opens no device, it is the next that does: the other hardware, then software, then
+    /// OpenGL. Nothing is drawn to a window; everything is offscreen.
     ///
     /// # Errors
     ///
-    /// No adapter at all, or one that opens no device.
+    /// No adapter at all, or none that opens a device.
     pub fn headless() -> Result<Gpu, GpuError> {
-        Gpu::open(false, Power::Low, false, None)
+        Gpu::open(false, None, false, None)
     }
 
-    /// As [`Gpu::headless`], on the adapter `power` prefers.
+    /// As [`Gpu::headless`], on the adapter `power` prefers. One asked for by its power is that one
+    /// or an error: where it opens no device, no other is tried, as [`Gpu::headless`] tries the rest.
+    /// `None` asks for nothing.
     ///
     /// # Errors
     ///
-    /// As [`Gpu::headless`].
-    pub fn headless_with(power: Power) -> Result<Gpu, GpuError> {
-        Gpu::open(false, power, false, None)
+    /// No adapter at all, or the preferred one opens no device.
+    pub fn headless_with(power: impl Into<Option<Power>>) -> Result<Gpu, GpuError> {
+        Gpu::open(false, power.into(), false, None)
     }
 
     /// As [`Gpu::headless_with`], with matrix multiplication where the adapter has it. wgpu calls
@@ -390,9 +394,9 @@ impl Gpu {
     ///
     /// # Errors
     ///
-    /// As [`Gpu::headless`].
-    pub fn headless_with_matrices(power: Power) -> Result<Gpu, GpuError> {
-        Gpu::open(false, power, true, None)
+    /// As [`Gpu::headless_with`].
+    pub fn headless_with_matrices(power: impl Into<Option<Power>>) -> Result<Gpu, GpuError> {
+        Gpu::open(false, power.into(), true, None)
     }
 
     /// As [`Gpu::headless`], on the same adapter, with everything a device may lack left off: it
@@ -405,7 +409,7 @@ impl Gpu {
     /// As [`Gpu::headless`].
     #[doc(hidden)]
     pub fn headless_plain() -> Result<Gpu, GpuError> {
-        Gpu::open(true, Power::Low, false, None)
+        Gpu::open(true, None, false, None)
     }
 
     /// As [`Gpu::headless`], for a device that will present to windows: where they would open on
@@ -426,7 +430,7 @@ impl Gpu {
     pub fn for_windows() -> Result<Gpu, GpuError> {
         // Asked before OPENING is taken, so an X server that is slow to answer stalls no one else.
         let display = display::x11_render_device();
-        Gpu::open(false, Power::Low, false, display.as_ref())
+        Gpu::open(false, None, false, display.as_ref())
     }
 
     /// As [`Gpu::for_windows`], with matrix multiplication where the adapter has it, as
@@ -437,35 +441,43 @@ impl Gpu {
     /// As [`Gpu::headless`].
     pub fn for_windows_with_matrices() -> Result<Gpu, GpuError> {
         let display = display::x11_render_device();
-        Gpu::open(false, Power::Low, true, display.as_ref())
+        Gpu::open(false, None, true, display.as_ref())
     }
 
-    /// A device on whatever adapter the machine has that `power` prefers, with what it offers of
-    /// what jess uses, or none of it for a `plain` one, moved to the hardware adapter at `display`
-    /// if it opens there. `display` is given only with low power. `matrices` asks for matrix
-    /// multiplication where the adapter it opens on has it.
+    /// A device on whatever adapter the machine has that `asked` prefers, with what it offers of
+    /// what jess uses, or none of it for a `plain` one. Where no power is asked for it is the
+    /// low-power one, moved to the hardware adapter at `display` if it opens there, or any other that
+    /// opens a device where that one doesn't. `display` is given only then. `matrices` asks for
+    /// matrix multiplication where the adapter it opens on has it.
     #[allow(clippy::too_many_lines)] // One device, opened in order.
-    fn open(plain: bool, power: Power, matrices: bool, display: Option<&select::PciAddress>) -> Result<Gpu, GpuError> {
+    fn open(
+        plain: bool,
+        asked: Option<Power>,
+        matrices: bool,
+        display: Option<&select::PciAddress>,
+    ) -> Result<Gpu, GpuError> {
+        let power = asked.unwrap_or_default();
         let wanted = if plain {
             wgpu::Features::empty()
         } else {
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::INDIRECT_FIRST_INSTANCE | wgpu::Features::SUBGROUP
         };
         let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
-        let (instance, adapter, hardware) = find(power)?.ok_or(GpuError::NoAdapter)?;
+        let mut candidates = candidates(power);
+        let found = candidates.next().ok_or(GpuError::NoAdapter)?;
         // Only a primary backend's hardware adapter has an address; OpenGL's and a software one don't.
         let (preferred, reported) = match display {
-            Some(display) if hardware => opening(|| at_display(instance, &adapter, display)).unwrap_or_default(),
+            Some(display) if found.hardware => opening(|| at_display(&found, display)).unwrap_or_default(),
             _ => (None, None),
         };
-        let chosen = select::open_preferred(adapter, preferred, |adapter| {
-            opening(|| open_device(adapter, wanted, plain, matrices))?
-        })?;
+        let others = candidates.take(if asked.is_none() { usize::MAX } else { 0 });
         let select::Chosen {
-            adapter,
+            adapter: Found { instance, adapter, .. },
             device: opened,
-            moved,
-        } = chosen;
+            place,
+        } = select::open_preferred(found, preferred, others, |found| {
+            opening(|| open_device(&found.adapter, wanted, plain, matrices))?
+        })?;
         let OpenedDevice {
             device,
             queue,
@@ -487,8 +499,12 @@ impl Gpu {
             name: adapter_info.name,
             backend: backend_name(adapter_info.backend),
             kind: device_kind(adapter_info.device_type),
-            power: if moved { reported } else { Some(power) },
-            display: moved,
+            power: match place {
+                select::Place::Preferred => reported,
+                select::Place::Original => Some(power),
+                select::Place::Other => None,
+            },
+            display: place == select::Place::Preferred,
             max_texture_size: limits.max_texture_dimension_2d,
             max_texture_layers: limits.max_texture_array_layers,
             max_buffer_size: limits.max_buffer_size,
@@ -756,31 +772,71 @@ fn open_device(
     })
 }
 
-/// An adapter, the instance it was found through, and whether it is hardware a primary backend reaches.
-type Found = (&'static wgpu::Instance, Contained<wgpu::Adapter>, bool);
+/// An adapter a device may open on.
+struct Found {
+    instance: &'static wgpu::Instance,
+    adapter: Contained<wgpu::Adapter>,
+    key: select::AdapterKey,
+    /// Whether it is hardware a primary backend reaches.
+    hardware: bool,
+}
 
-/// The adapter `power` prefers, and its instance: a primary backend's hardware one where there is
-/// one (`true`), else a software or OpenGL one.
-fn find(power: Power) -> Result<Option<Found>, GpuError> {
-    for (held, backends) in instances(wgpu::Backends::from_env()) {
-        let instance = instance(held, backends)?;
-        for force_fallback_adapter in [false, true] {
-            let options = wgpu::RequestAdapterOptions {
-                power_preference: match power {
-                    Power::Low => wgpu::PowerPreference::LowPower,
-                    Power::High => wgpu::PowerPreference::HighPerformance,
-                },
-                force_fallback_adapter,
-                compatible_surface: None,
-                ..Default::default()
-            };
-            if let Ok(adapter) = opening(|| block_on(instance.request_adapter(&options)))? {
-                let hardware = adapter.get_info().backend != wgpu::Backend::Gl && !force_fallback_adapter;
-                return Ok(Some((instance, Contained::new(adapter), hardware)));
-            }
+impl Found {
+    fn new(instance: &'static wgpu::Instance, adapter: wgpu::Adapter) -> Found {
+        let info = adapter.get_info();
+        Found {
+            instance,
+            adapter: Contained::new(adapter),
+            key: key(&info),
+            hardware: info.backend != wgpu::Backend::Gl && info.device_type != wgpu::DeviceType::Cpu,
         }
     }
-    Ok(None)
+}
+
+/// Every adapter once, the one `power` prefers first: of each instance in turn, the one wgpu chooses,
+/// and the rest, software last. Each is looked for only when it is asked for.
+fn candidates(power: Power) -> impl Iterator<Item = Found> {
+    let chosen = move |instance: &'static wgpu::Instance| {
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: match power {
+                Power::Low => wgpu::PowerPreference::LowPower,
+                Power::High => wgpu::PowerPreference::HighPerformance,
+            },
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        };
+        opening(|| {
+            let adapter = block_on(instance.request_adapter(&options)).ok()?;
+            Some(Found::new(instance, adapter))
+        })
+        .ok()
+        .flatten()
+    };
+    let rest = move |instance: &'static wgpu::Instance| {
+        opening(|| {
+            let mut adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+            adapters.sort_by_key(|adapter| select::rank(power, device_kind(adapter.get_info().device_type)));
+            let found = adapters.into_iter().map(|adapter| Found::new(instance, adapter));
+            found.collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+    };
+    let mut seen = Vec::new();
+    instances(wgpu::Backends::from_env())
+        .into_iter()
+        .filter_map(|(held, backends)| instance(held, backends).ok())
+        .flat_map(move |instance| {
+            let chosen = std::iter::once_with(move || chosen(instance)).flatten();
+            chosen.chain(std::iter::once_with(move || rest(instance)).flatten())
+        })
+        .filter(move |found| {
+            let new = !seen.contains(&found.key);
+            if new {
+                seen.push(found.key.clone());
+            }
+            new
+        })
 }
 
 /// What tells `info`'s adapter from another.
@@ -798,17 +854,13 @@ fn key(info: &wgpu::AdapterInfo) -> select::AdapterKey {
     )
 }
 
-/// The adapter of `instance`'s at `display`, where it isn't `low`, the low-power one, and the
-/// preference that chooses it here, if either does.
-fn at_display(
-    instance: &wgpu::Instance,
-    low: &wgpu::Adapter,
-    display: &select::PciAddress,
-) -> (Option<Contained<wgpu::Adapter>>, Option<Power>) {
-    let low = key(&low.get_info());
+/// The adapter at `display`, where it isn't `low`, the low-power one, and the preference that
+/// chooses it here, if either does.
+fn at_display(low: &Found, display: &select::PciAddress) -> (Option<Found>, Option<Power>) {
+    let instance = low.instance;
     let mut adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     let keys: Vec<_> = adapters.iter().map(|adapter| key(&adapter.get_info())).collect();
-    let Some(index) = select::display_candidate(display, &low, &keys) else {
+    let Some(index) = select::display_candidate(display, &low.key, &keys) else {
         return (None, None);
     };
     let options = wgpu::RequestAdapterOptions {
@@ -820,8 +872,8 @@ fn at_display(
     let high = block_on(instance.request_adapter(&options))
         .ok()
         .map(|high| key(&high.get_info()));
-    let reported = select::reported(&keys[index], &low, high.as_ref());
-    (Some(Contained::new(adapters.swap_remove(index))), reported)
+    let reported = select::reported(&keys[index], &low.key, high.as_ref());
+    (Some(Found::new(instance, adapters.swap_remove(index))), reported)
 }
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -885,6 +937,22 @@ mod tests {
         let buffer = gpu.buffer(16, BufferUsage::STORAGE);
         let read = buffer.and_then(|buffer| gpu.read_buffer(&buffer, 0, 16));
         assert!(read.is_err(), "the device is lost");
+    }
+
+    #[test]
+    fn every_adapter_is_a_candidate_once_and_the_one_a_device_opens_on_the_first() {
+        let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        for power in [Power::Low, Power::High] {
+            let found: Vec<Found> = candidates(power).collect();
+            let Some(first) = found.first() else {
+                eprintln!("SKIPPED every_adapter_is_a_candidate: no wgpu adapter on this machine");
+                return;
+            };
+            assert_eq!(candidates(power).next().map(|found| found.key), Some(first.key.clone()));
+            for (index, one) in found.iter().enumerate() {
+                assert!(found[..index].iter().all(|other| other.key != one.key), "{:?}", one.key);
+            }
+        }
     }
 
     #[test]
