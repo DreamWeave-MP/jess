@@ -486,8 +486,8 @@ suite.describe('matrices', function()
     end
   end)
 
-  -- A block added three times over into sums kept as halves, which round past 2048 and overflow past
-  -- 65504, written to shared halves and read back from them.
+  -- A block added three times over into sums kept as halves, which round past 2048 and overflow from
+  -- 65520, written to shared halves and read back from them.
   suite.it('keep their sums as halves', function()
     local made = shader.compute {
       workgroupSize = { 32 },
@@ -758,7 +758,17 @@ suite.describe('matrices', function()
   end)
 
   suite.it('give no number for what halves don\'t hold', function()
-    for _, case in { { 65504, true }, { 65519, true }, { 65536, false }, { -70000, false }, { math.huge, false } } do
+    -- 65520 is halfway from the largest half to the next there would be, and the first that rounds past it.
+    local before = 65520 - 2 ^ -8
+    for _, case in {
+      { 65504, true },
+      { before, true },
+      { -before, true },
+      { 65520, false },
+      { -65520, false },
+      { -70000, false },
+      { math.huge, false },
+    } do
       local largest, fits = case[1] :: number, case[2] :: boolean
       for column = 0, 3 do
         local model = graphOf(64, 1, embeddings(largest, column))

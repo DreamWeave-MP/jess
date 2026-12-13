@@ -257,12 +257,12 @@ local function blocks(
   end
 end
 
--- What rounds to the largest half is under this, and the bits of a half that is no number.
--- And of a float.
+-- The largest half is 65504, and what is under this rounds to it: from here on a number rounds past
+-- every half. Then the bits of a half that is no number, and of a float.
 local LargestHalf, HalfNaN, FloatNaN = 65520, 0x7e00, 0x7fc00000
 
 --- Writes the four numbers of `value` as halves to the two words from `place` times two of `output`:
---- each past 65504 as a NaN, as `halves` has it.
+--- each of size 65520 and up as a NaN, as `halves` has it.
 local function writeHalves(output: ShaderExpr, place: ShaderExpr, value: ShaderExpr)
   local function pack(pair: ShaderExpr): ShaderExpr
     local low = shader.less(shader.abs(pair.x), LargestHalf)
@@ -328,9 +328,9 @@ local function writing(spec: { halves: boolean?, floats: boolean? }): string
   return if not spec.halves then '' elseif spec.floats == false then ' halves only' else ' halves'
 end
 
---- Activations as halves, two to a word, for `multiplyHalves`. One that is past 65504 doesn't fit, and
---- WGSL says nothing of what it would become: it is written as a NaN, which what it is multiplied by
---- becomes too, so that an answer it spoils is not mistaken for one.
+--- Activations as halves, two to a word, for `multiplyHalves`. One of size 65520 and up rounds past
+--- the largest half, 65504, and WGSL says nothing of what it would become: it is written as a NaN,
+--- which what it is multiplied by becomes too, so that an answer it spoils is not mistaken for one.
 function kernels.halves(spec: { columns: number }): Kernel
   local columns = spec.columns
   positive('halves', { columns = columns })
@@ -498,7 +498,7 @@ type HalvesMatrix = {
 --- the rows past a shorter run's last hold nothing. With `split` above 1, a workgroup of that many
 --- subgroups of 32 takes as many times the rows, each subgroup a share of its positions: only on a
 --- device whose subgroups are always 32 wide. With `halfSums`, the sums are halves, which are rounder
---- and an infinity past 65504, and a workgroup holds up to `widest` positions, 128 by default.
+--- and from 65520 are an infinity, and a workgroup holds up to `widest` positions, 128 by default.
 --- `joined` adds up to two more whole matrices of the same input, each a workgroup's rows apart:
 --- the second binds `weights2` and `output2`, its first word at `at.z`, and the third `weights3` and
 --- `output3` at `at.w`.
@@ -687,7 +687,7 @@ function kernels.multiplyHalves(spec: HalvesSpec): Kernel
         -- Sums kept as halves go to the output through the memory the weights were unpacked in: the
         -- identity first, then a few matrices at a time in each subgroup's share of the rest, each
         -- multiplied by the identity into floats that are written as a matrix of floats is. A sum past
-        -- 65504 is an infinity, which the identity's zeros make NaNs of its column.
+        -- every half is an infinity, which the identity's zeros make NaNs of its column.
         if spec.halfSums then
           local square = Side * Side
           local share = (tall * Stride - square) // split // square * square
@@ -2433,7 +2433,7 @@ end
 --- takes the heads that share a head of keys and values, a subgroup each, at sixteen positions. It
 --- goes over the rows they see twice, the first time for each position's largest score, so that
 --- the second adds every row's share of the values into the same sums. Queries, keys, and values
---- are multiplied as halves, which a number past 65504 makes a NaN of.
+--- are multiplied as halves, which a number of size 65520 and up makes a NaN of.
 function kernels.flashHalves(spec: Attention): Kernel
   local heads, sharing, dimensions, capacity = spec.heads, spec.sharing, spec.dimensions, spec.capacity
   positive('flashHalves', { heads = heads, ['key heads'] = heads / sharing, capacity = capacity })

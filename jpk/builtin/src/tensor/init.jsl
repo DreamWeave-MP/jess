@@ -423,7 +423,9 @@ reads and what it writes come from different arenas.
 
 {{ api_symbol(value="@jess/tensor.Engine") }}
 
-`bind` makes the kernel's pipeline the first time any kernel of its `key` is bound. `kernel.build()`
+`bind` makes the kernel's pipeline the first time any kernel of its `key` is bound. The engine then has
+it for as long as a binding or a model runs it, and keeps the last 64 it made whoever does, so what a
+script no longer uses doesn't stay for the life of the device. `kernel.build()`
 is the program itself, for a pipeline of your own.
 
 An engine on a device whose `subgroups` is true runs `tensor.kernels.subgroups` once as it is made,
@@ -478,10 +480,10 @@ has four whole numbers a run can change without a pipeline or a bind group being
   With `added` true, it adds the number at each result's place in the buffer `added` to it: a
   residual sum without a pass of its own.
 - `multiplyHalves` is `multiply` on a device whose `matrices` is true, and `halves` makes the input it
-  reads. Both sides are rounded to halves, which hold 11 bits and nothing past 65504, so it is faster
-  and less exact. It takes what `tensor.kernels.multipliesHalves` says it does: `q4_K` and `q6_K`
-  rows in whole 32s, and positions in whole sixteens. What an activation past 65504 is multiplied into becomes
-  a NaN, as does all a row gives that has a weight past it, and stays one through every step after it. A graph with room for at least 64 positions uses it on such a device for any run of
+  reads. Both sides are rounded to halves, so it is faster and less exact:
+  [how close it is](#how-close-a-result-is) says by how much. It takes what `tensor.kernels.multipliesHalves` says it does: `q4_K` and `q6_K`
+  rows in whole 32s, and positions in whole sixteens. What an activation of size 65520 and up is multiplied into becomes
+  a NaN, as does all a row gives that has such a weight, and stays one through every step after it. A graph with room for at least 64 positions uses it on such a device for any run of
   more than one, so a device opened without `matrices` gives the exact answers. It writes up to the next sixteen
   positions past a run's last.
   With `split` 2 or 4, a workgroup of that many subgroups takes 32 rows for each and every
@@ -489,8 +491,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   positions in whole sixteens for each subgroup, and only where every subgroup is 32 wide, which
   `leastSubgroup` and `mostSubgroup` say. A graph splits as `tensor.kernels.splitHalves` says is
   the fastest: more for matrices of more rows.
-  With `halfSums`, it keeps its sums as halves, which round at every addition, and an infinity past
-  65504 that makes NaNs of its position's sixteen rows; with `widest` 256, a workgroup holds up to
+  With `halfSums`, it keeps its sums as halves, which round at every addition, and a sum from 65520 is
+  an infinity that makes NaNs of its position's sixteen rows; with `widest` 256, a workgroup holds up to
   256 positions instead of 128, and it holds as many as it may, however few workgroups that makes. A
   graph made with `halfSums` keeps them so wherever it can, split four ways, holding the positions
   `tensor.kernels.widestHalves` says: the fastest for every shape it was measured on.
@@ -526,7 +528,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - `flashHalves` is `flash` by a device's own matrices, where every subgroup is 32 wide: a workgroup
   takes sixteen positions, and a subgroup each of the heads that share keys. It goes over the rows
   they see twice, once for each position's largest score, then for its answer. Queries, keys,
-  values, and the chances it weighs them by are halves: a number past 65504 makes a NaN. It takes
+  values, and the chances it weighs them by are halves: a number of size 65520 and up makes a NaN. It takes
   heads of whole sixteens, up to eight to a key head, which `tensor.kernels.flashesHalves` says, and
   a graph uses it on such a device where its runs are whole sixteens.
 - `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, any
@@ -639,4 +641,15 @@ Every kernel is tested against a slow reference in Luau. Whole numbers are exact
 bits are read exactly, and an index always is. Floats are as close as rounding allows: WGSL says
 neither how an operation rounds nor in which order a sum is taken, so a sum of `n` products may be
 off by about `n` times 2^-23 times the sum of their sizes, in any order.
+
+What goes through halves is off by two things more, and they add up apart:
+
+- **Writing a number as a half.** A half holds 11 bits, so each activation and each weight that becomes
+  one is off by up to 2^-10 of its size before anything is multiplied, or by 2^-24 if that is more. A
+  sum of products is then off by about 2^-9 of the sum of their sizes, however many there are. The
+  largest half is 65504; a number under 65520 still rounds to it, and from there on it fits none and is
+  written as a NaN.
+- **Adding in halves.** Sums are floats and round as above, unless `halfSums` keeps them as halves:
+  then every addition rounds too, by up to 2^-10 of what the sum holds by then, so this part does
+  grow with how many products there are.
 ]========]
