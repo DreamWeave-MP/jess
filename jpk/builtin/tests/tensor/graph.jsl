@@ -592,6 +592,41 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
   end)
 
+  suite.it('keeps what a model runs, and not every kernel there ever was', function()
+    local weights = matrix('f32', 8, 8, 1)
+    local function graphOfColumns(columns: number): tensor.Model
+      local graph = engine:graph { positions = 1, capacity = 1 }
+      local rows = tensor.view(weights.tensor.buffer, 0, 'f32', { 1, columns })
+      graph:keep(graph:chain('scaled', { graph:lookup('rows', rows) }, { { 'scale', 2 } }))
+      return graph:compile()
+    end
+
+    local kept = graphOfColumns(1)
+    local before, made = device.live.pipelines, device.made.pipelines
+    for columns = 2, 64 do
+      graphOfColumns(columns):run({ 0 }, 0)
+    end
+
+    -- Beside what was there, the engine's last 64.
+    local most = before + 64
+    expect(device.made.pipelines - made > 100).toBe(true)
+    -- Luau collects as it allocates.
+    local tries = 0
+    while device.live.pipelines > most and tries < 20000 do
+      table.create(4096, tries)
+      tries += 1
+    end
+
+    if device.live.pipelines > most then
+      error(`{device.live.pipelines} pipelines are still alive, of {device.made.pipelines} made`)
+    end
+
+    local compiled = device.pipelines.compiled
+    graphOfColumns(1):run({ 0 }, 0)
+    kept:run({ 0 }, 0)
+    expect(device.pipelines.compiled).toBe(compiled)
+  end)
+
   suite.it('refuses positions past what it has room for', function()
     local model = graphOf(network 'f32', { name = 'small', positions = 2, capacity = 4 }):compile()
     expect(function() model:run({}, 0) end).toThrow('small runs 1 to 2 positions inside 4, not 0 from 0')
