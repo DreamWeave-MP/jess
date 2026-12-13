@@ -428,6 +428,96 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('finishes a product in its own pass as passes after it would, through windows and for any run', function()
+    for _, shape in Shapes do
+      local start = if shape.format == 'f32' then 4 else 2
+      local bytes = weights(shape.format, shape.rows * shape.columns, start)
+      local stride = oracle.bytes(shape.format, shape.columns)
+      local matrix = tensor.view(loaded(bytes), start, shape.format, { shape.rows, shape.columns })
+      local windows = tensor.windows(device, matrix, stride * 2 + device.limits.storageOffsetAlignment)
+      local together = tensor.formats.of(shape.format).together
+      -- One position, part of a group of them, and a group and part of the next.
+      for _, positions in { 1, together - 1, together + 1 } do
+        local row = random(shape.columns, 1)
+        local input = [for _ in range(1, positions) for value in row => value]
+        local sums, sizes = oracle.multiply(shape.format, bytes, start, shape.rows, shape.columns, input)
+        -- Every row is the same, so one bias takes all but the rounding of every other sum away.
+        local bias = exactly([for index in range(1, shape.rows) => if index % 2 == 1 then -sums[index] else 0.5])
+        local gate = random(#sums, 2)
+        local output = held(table.create(#sums, 7))
+        local bindings: { [string]: tensor.Bindable } = {
+          input = held(input),
+          output = output,
+          bias = held(bias),
+          input2 = held(gate),
+        }
+
+        local count = arena:tensor('u32', { 4 })
+        local said = buffer.create(16)
+        buffer.writeu32(said, 0, positions)
+        count.buffer:write(count.offset, said)
+        if positions > 1 then
+          bindings.count = count
+        end
+
+        for _, window in windows do
+          bindings.weights = window.range
+          local kernel = tensor.kernels.multiply({
+            packed = device.packedHalves,
+            format = shape.format,
+            rows = window.rows,
+            columns = shape.columns,
+            total = shape.rows,
+            phase = window.phase,
+            together = if positions > 1 then together else 1,
+            subgroup = engine.subgroup,
+            finish = { steps = { { 'tanh' }, { 'mul', 2 } }, inputs = 2, bias = true },
+          })
+
+          local bound = engine:bind(kernel, bindings)
+          bound:at { window.word, window.first }
+          bound:run(positions)
+        end
+
+        local expected, allowed = table.create(#sums, 0), table.create(#sums, 0)
+        for index, sum in sums do
+          local given = bias[(index - 1) % shape.rows + 1]
+          expected[index] = math.tanh(sum + given) * gate[index]
+          -- Off by what the sum is, as tanh is nowhere steeper than 1, and by what WGSL lets a tanh
+          -- be, which is made of exponentials.
+          local off = (shape.columns + 8) * Unit * (sizes[index] + math.abs(given)) + 2 ^ -18
+          allowed[index] = off * math.abs(gate[index]) + Unit
+        end
+
+        within(`{described(shape)}, {positions} positions`, read(output, #sums), expected, function(index)
+          return allowed[index]
+        end)
+      end
+    end
+  end)
+
+  suite.it('refuses a finish as a chain refuses its steps, and tells those of other inputs apart', function()
+    local function kernel(finish: { steps: { { number | string } }, inputs: number }): tensor.Kernel
+      return tensor.kernels.multiply {
+        format = 'f32',
+        rows = 4,
+        columns = 4,
+        phase = 0,
+        packed = false,
+        finish = finish,
+      }
+    end
+
+    expect(function() kernel { steps = { { 'mul', 2 } }, inputs = 1 } end).toThrow(
+      '@jess/tensor: a finish: its mul takes input 2, and there are 1'
+    )
+    expect(function() kernel { steps = { { 'multiply', 2 } }, inputs = 2 } end).toThrow 'no step is called multiply'
+    -- Each input is a binding, whether a step takes it or not.
+    local two, three = kernel { steps = { { 'mul', 2 } }, inputs = 2 }, kernel { steps = { { 'mul', 2 } }, inputs = 3 }
+    expect(two.key == three.key).toBe(false)
+    expect(#three.reads).toBe(#two.reads + 1)
+  end)
+
   suite.it('keeps a NaN through relu', function()
     local kernel = tensor.kernels.chain({ columns = 4, inputs = 1, steps = { { 'relu' } } })
     local output = held(nil, 4)

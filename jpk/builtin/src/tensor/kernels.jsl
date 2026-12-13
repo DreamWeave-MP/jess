@@ -838,6 +838,7 @@ local function finishing(finish: Finish?, reads: { [string]: ShaderType }): stri
     return ''
   end
 
+  positive('a finish', { inputs = finish.inputs })
   local names: { string } = {}
   for index = 2, finish.inputs do
     reads[`input{index}`] = shader.float
@@ -848,10 +849,15 @@ local function finishing(finish: Finish?, reads: { [string]: ShaderType }): stri
   end
 
   for _, step in finish.steps do
+    local problem = kernels.stepProblem(step, finish.inputs)
+    if problem then
+      error(`@jess/tensor: a finish: {problem}`)
+    end
+
     table.insert(names, `{step[1]}:{table.concat(table.move(step, 2, #step, 1, {}), ',')}`)
   end
 
-  return ` then{if finish.bias then ' a bias' else ''} {table.concat(names, ' ')}`
+  return ` then, of {finish.inputs}{if finish.bias then ' and a bias' else ''}: {table.concat(names, ' ')}`
 end
 
 --- The layout of a matrix of `format` and `columns`, in a pass that multiplies `rows` rows in all.
