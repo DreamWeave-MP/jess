@@ -1303,7 +1303,8 @@ function kernels.multiply(spec: {
     reads.added = shader.float
   end
 
-  --- Multiplies `size` positions from `position` by row `row`, and writes those before `left`.
+  --- Multiplies `size` positions from `position` by row `row`, and writes those before `left`. One
+  --- past them reads the run's last row again, not one that may not be there.
   local function run(
     frame: Frame,
     row: ShaderExpr,
@@ -1313,10 +1314,12 @@ function kernels.multiply(spec: {
   )
     local input, weights = frame.pass.input, frame.pass.weights
     local sums: { ShaderVar }, firsts: { ShaderExpr } = {}, {}
+    local wide = uint(if columns % 4 == 0 then columns // 4 else columns)
     for number = 1, size do
-      local place = if size == 1 then position else position + uint(number - 1)
       sums[number] = shader.var(0)
-      firsts[number] = place * uint(if columns % 4 == 0 then columns // 4 else columns)
+      firsts[number] = if left
+        then shader.var((position + shader.min(uint(number - 1), left - uint(1))) * wide).value
+        else position * wide
     end
 
     local function add(value: (first: ShaderExpr) -> ShaderExpr)
