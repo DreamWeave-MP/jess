@@ -1217,6 +1217,11 @@ suite.describe('@jess/tensor graphs on a GPU', function()
       'strict\'s groups: takes an assignment argminRows or a leastRows of 1 made, and nearest isn\'t one'
     )
 
+    -- A row whose nearest is the fourth would be in none of three groups.
+    expect(function() graph:means('groups', rows, graph:argminRows('nearer', rows), 3) end).toThrow(
+      'strict\'s groups: nearer names one of 4, which 3 groups don\'t hold'
+    )
+
     graph:keep(graph:means('groups', rows, graph:leastRows('first', rows, 1), 4))
     graph:keep(layer)
     local model = graph:compile()

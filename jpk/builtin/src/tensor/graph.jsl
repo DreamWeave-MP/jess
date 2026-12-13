@@ -299,8 +299,9 @@ local function graph(tools: Tools, options: Options): Graph
   -- The rows of the smallest matrix an index is looked up in.
   local rowsLeast = math.huge
   local compiled = false
-  -- The values of an index and the bits of a value, as argmin and least make them.
-  local indexed: { [string]: boolean } = {}
+  -- The values of an index and the bits of a value, as argmin and least make them, and how many
+  -- columns each chose from.
+  local indexed: { [string]: number } = {}
 
   local function fail(name: string, problem: string): never
     error(`@jess/tensor: {title}'s {name}: {problem}`)
@@ -923,7 +924,7 @@ local function graph(tools: Tools, options: Options): Graph
       sized(name, input, 2)
       add(name, kernels.argmin { columns = input.columns }, input.each, { input = input.name, output = name })
       passes[#passes].rows = input.rows
-      indexed[name] = true
+      indexed[name] = input.columns
       return made(name, 2, input.each, input.rows)
     end,
     leastRows = function(_: Graph, name: string, input: Value, most: number): Value
@@ -936,7 +937,7 @@ local function graph(tools: Tools, options: Options): Graph
       sized(name, input, most * 2)
       add(name, kernels.least { columns = input.columns, most = most }, input.each, { input = input.name, output = name })
       passes[#passes].rows = input.rows
-      indexed[name] = true
+      indexed[name] = input.columns
       return made(name, most * 2, input.each, input.rows)
     end,
     transpose = function(_: Graph, name: string, input: Value): Value
@@ -958,7 +959,8 @@ local function graph(tools: Tools, options: Options): Graph
       check(name, input)
       check(name, assignment)
       -- Any value of two columns has the shape of one: only what argminRows made reads as indices.
-      if not indexed[assignment.name] or assignment.columns ~= 2 then
+      local choices = indexed[assignment.name]
+      if not choices or assignment.columns ~= 2 then
         fail(name, `takes an assignment argminRows or a leastRows of 1 made, and {assignment.name} isn't one`)
       end
 
@@ -968,6 +970,11 @@ local function graph(tools: Tools, options: Options): Graph
 
       if groups < 1 or groups % 1 ~= 0 then
         fail(name, `takes 1 or more whole groups, not {groups}`)
+      end
+
+      -- A row of a group past the last would be in no mean, and in no count.
+      if choices > groups then
+        fail(name, `{assignment.name} names one of {choices}, which {groups} groups don't hold`)
       end
 
       local rows = room(input)
