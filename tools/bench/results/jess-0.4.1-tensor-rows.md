@@ -26,4 +26,18 @@ Each figure is the median of 41 runs of `GpuPlan:timings`, in milliseconds, afte
 | | flux | 0.0185 | 0.0185 |
 | | centroid | 0.0193 | 0.0193 |
 
+## Means and centroid, since
+
+`means` takes a group's columns eight at a time and only the run's rows, and `centroid` looks for a row's largest number first, so that no sum overflows. Verified releases of `b6404d3`, before, and `5a3928f`, after, in the same bench, each the better of two runs.
+
+| Graph | Pass | NVIDIA before | NVIDIA after | Intel UHD before | Intel UHD after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| k-means 16384×16 to 64 | means | 0.1581 | 0.0284 | 2.9123 | 0.5071 |
+| k-means 4096×128 to 256 | means | 1.0744 | 0.1891 | 32.9357 | 5.8698 |
+| sound 2048×1024 | centroid | 0.0190 | 0.0254 | 1.1635 | 1.6813 |
+
+The card was busy for part of two of the NVIDIA runs, which is why the better is given. The other passes agree between the builds.
+
+## The first change
+
 Where nothing changed (transpose, the sound passes, a sum over wide rows), the figures agree to within a few microseconds, which is how far one run is from the next. Narrow rows gain the most, since they no longer keep 256 invocations waiting on barriers. `least` still passes over its row once for each of `most`. Its wide rows didn't change, and remain the dearest pass here.
