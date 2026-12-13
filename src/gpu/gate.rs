@@ -25,6 +25,12 @@ pub fn keep() {
     KEPT.store(true, Ordering::Release);
 }
 
+/// Whether the gate is kept.
+#[cfg(test)]
+pub fn kept() -> bool {
+    KEPT.load(Ordering::Acquire)
+}
+
 /// Waits for this thread's turn, if the gate is kept, until what is returned goes.
 pub fn enter() -> Option<Entered> {
     if !KEPT.load(Ordering::Acquire) {

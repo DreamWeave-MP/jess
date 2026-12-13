@@ -272,11 +272,30 @@ fn request_device(
     Ok((device, queue))
 }
 
-/// An instance of `backends`, unless `WGPU_BACKEND` names others.
-fn instance(backends: wgpu::Backends) -> wgpu::Instance {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = backends;
-    wgpu::Instance::new(descriptor.with_env())
+/// The process's instance in `held`, made of `backends` by whoever asks first.
+///
+/// Every adapter wgpu finds on OpenGL shares the instance's one context, which only one thread at a
+/// time may make current, so one that may reach OpenGL keeps the [gate] from before it exists.
+fn instance(held: &'static OnceLock<wgpu::Instance>, backends: wgpu::Backends) -> Result<&'static wgpu::Instance, GpuError> {
+    if backends.contains(wgpu::Backends::GL) {
+        gate::keep();
+    }
+    opening(|| {
+        held.get_or_init(|| {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
+            descriptor.backends = backends;
+            wgpu::Instance::new(descriptor)
+        })
+    })
+}
+
+/// The instances a device opens through, in turn, and the backends each reaches: the primary ones,
+/// then OpenGL; or, where `named` says which (`WGPU_BACKEND` does), those alone.
+fn instances(named: Option<wgpu::Backends>) -> Vec<(&'static OnceLock<wgpu::Instance>, wgpu::Backends)> {
+    named.map_or_else(
+        || vec![(&PRIMARY, wgpu::Backends::PRIMARY), (&FALLBACK, wgpu::Backends::GL)],
+        |named| vec![(&PRIMARY, named)],
+    )
 }
 
 /// Whether `adapter` multiplies 16×16 matrices of halves into floats, over subgroups no larger than
@@ -743,13 +762,8 @@ type Found = (&'static wgpu::Instance, Contained<wgpu::Adapter>, bool);
 /// The adapter `power` prefers, and its instance: a primary backend's hardware one where there is
 /// one (`true`), else a software or OpenGL one.
 fn find(power: Power) -> Result<Option<Found>, GpuError> {
-    for (instance, backends) in [(&PRIMARY, wgpu::Backends::PRIMARY), (&FALLBACK, wgpu::Backends::GL)] {
-        // Every adapter wgpu finds on OpenGL shares the instance's one context, which only one
-        // thread at a time may make current.
-        if backends == wgpu::Backends::GL {
-            gate::keep();
-        }
-        let instance: &'static wgpu::Instance = opening(|| instance.get_or_init(|| self::instance(backends)))?;
+    for (held, backends) in instances(wgpu::Backends::from_env()) {
+        let instance = instance(held, backends)?;
         for force_fallback_adapter in [false, true] {
             let options = wgpu::RequestAdapterOptions {
                 power_preference: match power {
@@ -761,7 +775,7 @@ fn find(power: Power) -> Result<Option<Found>, GpuError> {
                 ..Default::default()
             };
             if let Ok(adapter) = opening(|| block_on(instance.request_adapter(&options)))? {
-                let hardware = backends == wgpu::Backends::PRIMARY && !force_fallback_adapter;
+                let hardware = adapter.get_info().backend != wgpu::Backend::Gl && !force_fallback_adapter;
                 return Ok(Some((instance, Contained::new(adapter), hardware)));
             }
         }
@@ -871,6 +885,45 @@ mod tests {
         let buffer = gpu.buffer(16, BufferUsage::STORAGE);
         let read = buffer.and_then(|buffer| gpu.read_buffer(&buffer, 0, 16));
         assert!(read.is_err(), "the device is lost");
+    }
+
+    #[test]
+    fn the_environments_backends_are_the_only_ones_a_device_opens_through() {
+        let reached =
+            |named| -> Vec<wgpu::Backends> { instances(named).into_iter().map(|(_, backends)| backends).collect() };
+        assert_eq!(reached(None), [wgpu::Backends::PRIMARY, wgpu::Backends::GL]);
+        for named in [
+            wgpu::Backends::GL,
+            wgpu::Backends::VULKAN,
+            wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        ] {
+            assert_eq!(reached(Some(named)), [named]);
+        }
+    }
+
+    /// The environment is read once a process, so this is run again in one of its own.
+    #[test]
+    fn a_device_the_environment_puts_on_opengl_keeps_the_gate() {
+        const NAME: &str = "gpu::tests::a_device_the_environment_puts_on_opengl_keeps_the_gate";
+        if std::env::var("WGPU_BACKEND").as_deref() != Ok("gl") {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("WGPU_BACKEND", "gl")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        match Gpu::headless() {
+            Ok(gpu) => {
+                assert_eq!(gpu.info().backend, "gl");
+                let buffer = gpu.buffer(16, BufferUsage::STORAGE).unwrap();
+                assert_eq!(gpu.read_buffer(&buffer, 0, 16).unwrap(), [0; 16]);
+            }
+            Err(problem) => eprintln!("SKIPPED the device on OpenGL: {problem}"),
+        }
+        assert!(gate::kept(), "before anything of OpenGL's is reached");
     }
 
     #[test]
