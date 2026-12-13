@@ -1024,9 +1024,9 @@ local function graph(tools: Tools, options: Options): Graph
       local frequencies = size // 2 + 1
       sized(name, input, frequencies)
       -- The angles it turns by, made once and kept with the graph.
+      count(`{name} twiddles`, size * 4)
       local twiddles = device:buffer(size * 4, 'storage')
       twiddles:write(0, kernels.twiddles(size))
-      count(`{name} twiddles`, size * 4)
       local bindings = { input = input.name, twiddles = twiddles, output = name }
       add(name, kernels.spectrum { size = size }, input.each, bindings)
       passes[#passes].rows = input.rows
@@ -1330,11 +1330,11 @@ local function graph(tools: Tools, options: Options): Graph
         several = several or pass.single ~= nil or pass.alone == true
       end
 
-      -- What goes from one slice to another, in either cut, is in a buffer the plans share.
-      local crossing: { [string]: GpuBuffer } = {}
-      -- An input is written apart from any plan, so every plan that reads it shares it.
+      -- What goes from one slice to another, in either cut, is in a buffer the plans share. An input
+      -- is written apart from any plan, so every plan that reads it shares it.
+      local crosses: { [string]: boolean } = {}
       for name in inputs do
-        crossing[name] = device:buffer(assert(buffers[name].size), 'storage')
+        crosses[name] = true
       end
 
       local user: { [string]: number } = {}
@@ -1357,7 +1357,7 @@ local function graph(tools: Tools, options: Options): Graph
             end
 
             if using[given] and using[given] ~= slice then
-              crossing[given] = crossing[given] or device:buffer(assert(buffers[given].size), 'storage')
+              crosses[given] = true
             end
 
             using[given] = slice
@@ -1375,7 +1375,7 @@ local function graph(tools: Tools, options: Options): Graph
       if several then
         for name, described in buffers do
           if described.kept and user[name] then
-            crossing[name] = crossing[name] or device:buffer(assert(described.size), 'storage')
+            crosses[name] = true
           end
         end
       end
@@ -1384,9 +1384,12 @@ local function graph(tools: Tools, options: Options): Graph
       -- each other buffer from the first pass that uses it to the last, which the plan lets share
       -- memory with those no pass uses beside it.
       local held = bytes
-      for name, made in crossing do
-        if not buffers[name].kept then
-          held += made.size
+      for _, name in order do
+        if crosses[name] and not buffers[name].kept then
+          held += assert(buffers[name].size)
+          if held > mostBytes then
+            fail(name, `the graph takes more than {mostBytes} bytes`)
+          end
         end
       end
 
@@ -1404,7 +1407,7 @@ local function graph(tools: Tools, options: Options): Graph
               end
 
               local described = buffers[given]
-              if described and not described.kept and not crossing[given] then
+              if described and not described.kept and not crosses[given] then
                 first[given] = first[given] or index
                 last[given] = index
               end
@@ -1436,6 +1439,12 @@ local function graph(tools: Tools, options: Options): Graph
 
           held += most
         end
+      end
+
+      -- Only a graph that fits makes any of them.
+      local crossing: { [string]: GpuBuffer } = {}
+      for name in crosses do
+        crossing[name] = device:buffer(assert(buffers[name].size), 'storage')
       end
 
       local function kernelOf(pass: Pass, alone: boolean): kernels.Kernel

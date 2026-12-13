@@ -1207,6 +1207,21 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
   end)
 
+  suite.it('makes no buffer for what no pass asks of a run, nor any for a graph past its bytes', function()
+    local before = device.made.buffers
+    local graph = engine:graph { name = 'wide', batch = 64, slices = 4, limits = { bytes = 64 * 1024 * 4 * 3 } }
+    local value = graph:input('rows', 1024)
+    expect(device.made.buffers).toBe(before)
+    for number = 1, 4 do
+      value = graph:chain(`next {number}`, { value }, { { 'scale', 2 } })
+    end
+
+    graph:keep(value)
+    -- What crosses a slice is there all the while: more at once than any one slice uses.
+    expect(function() graph:compile() end).toThrow('the graph takes more than 786432 bytes')
+    expect(device.made.buffers).toBe(before)
+  end)
+
   suite.it('refuses a batch a position, a compiled graph more nodes, and a means any assignment', function()
     local weights = matrix('f32', 4, 4, 1)
     local graph = engine:graph { name = 'strict', batch = 4 }
