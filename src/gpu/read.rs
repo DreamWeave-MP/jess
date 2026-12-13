@@ -19,10 +19,11 @@ const TAKEN: Duration = Duration::from_secs(30);
 const SHORTEST: Duration = Duration::from_micros(50);
 const LONGEST: Duration = Duration::from_micros(500);
 
-/// How long a wait that has gone on for `waited` rests before it looks again: a sixteenth of that, so
-/// a short read comes back soon and a long one costs the CPU little.
+/// How long a wait that has gone on for `waited` rests before it looks again: so little of that, that
+/// resting past the end is under a hundredth of the wait, and a long one still costs the CPU little. A
+/// sixteenth made a model of 8 ms a step 2% slower.
 fn rest(waited: Duration) -> Duration {
-    (waited / 16).clamp(SHORTEST, LONGEST)
+    (waited / 128).clamp(SHORTEST, LONGEST)
 }
 
 /// Bytes on their way back from the GPU: a buffer's range, or a level of a layer of a texture,
@@ -357,7 +358,7 @@ mod tests {
     #[test]
     fn a_wait_rests_longer_the_longer_it_has_gone_on() {
         assert_eq!(rest(Duration::ZERO), SHORTEST);
-        assert_eq!(rest(Duration::from_micros(1600)), Duration::from_micros(100));
+        assert_eq!(rest(Duration::from_micros(12800)), Duration::from_micros(100));
         assert_eq!(rest(Duration::from_secs(1)), LONGEST);
     }
 }
