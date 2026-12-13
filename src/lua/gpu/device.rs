@@ -65,7 +65,7 @@ pub struct SharedDevice(Mutex<Option<Arc<Gpu>>>);
 
 impl SharedDevice {
     /// The domain's device, opened now as `wanted` asks if no generation has opened it yet, where
-    /// [`Wanted::open`] says for a generation that may open `windows` and one that may not. Once it
+    /// `Wanted::open` says for a generation that may open `windows` and one that may not. Once it
     /// is open, whichever adapter it is on is the one every generation gets.
     ///
     /// # Errors
