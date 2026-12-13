@@ -349,12 +349,32 @@ local function graph(tools: Tools, options: Options): Graph
     return name
   end
 
-  -- What a run says: its first position, and the row of its last.
-  local step = device:buffer(16, 'uniform')
-  local final = device:buffer(16, 'uniform')
-  local indices = device:buffer(math.ceil(positions / 4) * 16, 'storage')
-  -- How many positions it has.
-  local runCount = device:buffer(16, 'storage')
+  -- What a run says, each made for the first pass that reads it: its first position, the row of its
+  -- last, the indices it looks up, and how many positions it has.
+  local says: { step: GpuBuffer?, final: GpuBuffer?, indices: GpuBuffer?, count: GpuBuffer? } = {}
+  local function stepOf(): GpuBuffer
+    local found = says.step or device:buffer(16, 'uniform')
+    says.step = found
+    return found
+  end
+
+  local function finalOf(): GpuBuffer
+    local found = says.final or device:buffer(16, 'uniform')
+    says.final = found
+    return found
+  end
+
+  local function indicesOf(): GpuBuffer
+    local found = says.indices or device:buffer(math.ceil(positions / 4) * 16, 'storage')
+    says.indices = found
+    return found
+  end
+
+  local function countOf(): GpuBuffer
+    local found = says.count or device:buffer(16, 'storage')
+    says.count = found
+    return found
+  end
 
   local function begin(name: string)
     -- The model holds what the graph was when it compiled: a node after it would be in neither.
@@ -755,7 +775,7 @@ local function graph(tools: Tools, options: Options): Graph
       local wide = if finish then nil else byHalves(input, matrix, window, added ~= nil)
       if wide then
         bindings.halves = asHalves(input)
-        bindings.count = runCount
+        bindings.count = countOf()
         chosen = wide
         return kernels.multiplyHalves(wide), bindings, kernel(1)
       end
@@ -764,7 +784,7 @@ local function graph(tools: Tools, options: Options): Graph
         return kernel(1), bindings, nil
       end
 
-      bindings.count = runCount
+      bindings.count = countOf()
       return kernel(together), bindings, kernel(1)
     end)
 
@@ -868,7 +888,7 @@ local function graph(tools: Tools, options: Options): Graph
           packed = device.packedHalves,
         }
 
-        return kernel, { indices = indices, output = name }, nil
+        return kernel, { indices = indicesOf(), output = name }, nil
       end)
 
       return made(name, columns, true)
@@ -911,7 +931,7 @@ local function graph(tools: Tools, options: Options): Graph
       local kernel = kernels.distances { rows = room(input), columns = columns, points = count, counted = input.each }
       local bindings: { [string]: Binding } = { input = input.name, points = bound(name, points), output = name }
       if input.each then
-        bindings.count = runCount
+        bindings.count = countOf()
       end
 
       add(name, kernel, input.each, bindings)
@@ -948,7 +968,7 @@ local function graph(tools: Tools, options: Options): Graph
       local kernel = kernels.transpose { rows = rows, columns = input.columns, counted = input.each }
       local bindings: { [string]: Binding } = { input = input.name, output = name }
       if input.each then
-        bindings.count = runCount
+        bindings.count = countOf()
       end
 
       add(name, kernel, false, bindings)
@@ -983,7 +1003,7 @@ local function graph(tools: Tools, options: Options): Graph
         { rows = rows, columns = input.columns, groups = groups, counted = input.each }
       local bindings: { [string]: Binding } = { input = input.name, assignment = assignment.name, output = name }
       if input.each then
-        bindings.count = runCount
+        bindings.count = countOf()
       end
 
       add(name, kernels.means(spec), false, bindings)
@@ -1135,7 +1155,7 @@ local function graph(tools: Tools, options: Options): Graph
           kernels.rotate { heads = heads, dimensions = dimensions, halves = halves },
           true,
           { input = query.name, turns = made, output = asked },
-          step
+          stepOf()
         )
       end
 
@@ -1161,7 +1181,7 @@ local function graph(tools: Tools, options: Options): Graph
         halfCache = halfCache,
       }
 
-      add(`{name} store`, remember, true, remembering, step)
+      add(`{name} store`, remember, true, remembering, stepOf())
       local spec: kernels.Attention = {
         heads = heads,
         sharing = sharing,
@@ -1191,7 +1211,7 @@ local function graph(tools: Tools, options: Options): Graph
       if blocked and (flashing or halving) then
         flashing = true
         local kernel = if halving then kernels.flashHalves(spec) else kernels.flash(blocked)
-        add(`{name} flash`, kernel, true, { query = asked, keys = keys, values = answers, output = name }, step)
+        add(`{name} flash`, kernel, true, { query = asked, keys = keys, values = answers, output = name }, stepOf())
         passes[#passes].joined = true
       end
 
@@ -1200,11 +1220,11 @@ local function graph(tools: Tools, options: Options): Graph
         kernels.attend(if flashing then spec else blocked or spec),
         true,
         { query = asked, keys = keys, values = answers, spans = spans },
-        step,
+        stepOf(),
         if blocked and not flashing then kernels.attend(spec) else nil
       )
       passes[#passes].alone = flashing
-      add(`{name} gather`, kernels.gather(spec), true, { spans = spans, output = name }, step)
+      add(`{name} gather`, kernels.gather(spec), true, { spans = spans, output = name }, stepOf())
       passes[#passes].alone = flashing
       return made(name, heads * dimensions, true)
     end,
@@ -1217,7 +1237,7 @@ local function graph(tools: Tools, options: Options): Graph
 
       plan(name, input.columns, input.columns)
       local kernel = kernels.store { columns = input.columns }
-      add(name, kernel, false, { input = input.name, cache = name }, final)
+      add(name, kernel, false, { input = input.name, cache = name }, finalOf())
       return made(name, input.columns, false)
     end,
     top = function(_: Graph, name: string, input: Value, most: number): Value
@@ -1304,11 +1324,10 @@ local function graph(tools: Tools, options: Options): Graph
       -- A pass is in the slice its place among the bytes of weights read says. A pass that reads
       -- none costs as much as a small matrix.
       local total, smallest = 0, 2 ^ 16
-      local several, counts = false, false
+      local several = false
       for _, pass in passes do
         total += math.max(pass.cost, smallest)
         several = several or pass.single ~= nil or pass.alone == true
-        counts = counts or pass.bindings.count == runCount
       end
 
       -- What goes from one slice to another, in either cut, is in a buffer the plans share.
@@ -1548,9 +1567,15 @@ local function graph(tools: Tools, options: Options): Graph
       local full = assemble(false)
       local single = if several then assemble(true) else full
       local running = full
-      local stepNumbers, finalNumbers = buffer.create(16), buffer.create(16)
-      local countNumbers = buffer.create(16)
-      local indexNumbers = buffer.create(positions * 4)
+      local {step, final, indices, count: runCount} = says
+      local word = buffer.create(16)
+      local indexNumbers = buffer.create(if indices then positions * 4 else 0)
+      local function words(one: number, other: number): buffer
+        buffer.writeu32(word, 0, one)
+        buffer.writeu32(word, 4, other)
+        return word
+      end
+
       -- The slice a run has reached, 0 between runs.
       local reached = 0
 
@@ -1615,21 +1640,22 @@ local function graph(tools: Tools, options: Options): Graph
             buffer.writeu32(indexNumbers, (number - 1) * 4, index)
           end
 
-          indices:write(0, indexNumbers, 0, now * 4)
+          assert(indices):write(0, indexNumbers, 0, now * 4)
         end
 
-        -- A batch has no positions, and only a pass that counts its rows reads how many there are.
-        if not batch then
-          buffer.writeu32(stepNumbers, 0, first)
-          buffer.writeu32(finalNumbers, 4, now - 1)
-          step:write(0, stepNumbers)
-          final:write(0, finalNumbers)
+        -- Only what a pass reads is there to be told.
+        if step then
+          step:write(0, words(first, 0))
         end
 
-        if counts then
-          buffer.writeu32(countNumbers, 0, now)
-          runCount:write(0, countNumbers)
+        if final then
+          final:write(0, words(0, now - 1))
         end
+
+        if runCount then
+          runCount:write(0, words(now, 0))
+        end
+
         running = if now == 1 then single else full
         for _, one in running.moving do
           local workgroups = one.kernel.workgroups(now, first + now)

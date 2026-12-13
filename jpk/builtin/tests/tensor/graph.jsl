@@ -1193,6 +1193,20 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
   end)
 
+  suite.it('gives the last row of a batch, of as many as a run has', function()
+    local graph = engine:graph { batch = 5 }
+    local rows = graph:input('rows', 2)
+    graph:keep(graph:chain('single', { graph:last('final', rows) }, { { 'scale', 2 } }))
+    local model = graph:compile()
+    model:write('rows', words { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 })
+    for _, count in { 5, 3, 1, 4 } do
+      model:run(count)
+      local found = model:read 'single'
+      expect(buffer.readf32(found, 0)).toBe((count * 2 - 1) * 2)
+      expect(buffer.readf32(found, 4)).toBe(count * 2 * 2)
+    end
+  end)
+
   suite.it('refuses a batch a position, a compiled graph more nodes, and a means any assignment', function()
     local weights = matrix('f32', 4, 4, 1)
     local graph = engine:graph { name = 'strict', batch = 4 }
@@ -1310,13 +1324,12 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     local model = graph:compile()
     model:run({ 0, 1 }, 0)
     device:commit()
-    -- Room for the run's three buffers (its indices, first position and last row), and not for its
-    -- workgroups. What fills it makes nothing on the GPU: tens of thousands of writes leave a driver
-    -- of some machines stuck.
+    -- Room for the run's indices, all this graph reads of it, and not for its workgroups. What fills
+    -- it makes nothing on the GPU: tens of thousands of writes leave a driver of some machines stuck.
     local filler = engine:graph { positions = 1, capacity = 1 }
     filler:keep(filler:lookup('rows', embedding.tensor))
     local plan = filler:compile().plans[1]
-    while device.room.changes > 3 do
+    while device.room.changes > 1 do
       plan:setWorkgroups(plan.order[1], 1)
     end
 
