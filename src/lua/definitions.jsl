@@ -2714,6 +2714,8 @@ A file's bytes on their way into a buffer, from `GpuBuffer:writeFile`. A thread 
 - **Memory:** A device loads one file at a time, in the order they were asked for, through two staging buffers of 4 MiB and 4 MiB of the host's memory. Nothing passes through Luau's heap, and `device.room` doesn't change.
 - **Order:** The bytes land as they are read, not at a commit. Work submitted before `poll` gives `true` may see some of them.
 - **Keeping it:** A load nobody holds is abandoned, part of it written. Keep the handle until it finishes.
+- **The file must not change:** The file is open from the call on and is read a chunk at a time, not copied first, so whatever writes to it in place meanwhile may leave the buffer with some of the old bytes and some of the new, and the load finishes as if nothing happened. Replacing the file with another by renaming it is safe: the load reads the one it opened. Where something else may write it, take its size and time with `fs.stat` before and after, and load it again if they differ.
+- **After a failure:** A load that raises has written every byte up to `loaded` and perhaps no other, and what was there before isn't put back. Use nothing of that range until a load of it has finished: hand a model or a mesh on only once all of its loads have.
 
 ## GpuSampler
 

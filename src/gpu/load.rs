@@ -192,7 +192,12 @@ impl Gpu {
 
     /// Puts `size` bytes of `file` from `from` into `buffer` at `to`, on the device's loading
     /// thread. They land as they are read, outside the changes a commit applies: work submitted
-    /// before the load finishes may see some of them.
+    /// before the load finishes may see some of them, and one that fails leaves what it had given the
+    /// GPU where it is.
+    ///
+    /// The file is read as it is when each chunk is, not copied first: one that is written to in
+    /// place meanwhile loads as a mix of both, and nothing here can tell. That is the caller's to
+    /// rule out.
     ///
     /// # Errors
     ///
