@@ -97,21 +97,27 @@ impl PendingRead {
     fn reported(&self) -> Result<(), GpuError> {
         let began = Instant::now();
         let mut finished: Option<Instant> = None;
-        let (mapped, reported) = &*self.mapped;
         loop {
             let all = polled(&self.device)?;
-            let held = mapped.lock().unwrap_or_else(PoisonError::into_inner);
-            let (held, _) = reported
-                .wait_timeout_while(held, rest(began.elapsed()), |mapped| mapped.is_none())
-                .unwrap_or_else(PoisonError::into_inner);
-            if held.is_some() {
+            if self.heard(rest(began.elapsed())) {
                 return Ok(());
             }
-            drop(held);
             if all && finished.get_or_insert_with(Instant::now).elapsed() > TAKEN {
                 return Ok(());
             }
         }
+    }
+
+    /// Whether the mapping finished, waiting up to `rest` to hear of it.
+    fn heard(&self, rest: Duration) -> bool {
+        let (mapped, reported) = &*self.mapped;
+        reported
+            .wait_timeout_while(mapped.lock().unwrap_or_else(PoisonError::into_inner), rest, |mapped| {
+                mapped.is_none()
+            })
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .is_some()
     }
 
     /// The bytes out of the mapped staging buffer, if the mapping finished. However that went, the
@@ -319,7 +325,7 @@ mod tests {
         let finished = std::mem::replace(&mut read.mapped, Arc::clone(&told));
         std::thread::scope(|scope| {
             let waiting = scope.spawn(move || read.into_bytes());
-            for round in 0..20_u8 {
+            for round in 0..20u8 {
                 gpu.write_buffer(&buffer, 0, &[round; 16]).unwrap();
                 assert_eq!(gpu.read_buffer(&buffer, 0, 16).unwrap(), [round; 16]);
             }
