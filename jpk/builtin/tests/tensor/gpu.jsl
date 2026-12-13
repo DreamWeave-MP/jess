@@ -591,6 +591,36 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
+  suite.it('finds the centroid of a spectrum of any size a float holds', function()
+    local rate = 48000
+    for _, columns in { 2, 5, 300 } do
+      local rows: { { number } } = {}
+      local row = [for _ in range(1, columns) => math.random()]
+      for _, scale in { 1e-30, 1, 1e30, 3e38 } do
+        table.insert(rows, exactly([for value in row => value * scale]))
+      end
+
+      -- All of it in the last frequency, half the rate, and as much in each as there can be.
+      table.insert(rows, exactly([for column in range(1, columns) => if column == columns then 1e38 else 0]))
+      table.insert(rows, exactly([for _ in range(1, columns) => 3e38]))
+      table.insert(rows, table.create(columns, 0))
+      local input = [for values in rows for value in values => value]
+      for _, subgroup in { 1, engine.subgroup or 1 } do
+        local output = held(nil, #rows)
+        local kernel = tensor.kernels.centroid {
+          columns = columns,
+          rate = rate,
+          subgroup = if subgroup > 1 then subgroup else nil,
+        }
+
+        engine:bind(kernel, { input = held(input), output = output }):run(#rows)
+        within(`centroid of {columns}`, read(output, #rows), oracle.centroid(input, columns, rate), function()
+          return (columns + 8) * Unit * rate
+        end)
+      end
+    end
+  end)
+
   suite.it('finds the spectrum of each row, of every size a workgroup holds on any device', function()
     for _, size in { 2, 8, 256, 2048 } do
       local input = random(size * 2, 1)
