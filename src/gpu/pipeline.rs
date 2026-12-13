@@ -4,7 +4,7 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, PoisonError};
 
-use super::contained::Contained;
+use super::contained::{Contained, contain};
 use super::live::{Kind, Token};
 use super::texture::raw_format;
 use super::{Compare, Gpu, GpuError, checked_on};
@@ -465,7 +465,7 @@ impl Gpu {
 /// says the device unpacks halves), and otherwise the text. wgpu has no text to show beside what it
 /// refuses of a parsed program, and panics looking for it, so it is given none it might refuse.
 pub fn compiles(source: &str, packed: bool, backend: wgpu::Backend) -> Result<wgpu::ShaderSource<'_>, GpuError> {
-    std::panic::catch_unwind(|| {
+    contain(|| {
         use naga::front;
         use naga::valid::{Capabilities, ValidationFlags, Validator};
         let text = || wgpu::ShaderSource::Wgsl(source.into());
@@ -490,12 +490,7 @@ pub fn compiles(source: &str, packed: bool, backend: wgpu::Backend) -> Result<wg
             text()
         }
     })
-    .map_err(|payload| {
-        GpuError::Backend(format!(
-            "the GPU library can't compile the program: {}",
-            super::said(&*payload)
-        ))
-    })
+    .map_err(|said| GpuError::Backend(format!("the GPU library can't compile the program: {said}")))
 }
 
 /// Writes `module` in the language wgpu hands `backend`'s compiler, for what the writer panics on.

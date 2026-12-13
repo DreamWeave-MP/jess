@@ -52,7 +52,7 @@ export type Bound = {
   run: (self: Bound, positions: number, length: number?) -> (),
 }
 
---- The kernels of one device, each made once.
+--- The kernels of one device, each made once while anything runs it.
 export type Engine = {
   device: GpuDevice,
   --- The kernel's pipeline, the same one for every kernel of its key.
@@ -212,7 +212,11 @@ local function bindable(given: Bindable): GpuBuffer | GpuBufferRange
   return given :: GpuBufferRange
 end
 
-type Made = { pipeline: GpuPipeline, numbers: { [string]: number } }
+type Made = makeGraph.Made
+
+-- How many of the kernels made last an engine keeps, whoever else holds them: a script that binds one
+-- each time it runs it compiles it once.
+local Recent = 64
 
 --- The weights of `bands` triangular filters on the mel scale, 2595·log10(1 + f/700), over a
 --- spectrum of `size` samples taken `rate` times a second: `bands` rows of `size` / 2 + 1 floats,
@@ -256,7 +260,11 @@ end
 
 --- The kernels of `device`.
 function tensor.engine(device: GpuDevice): Engine
+  -- Held weakly: what a model or a binding runs is there for the next, and what nothing runs goes.
   local made: { [string]: Made } = {}
+  setmetatable(made, { __mode = 'v' })
+  local recent: { Made } = {}
+  local turn = 0
   local function make(kernel: Kernel): Made
     local known = made[kernel.key]
     if known then
@@ -266,6 +274,8 @@ function tensor.engine(device: GpuDevice): Engine
     local program = kernel.build()
     local found: Made = { pipeline = device:pipeline(program), numbers = numbers(program) }
     made[kernel.key] = found
+    recent[turn % Recent + 1] = found
+    turn += 1
     return found
   end
 
@@ -357,8 +367,7 @@ function tensor.engine(device: GpuDevice): Engine
     graph = function(_: Engine, options: GraphOptions): Graph
       local tools: makeGraph.Tools = {
         device = device,
-        pipeline = function(kernel) return make(kernel).pipeline end,
-        numbers = function(kernel) return make(kernel).numbers end,
+        make = make,
         windows = function(matrix) return tensor.windows(device, matrix) end,
         turns = tensor.turns,
         subgroup = subgroup,
@@ -384,7 +393,7 @@ return table.freeze(tensor)
 Tensors on the GPU, and the kernels a transformer is made of, over [`jess.gpu`](@/docs/api/gpu.md)
 and [`jess.shader`](@/docs/api/shader.md) alone. A tensor is a range of a buffer, a shape, and a
 format: none of its elements is ever in Luau. A kernel is a compute program written for one shape,
-and a device's engine makes each one once. It runs models forward and only forward: there are no
+and a device's engine makes each one once while anything runs it. It runs models forward and only forward: there are no
 gradients and no optimizers, so nothing here trains a model.
 
 Activations are 32-bit floats, a row for each position. Weights are any of these, and packed ones
@@ -455,7 +464,9 @@ reads and what it writes come from different arenas.
 
 {{ api_symbol(value="@jess/tensor.Engine") }}
 
-`bind` makes the kernel's pipeline the first time any kernel of its `key` is bound. `kernel.build()`
+`bind` makes the kernel's pipeline the first time any kernel of its `key` is bound. The engine then has
+it for as long as a binding or a model runs it, and keeps the last 64 it made whoever does, so what a
+script no longer uses doesn't stay for the life of the device. `kernel.build()`
 is the program itself, for a pipeline of your own.
 
 An engine on a device whose `subgroups` is true runs `tensor.kernels.subgroups` once as it is made,
@@ -522,10 +533,10 @@ has four whole numbers a run can change without a pipeline or a bind group being
   With `added` true, it adds the number at each result's place in the buffer `added` to it: a
   residual sum without a pass of its own.
 - `multiplyHalves` is `multiply` on a device whose `matrices` is true, and `halves` makes the input it
-  reads. Both sides are rounded to halves, which hold 11 bits and nothing past 65504, so it is faster
-  and less exact. It takes what `tensor.kernels.multipliesHalves` says it does: `q4_K` and `q6_K`
-  rows in whole 32s, and positions in whole sixteens. What an activation past 65504 is multiplied into becomes
-  a NaN, as does all a row gives that has a weight past it, and stays one through every step after it. A graph with room for at least 64 positions uses it on such a device for any run of
+  reads. Both sides are rounded to halves, so it is faster and less exact:
+  [how close it is](#how-close-a-result-is) says by how much. It takes what `tensor.kernels.multipliesHalves` says it does: `q4_K` and `q6_K`
+  rows in whole 32s, and positions in whole sixteens. What an activation of size 65520 and up is multiplied into becomes
+  a NaN, as does all a row gives that has such a weight, and stays one through every step after it. A graph with room for at least 64 positions uses it on such a device for any run of
   more than one, so a device opened without `matrices` gives the exact answers. It writes up to the next sixteen
   positions past a run's last.
   With `split` 2 or 4, a workgroup of that many subgroups takes 32 rows for each and every
@@ -533,8 +544,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   positions in whole sixteens for each subgroup, and only where every subgroup is 32 wide, which
   `leastSubgroup` and `mostSubgroup` say. A graph splits as `tensor.kernels.splitHalves` says is
   the fastest: more for matrices of more rows.
-  With `halfSums`, it keeps its sums as halves, which round at every addition, and an infinity past
-  65504 that makes NaNs of its position's sixteen rows; with `widest` 256, a workgroup holds up to
+  With `halfSums`, it keeps its sums as halves, which round at every addition, and a sum from 65520 is
+  an infinity that makes NaNs of its position's sixteen rows; with `widest` 256, a workgroup holds up to
   256 positions instead of 128, and it holds as many as it may, however few workgroups that makes. A
   graph made with `halfSums` keeps them so wherever it can, split four ways, holding the positions
   `tensor.kernels.widestHalves` says: the fastest for every shape it was measured on.
@@ -609,7 +620,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
 - `flashHalves` is `flash` by a device's own matrices, where every subgroup is 32 wide: a workgroup
   takes sixteen positions, and a subgroup each of the heads that share keys. It goes over the rows
   they see twice, once for each position's largest score, then for its answer. Queries, keys,
-  values, and the chances it weighs them by are halves: a number past 65504 makes a NaN. It takes
+  values, and the chances it weighs them by are halves: a number of size 65520 and up makes a NaN. It takes
   heads of whole sixteens, up to eight to a key head, which `tensor.kernels.flashesHalves` says, and
   a graph uses it on such a device where its runs are whole sixteens.
 - `topChunks` then `topMerge` find the largest values: an index and the bits of its value each, any
@@ -755,4 +766,15 @@ Of a chain's steps, `abs`, `relu`, `min`, `max`, `clamp`, and `where` are exact;
 is between 0.5 and 2, and `exp` within 3 + 2|x|: what WGSL promises. `sigmoid`, `silu`, `tanh`, and
 `gelu` are as close as the `exp` and `tanh` they are made of. The reference, `@jess/tensor/oracle`,
 rounds each step to a float as the program does, so a step that overflows overflows in both.
+
+What goes through halves is off by two things more, and they add up apart:
+
+- **Writing a number as a half.** A half holds 11 bits, so each activation and each weight that becomes
+  one is off by up to 2^-10 of its size before anything is multiplied, or by 2^-24 if that is more. A
+  sum of products is then off by about 2^-9 of the sum of their sizes, however many there are. The
+  largest half is 65504; a number under 65520 still rounds to it, and from there on it fits none and is
+  written as a NaN.
+- **Adding in halves.** Sums are floats and round as above, unless `halfSums` keeps them as halves:
+  then every addition rounds too, by up to 2^-10 of what the sum holds by then, so this part does
+  grow with how many products there are.
 ]========]

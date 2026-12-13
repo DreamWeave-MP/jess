@@ -46,13 +46,14 @@ impl Wanted {
     /// A new device: on the adapter `power` prefers where a script asks for one, exactly as on any
     /// other; else, for a script that may open `windows`, where they can be presented
     /// ([`Gpu::for_windows`]); else the low-power one, without asking any display
-    /// ([`Gpu::headless`]).
+    /// ([`Gpu::headless`]). Only a script that asks for no power gets a device on another adapter
+    /// where that one opens none.
     fn open(self, windows: bool) -> Result<Gpu, crate::gpu::GpuError> {
         match (self.power, self.matrices == Some(true)) {
             (None, false) if windows => Gpu::for_windows(),
             (None, true) if windows => Gpu::for_windows_with_matrices(),
-            (power, false) => Gpu::headless_with(power.unwrap_or_default()),
-            (power, true) => Gpu::headless_with_matrices(power.unwrap_or_default()),
+            (power, false) => Gpu::headless_with(power),
+            (power, true) => Gpu::headless_with_matrices(power),
         }
     }
 }
@@ -172,8 +173,13 @@ fn same(info: &GpuInfo, wanted: Wanted) -> l3i::Result<()> {
             power.name()
         ))),
         None => Err(error(format!(
-            "jess.gpu.device: the device is already open on the GPU the X server renders on ({}), which isn't \
-             the {}-power adapter: ask for power on the first call, before anything opens it",
+            "jess.gpu.device: the device is already open on {} ({}), which isn't the {}-power adapter: ask for \
+             power on the first call, before anything opens it",
+            if info.display {
+                "the GPU the X server renders on"
+            } else {
+                "another adapter, since the low-power one opened no device"
+            },
             info.name,
             power.name()
         ))),
@@ -398,6 +404,7 @@ mod tests {
                 "moved to the display's GPU, which low power chooses",
             ),
             (info(None, true), "moved to the display's GPU, which neither chooses"),
+            (info(None, false), "opened where the low-power adapter opened no device"),
         ];
         for (info, how) in &opened {
             assert!(same(info, Wanted::default()).is_ok(), "{how}: unasked");
@@ -408,6 +415,8 @@ mod tests {
         }
         let refused = same(&info(None, true), asked(Power::Low)).unwrap_err().to_string();
         assert!(refused.contains("the GPU the X server renders on (adapter)"), "{refused}");
+        let refused = same(&info(None, false), asked(Power::Low)).unwrap_err().to_string();
+        assert!(refused.contains("the low-power one opened no device (adapter)"), "{refused}");
         let refused = same(&info(Some(Power::High), true), asked(Power::Low))
             .unwrap_err()
             .to_string();

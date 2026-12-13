@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::buffer::check_range;
-use super::contained::Contained;
+use super::contained::{Contained, contain};
 use super::live::{Kind, Live, Token};
 use super::{Buffer, Gpu, GpuError, checked_on, guarded, polled};
 
@@ -171,7 +171,7 @@ impl Drop for Loader {
         self.stopping.store(true, Ordering::Release);
         self.jobs = None;
         if let Some(thread) = self.thread.take() {
-            // It reports through its loads; a panic has nobody else to tell.
+            // It reports through its loads, and contains what panics in it.
             drop(thread.join());
         }
     }
@@ -192,7 +192,12 @@ impl Gpu {
 
     /// Puts `size` bytes of `file` from `from` into `buffer` at `to`, on the device's loading
     /// thread. They land as they are read, outside the changes a commit applies: work submitted
-    /// before the load finishes may see some of them.
+    /// before the load finishes may see some of them, and one that fails leaves what it had given the
+    /// GPU where it is.
+    ///
+    /// The file is read as it is when each chunk is, not copied first: one that is written to in
+    /// place meanwhile loads as a mix of both, and nothing here can tell. That is the caller's to
+    /// rule out.
     ///
     /// # Errors
     ///
@@ -291,9 +296,7 @@ impl Worker {
     /// inside it, after a panic too.
     fn run(mut self, waiting: &Receiver<Job>) {
         let mut job = None;
-        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.serve(waiting, &mut job);
-        })));
+        drop(contain(|| self.serve(waiting, &mut job)));
         let _inside = inside_driver();
         drop(job);
         // Each waiting load may hold the last of its buffer too.
@@ -388,7 +391,7 @@ impl Worker {
                 None => {}
             }
             let inside = inside_driver();
-            polled(&self.device, wgpu::PollType::Poll)?;
+            polled(&self.device)?;
             drop(inside);
             std::thread::sleep(REST);
         }

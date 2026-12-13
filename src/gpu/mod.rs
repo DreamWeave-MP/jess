@@ -36,11 +36,9 @@ mod surface;
 mod texture;
 mod upload;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 
@@ -49,6 +47,7 @@ pub use buffer::{Buffer, BufferUsage};
 pub use cache::PipelineStats;
 pub use commit::{BYTES, CHANGES, Room};
 pub use compute::ComputePipeline;
+use contained::{Contained, contain};
 pub use draw_set::{DrawRange, DrawSet, DrawSetDesc, DrawSets};
 pub use live::{LiveBytes, LiveCounts};
 pub use load::{CHUNK as LOAD_CHUNK, FileLoad, STAGING as LOAD_STAGING, WAITING as LOAD_WAITING};
@@ -164,7 +163,8 @@ pub struct GpuInfo {
     /// The preference it answers to: asking for a device of this power again gets this one, and
     /// asking for the other is refused. Where it was asked for one, that one. `None` only for a
     /// device [`Gpu::for_windows`] moved to the GPU an X server renders on that neither
-    /// preference chooses here, since wgpu's preferences only sort adapters.
+    /// preference chooses here, since wgpu's preferences only sort adapters, and for one on
+    /// another adapter because the low-power one opened no device.
     pub power: Option<Power>,
     /// Whether [`Gpu::for_windows`] moved it off the adapter [`Gpu::headless`] would have opened,
     /// onto the GPU the X server renders on.
@@ -227,22 +227,30 @@ static FALLBACK: OnceLock<wgpu::Instance> = OnceLock::new();
 static OPENING: Mutex<()> = Mutex::new(());
 
 /// A device on OpenGL, and whether it was lost.
-type SharedDevice = (wgpu::Device, wgpu::Queue, Arc<AtomicBool>);
+type SharedDevice = (Contained<wgpu::Device>, Contained<wgpu::Queue>, Arc<AtomicBool>);
 
 /// The device every [`Gpu`] on OpenGL shares, plain and not. wgpu keeps a device's state in its
 /// context, and every adapter on OpenGL shares the instance's one context, so two devices of their
 /// own would draw with each other's state. One that was lost is replaced by the next to open.
 static SHARED: Mutex<[Option<SharedDevice>; 2]> = Mutex::new([None, None]);
 
+/// Runs `work`, which calls into wgpu before there is a device to lose, and makes an error of a panic
+/// in it, as [`guarded`] does once there is one.
+fn opening<T>(work: impl FnOnce() -> T) -> Result<T, GpuError> {
+    let _entered = gate::enter();
+    contain(work).map_err(|said| GpuError::Device(format!("the GPU library failed: {said}")))
+}
+
 /// The device `adapter` opens with `descriptor`: on OpenGL, the one every device shares.
 fn request_device(
     adapter: &wgpu::Adapter,
     descriptor: &wgpu::DeviceDescriptor<'_>,
     plain: bool,
-) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
+) -> Result<(Contained<wgpu::Device>, Contained<wgpu::Queue>), GpuError> {
     let request = || {
-        let _entered = gate::enter();
-        block_on(adapter.request_device(descriptor)).map_err(|error| GpuError::Device(error.to_string()))
+        block_on(adapter.request_device(descriptor))
+            .map(|(device, queue)| (Contained::new(device), Contained::new(queue)))
+            .map_err(|error| GpuError::Device(error.to_string()))
     };
     if adapter.get_info().backend != wgpu::Backend::Gl {
         return request();
@@ -252,7 +260,7 @@ fn request_device(
     if let Some((device, queue, lost)) = slot.as_ref()
         && !lost.load(Ordering::Acquire)
     {
-        let found = (device.clone(), queue.clone());
+        let found = (Contained::new((**device).clone()), Contained::new((**queue).clone()));
         drop(shared);
         return Ok(found);
     }
@@ -260,16 +268,35 @@ fn request_device(
     let lost = Arc::new(AtomicBool::new(false));
     let told = Arc::clone(&lost);
     device.set_device_lost_callback(move |_, _| told.store(true, Ordering::Release));
-    *slot = Some((device.clone(), queue.clone(), lost));
+    *slot = Some((Contained::new((*device).clone()), Contained::new((*queue).clone()), lost));
     drop(shared);
     Ok((device, queue))
 }
 
-/// An instance of `backends`, unless `WGPU_BACKEND` names others.
-fn instance(backends: wgpu::Backends) -> wgpu::Instance {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = backends;
-    wgpu::Instance::new(descriptor.with_env())
+/// The process's instance in `held`, made of `backends` by whoever asks first.
+///
+/// Every adapter wgpu finds on OpenGL shares the instance's one context, which only one thread at a
+/// time may make current, so one that may reach OpenGL keeps the [gate] from before it exists.
+fn instance(held: &'static OnceLock<wgpu::Instance>, backends: wgpu::Backends) -> Result<&'static wgpu::Instance, GpuError> {
+    if backends.contains(wgpu::Backends::GL) {
+        gate::keep();
+    }
+    opening(|| {
+        held.get_or_init(|| {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
+            descriptor.backends = backends;
+            wgpu::Instance::new(descriptor)
+        })
+    })
+}
+
+/// The instances a device opens through, in turn, and the backends each reaches: the primary ones,
+/// then OpenGL; or, where `named` says which (`WGPU_BACKEND` does), those alone.
+fn instances(named: Option<wgpu::Backends>) -> Vec<(&'static OnceLock<wgpu::Instance>, wgpu::Backends)> {
+    named.map_or_else(
+        || vec![(&PRIMARY, wgpu::Backends::PRIMARY), (&FALLBACK, wgpu::Backends::GL)],
+        |named| vec![(&PRIMARY, named)],
+    )
 }
 
 /// Whether `adapter` multiplies 16×16 matrices of halves into floats, over subgroups no larger than
@@ -305,9 +332,9 @@ pub struct Gpu {
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     instance: &'static wgpu::Instance,
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
-    adapter: contained::Contained<wgpu::Adapter>,
-    device: contained::Contained<wgpu::Device>,
-    queue: contained::Contained<wgpu::Queue>,
+    adapter: Contained<wgpu::Adapter>,
+    device: Contained<wgpu::Device>,
+    queue: Contained<wgpu::Queue>,
     info: GpuInfo,
     /// The API wgpu reaches the device through, whose shader writer [`pipeline::compiles`] runs.
     backend: wgpu::Backend,
@@ -340,23 +367,26 @@ impl fmt::Debug for Gpu {
 
 impl Gpu {
     /// Opens a device on whatever adapter the machine has: a hardware one if there is one, else
-    /// a software one, and of several hardware ones the one that draws the least power. Nothing
-    /// is drawn to a window; everything is offscreen.
+    /// a software one, and of several hardware ones the one that draws the least power. Where that
+    /// one opens no device, it is the next that does: the other hardware, then software, then
+    /// OpenGL. Nothing is drawn to a window; everything is offscreen.
     ///
     /// # Errors
     ///
-    /// No adapter at all, or one that opens no device.
+    /// No adapter at all, or none that opens a device.
     pub fn headless() -> Result<Gpu, GpuError> {
-        Gpu::open(false, Power::Low, false, None)
+        Gpu::open(false, None, false, None)
     }
 
-    /// As [`Gpu::headless`], on the adapter `power` prefers.
+    /// As [`Gpu::headless`], on the adapter `power` prefers. One asked for by its power is that one
+    /// or an error: where it opens no device, no other is tried, as [`Gpu::headless`] tries the rest.
+    /// `None` asks for nothing.
     ///
     /// # Errors
     ///
-    /// As [`Gpu::headless`].
-    pub fn headless_with(power: Power) -> Result<Gpu, GpuError> {
-        Gpu::open(false, power, false, None)
+    /// No adapter at all, or the preferred one opens no device.
+    pub fn headless_with(power: impl Into<Option<Power>>) -> Result<Gpu, GpuError> {
+        Gpu::open(false, power.into(), false, None)
     }
 
     /// As [`Gpu::headless_with`], with matrix multiplication where the adapter has it. wgpu calls
@@ -364,9 +394,9 @@ impl Gpu {
     ///
     /// # Errors
     ///
-    /// As [`Gpu::headless`].
-    pub fn headless_with_matrices(power: Power) -> Result<Gpu, GpuError> {
-        Gpu::open(false, power, true, None)
+    /// As [`Gpu::headless_with`].
+    pub fn headless_with_matrices(power: impl Into<Option<Power>>) -> Result<Gpu, GpuError> {
+        Gpu::open(false, power.into(), true, None)
     }
 
     /// As [`Gpu::headless`], on the same adapter, with everything a device may lack left off: it
@@ -379,7 +409,7 @@ impl Gpu {
     /// As [`Gpu::headless`].
     #[doc(hidden)]
     pub fn headless_plain() -> Result<Gpu, GpuError> {
-        Gpu::open(true, Power::Low, false, None)
+        Gpu::open(true, None, false, None)
     }
 
     /// As [`Gpu::headless`], for a device that will present to windows: where they would open on
@@ -400,7 +430,7 @@ impl Gpu {
     pub fn for_windows() -> Result<Gpu, GpuError> {
         // Asked before OPENING is taken, so an X server that is slow to answer stalls no one else.
         let display = display::x11_render_device();
-        Gpu::open(false, Power::Low, false, display.as_ref())
+        Gpu::open(false, None, false, display.as_ref())
     }
 
     /// As [`Gpu::for_windows`], with matrix multiplication where the adapter has it, as
@@ -411,51 +441,70 @@ impl Gpu {
     /// As [`Gpu::headless`].
     pub fn for_windows_with_matrices() -> Result<Gpu, GpuError> {
         let display = display::x11_render_device();
-        Gpu::open(false, Power::Low, true, display.as_ref())
+        Gpu::open(false, None, true, display.as_ref())
     }
 
-    /// A device on whatever adapter the machine has that `power` prefers, with what it offers of
-    /// what jess uses, or none of it for a `plain` one, moved to the hardware adapter at `display`
-    /// if it opens there. `display` is given only with low power. `matrices` asks for matrix
-    /// multiplication where the adapter it opens on has it.
+    /// A device on whatever adapter the machine has that `asked` prefers, with what it offers of
+    /// what jess uses, or none of it for a `plain` one. Where no power is asked for it is the
+    /// low-power one, moved to the hardware adapter at `display` if it opens there, or any other that
+    /// opens a device where that one doesn't. `display` is given only then. `matrices` asks for
+    /// matrix multiplication where the adapter it opens on has it.
     #[allow(clippy::too_many_lines)] // One device, opened in order.
-    fn open(plain: bool, power: Power, matrices: bool, display: Option<&select::PciAddress>) -> Result<Gpu, GpuError> {
+    fn open(
+        plain: bool,
+        asked: Option<Power>,
+        matrices: bool,
+        display: Option<&select::PciAddress>,
+    ) -> Result<Gpu, GpuError> {
+        let power = asked.unwrap_or_default();
         let wanted = if plain {
             wgpu::Features::empty()
         } else {
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::INDIRECT_FIRST_INSTANCE | wgpu::Features::SUBGROUP
         };
         let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
-        let (instance, adapter, hardware) = find(power).ok_or(GpuError::NoAdapter)?;
+        let mut candidates = candidates(power);
+        let found = candidates.next().ok_or(GpuError::NoAdapter)?;
         // Only a primary backend's hardware adapter has an address; OpenGL's and a software one don't.
         let (preferred, reported) = match display {
-            Some(display) if hardware => at_display(instance, &adapter, display),
+            Some(display) if found.hardware => opening(|| at_display(&found, display)).unwrap_or_default(),
             _ => (None, None),
         };
-        let chosen = select::open_preferred(adapter, preferred, |adapter| open_device(adapter, wanted, plain, matrices))?;
+        let others = candidates.take(if asked.is_none() { usize::MAX } else { 0 });
         let select::Chosen {
-            adapter,
+            adapter: Found { instance, adapter, .. },
             device: opened,
-            moved,
-        } = chosen;
+            place,
+        } = select::open_preferred(found, preferred, others, |found| {
+            opening(|| open_device(&found.adapter, wanted, plain, matrices))?
+        })?;
         let OpenedDevice {
             device,
             queue,
             features,
             matrices: has_matrices,
         } = opened;
-        // An error no scope catches would panic in wgpu's default handler; every call here opens a
-        // scope, so this only ever sees what slips past one, and drops it rather than abort.
-        device.on_uncaptured_error(Arc::new(|_| {}));
-        let adapter_info = adapter.get_info();
-        let limits = device.limits();
+        let (adapter_info, limits, downlevel) = opening(|| {
+            // An error no scope catches would panic in wgpu's default handler; every call here opens a
+            // scope, so this only ever sees what slips past one, and drops it rather than abort.
+            device.on_uncaptured_error(Arc::new(|_| {}));
+            (
+                adapter.get_info(),
+                device.limits(),
+                adapter.get_downlevel_capabilities().flags,
+            )
+        })?;
         let subgroup_sizes = [adapter_info.subgroup_min_size, adapter_info.subgroup_max_size];
         let info = GpuInfo {
             name: adapter_info.name,
             backend: backend_name(adapter_info.backend),
             kind: device_kind(adapter_info.device_type),
-            power: if moved { reported } else { Some(power) },
-            display: moved,
+            power: match place {
+                select::Place::Preferred => reported,
+                select::Place::Original => Some(power),
+                select::Place::Other => None,
+            },
+            display: place == select::Place::Preferred,
             max_texture_size: limits.max_texture_dimension_2d,
             max_texture_layers: limits.max_texture_array_layers,
             max_buffer_size: limits.max_buffer_size,
@@ -475,21 +524,9 @@ impl Gpu {
             workgroup_memory: limits.max_compute_workgroup_storage_size,
             timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY),
             indirect_first_instance: features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
-            base_vertex: !plain
-                && adapter
-                    .get_downlevel_capabilities()
-                    .flags
-                    .contains(wgpu::DownlevelFlags::BASE_VERTEX),
-            depth_bias_clamp: !plain
-                && adapter
-                    .get_downlevel_capabilities()
-                    .flags
-                    .contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP),
-            packed_halves: !plain
-                && adapter
-                    .get_downlevel_capabilities()
-                    .flags
-                    .contains(wgpu::DownlevelFlags::SHADER_F16_IN_F32),
+            base_vertex: !plain && downlevel.contains(wgpu::DownlevelFlags::BASE_VERTEX),
+            depth_bias_clamp: !plain && downlevel.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP),
+            packed_halves: !plain && downlevel.contains(wgpu::DownlevelFlags::SHADER_F16_IN_F32),
             matrices: has_matrices,
             matrices_asked: matrices,
             subgroups: features.contains(wgpu::Features::SUBGROUP),
@@ -498,9 +535,9 @@ impl Gpu {
         OPENED.store(true, Ordering::Release);
         Ok(Gpu {
             instance,
-            adapter: contained::Contained::new(adapter),
-            device: contained::Contained::new(device),
-            queue: contained::Contained::new(queue),
+            adapter,
+            device,
+            queue,
             info,
             backend: adapter_info.backend,
             layouts: Mutex::default(),
@@ -581,10 +618,10 @@ fn checked_on<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, G
 /// given up, and what is asked of it afterwards fails.
 fn guarded<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, GpuError> {
     let _entered = gate::enter();
-    panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
+    contain(work).map_err(|said| {
         // A second panic says nothing the first didn't.
-        drop(panic::catch_unwind(AssertUnwindSafe(|| device.destroy())));
-        GpuError::Backend(format!("the GPU library failed, and the device is lost: {}", said(&*payload)))
+        drop(contain(|| device.destroy()));
+        GpuError::Backend(format!("the GPU library failed, and the device is lost: {said}"))
     })
 }
 
@@ -606,12 +643,7 @@ impl Gpu {
     ) -> Result<T, GpuError> {
         let (answer, answered) = mpsc::sync_channel(1);
         let job: Job = Box::new(move || {
-            let result = panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| {
-                let failed = GpuError::Backend(format!("compiling failed: {}", said(&*payload)));
-                // Freeing what the panic carried could panic again.
-                std::mem::forget(payload);
-                Err(failed)
-            });
+            let result = contain(work).unwrap_or_else(|said| Err(GpuError::Backend(format!("compiling failed: {said}"))));
             drop(answer.send(result));
         });
         let mut compiler = self.compiler.lock().unwrap_or_else(PoisonError::into_inner);
@@ -644,19 +676,13 @@ fn compile_thread() -> Result<mpsc::Sender<Job>, GpuError> {
     Ok(sender)
 }
 
-/// What a panic said.
-fn said(payload: &(dyn Any + Send)) -> &str {
-    payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or("it gave no reason")
-}
-
-/// Polls `device` inside [`guarded`].
-fn polled(device: &wgpu::Device, how: wgpu::PollType) -> Result<(), GpuError> {
-    guarded(device, || device.poll(how))?
-        .map(drop)
+/// Asks `device` what the GPU has finished, and runs what waited for it: whether that is everything.
+///
+/// Nothing here ever asks wgpu to wait. It waits holding a lock, for all that was ever submitted,
+/// and whoever submits or frees anything meanwhile waits with it.
+fn polled(device: &wgpu::Device) -> Result<bool, GpuError> {
+    guarded(device, || device.poll(wgpu::PollType::Poll))?
+        .map(|status| status.is_queue_empty())
         .map_err(|error| GpuError::Backend(error.to_string()))
 }
 
@@ -684,8 +710,8 @@ fn device_kind(device_type: wgpu::DeviceType) -> DeviceKind {
 
 /// A device opened on an adapter, and what it was opened with.
 struct OpenedDevice {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: Contained<wgpu::Device>,
+    queue: Contained<wgpu::Queue>,
     features: wgpu::Features,
     /// Whether it multiplies matrices: it was asked to, and its adapter does.
     matrices: bool,
@@ -749,34 +775,71 @@ fn open_device(
     })
 }
 
-/// The adapter `power` prefers, and its instance: a primary backend's hardware one where there is
-/// one (`true`), else a software or OpenGL one.
-fn find(power: Power) -> Option<(&'static wgpu::Instance, wgpu::Adapter, bool)> {
-    for (instance, backends) in [(&PRIMARY, wgpu::Backends::PRIMARY), (&FALLBACK, wgpu::Backends::GL)] {
-        // Every adapter wgpu finds on OpenGL shares the instance's one context, which only one
-        // thread at a time may make current.
-        if backends == wgpu::Backends::GL {
-            gate::keep();
-        }
-        let _entered = gate::enter();
-        let instance: &'static wgpu::Instance = instance.get_or_init(|| self::instance(backends));
-        for force_fallback_adapter in [false, true] {
-            let options = wgpu::RequestAdapterOptions {
-                power_preference: match power {
-                    Power::Low => wgpu::PowerPreference::LowPower,
-                    Power::High => wgpu::PowerPreference::HighPerformance,
-                },
-                force_fallback_adapter,
-                compatible_surface: None,
-                ..Default::default()
-            };
-            if let Ok(adapter) = block_on(instance.request_adapter(&options)) {
-                let hardware = backends == wgpu::Backends::PRIMARY && !force_fallback_adapter;
-                return Some((instance, adapter, hardware));
-            }
+/// An adapter a device may open on.
+struct Found {
+    instance: &'static wgpu::Instance,
+    adapter: Contained<wgpu::Adapter>,
+    key: select::AdapterKey,
+    /// Whether it is hardware a primary backend reaches.
+    hardware: bool,
+}
+
+impl Found {
+    fn new(instance: &'static wgpu::Instance, adapter: wgpu::Adapter) -> Found {
+        let info = adapter.get_info();
+        Found {
+            instance,
+            adapter: Contained::new(adapter),
+            key: key(&info),
+            hardware: info.backend != wgpu::Backend::Gl && info.device_type != wgpu::DeviceType::Cpu,
         }
     }
-    None
+}
+
+/// Every adapter once, the one `power` prefers first: of each instance in turn, the one wgpu chooses,
+/// and the rest, software last. Each is looked for only when it is asked for.
+fn candidates(power: Power) -> impl Iterator<Item = Found> {
+    let chosen = move |instance: &'static wgpu::Instance| {
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: match power {
+                Power::Low => wgpu::PowerPreference::LowPower,
+                Power::High => wgpu::PowerPreference::HighPerformance,
+            },
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        };
+        opening(|| {
+            let adapter = block_on(instance.request_adapter(&options)).ok()?;
+            Some(Found::new(instance, adapter))
+        })
+        .ok()
+        .flatten()
+    };
+    let rest = move |instance: &'static wgpu::Instance| {
+        opening(|| {
+            let mut adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+            adapters.sort_by_key(|adapter| select::rank(power, device_kind(adapter.get_info().device_type)));
+            let found = adapters.into_iter().map(|adapter| Found::new(instance, adapter));
+            found.collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+    };
+    let mut seen = Vec::new();
+    instances(wgpu::Backends::from_env())
+        .into_iter()
+        .filter_map(|(held, backends)| instance(held, backends).ok())
+        .flat_map(move |instance| {
+            let chosen = std::iter::once_with(move || chosen(instance)).flatten();
+            chosen.chain(std::iter::once_with(move || rest(instance)).flatten())
+        })
+        .filter(move |found| {
+            let new = !seen.contains(&found.key);
+            if new {
+                seen.push(found.key.clone());
+            }
+            new
+        })
 }
 
 /// What tells `info`'s adapter from another.
@@ -794,17 +857,13 @@ fn key(info: &wgpu::AdapterInfo) -> select::AdapterKey {
     )
 }
 
-/// The adapter of `instance`'s at `display`, where it isn't `low`, the low-power one, and the
-/// preference that chooses it here, if either does.
-fn at_display(
-    instance: &wgpu::Instance,
-    low: &wgpu::Adapter,
-    display: &select::PciAddress,
-) -> (Option<wgpu::Adapter>, Option<Power>) {
-    let low = key(&low.get_info());
+/// The adapter at `display`, where it isn't `low`, the low-power one, and the preference that
+/// chooses it here, if either does.
+fn at_display(low: &Found, display: &select::PciAddress) -> (Option<Found>, Option<Power>) {
+    let instance = low.instance;
     let mut adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     let keys: Vec<_> = adapters.iter().map(|adapter| key(&adapter.get_info())).collect();
-    let Some(index) = select::display_candidate(display, &low, &keys) else {
+    let Some(index) = select::display_candidate(display, &low.key, &keys) else {
         return (None, None);
     };
     let options = wgpu::RequestAdapterOptions {
@@ -816,8 +875,8 @@ fn at_display(
     let high = block_on(instance.request_adapter(&options))
         .ok()
         .map(|high| key(&high.get_info()));
-    let reported = select::reported(&keys[index], &low, high.as_ref());
-    (Some(adapters.swap_remove(index)), reported)
+    let reported = select::reported(&keys[index], &low.key, high.as_ref());
+    (Some(Found::new(instance, adapters.swap_remove(index))), reported)
 }
 
 fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -841,6 +900,150 @@ mod tests {
         );
         let buffer = gpu.buffer(16, BufferUsage::STORAGE);
         assert!(buffer.and_then(|buffer| gpu.read_buffer(&buffer, 0, 16)).is_err());
+    }
+
+    /// What a panic carries that panics itself when it is freed.
+    struct Carried;
+
+    impl Drop for Carried {
+        fn drop(&mut self) {
+            panic!("freeing what a panic carried");
+        }
+    }
+
+    fn fails<T>() -> T {
+        std::panic::panic_any(Carried)
+    }
+
+    #[test]
+    fn a_panic_that_panics_again_goes_no_further_wherever_wgpu_is_called() {
+        let Err(opened) = opening(fails::<()>) else {
+            panic!("opening a device");
+        };
+        assert_eq!(
+            opened.to_string(),
+            GpuError::Device("the GPU library failed: it gave no reason".to_owned()).to_string()
+        );
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("SKIPPED a_panic_that_panics_again: no wgpu adapter on this machine");
+            return;
+        };
+        let compiling = gpu.compiled(fails::<Result<(), GpuError>>).unwrap_err();
+        assert_eq!(
+            compiling.to_string(),
+            "the GPU refused it: compiling failed: it gave no reason"
+        );
+        // The thread that compiles outlives it, and so does the device.
+        assert_eq!(gpu.compiled(|| Ok(1)), Ok(1));
+        drop(Contained::new(Carried));
+        assert!(gpu.checked(fails::<()>).is_err());
+        let buffer = gpu.buffer(16, BufferUsage::STORAGE);
+        let read = buffer.and_then(|buffer| gpu.read_buffer(&buffer, 0, 16));
+        assert!(read.is_err(), "the device is lost");
+    }
+
+    #[test]
+    fn every_adapter_is_a_candidate_once_and_the_one_a_device_opens_on_the_first() {
+        let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+        for power in [Power::Low, Power::High] {
+            let found: Vec<Found> = candidates(power).collect();
+            let Some(first) = found.first() else {
+                eprintln!("SKIPPED every_adapter_is_a_candidate: no wgpu adapter on this machine");
+                return;
+            };
+            assert_eq!(candidates(power).next().map(|found| found.key), Some(first.key.clone()));
+            for (index, one) in found.iter().enumerate() {
+                assert!(found[..index].iter().all(|other| other.key != one.key), "{:?}", one.key);
+            }
+        }
+    }
+
+    #[test]
+    fn the_environments_backends_are_the_only_ones_a_device_opens_through() {
+        let reached =
+            |named| -> Vec<wgpu::Backends> { instances(named).into_iter().map(|(_, backends)| backends).collect() };
+        assert_eq!(reached(None), [wgpu::Backends::PRIMARY, wgpu::Backends::GL]);
+        for named in [
+            wgpu::Backends::GL,
+            wgpu::Backends::VULKAN,
+            wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        ] {
+            assert_eq!(reached(Some(named)), [named]);
+        }
+    }
+
+    /// The environment is read once a process, so this is run again in one of its own.
+    #[test]
+    fn a_device_the_environment_puts_on_opengl_keeps_the_gate() {
+        const NAME: &str = "gpu::tests::a_device_the_environment_puts_on_opengl_keeps_the_gate";
+        if std::env::var("WGPU_BACKEND").as_deref() != Ok("gl") {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("WGPU_BACKEND", "gl")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        match Gpu::headless() {
+            Ok(gpu) => {
+                assert_eq!(gpu.info().backend, "gl");
+                let buffer = gpu.buffer(16, BufferUsage::STORAGE).unwrap();
+                assert_eq!(gpu.read_buffer(&buffer, 0, 16).unwrap(), [0; 16]);
+            }
+            Err(problem) => eprintln!("SKIPPED the device on OpenGL: {problem}"),
+        }
+        assert!(gate::kept(), "before anything of OpenGL's is reached");
+    }
+
+    #[test]
+    fn a_device_goes_in_the_middle_of_its_loads_and_compiles() {
+        use std::fmt::Write as _;
+
+        let file = std::env::current_exe().unwrap();
+        for round in 0..8 {
+            let Ok(gpu) = Gpu::headless() else {
+                eprintln!("SKIPPED a_device_goes: no wgpu adapter on this machine");
+                return;
+            };
+            let gpu = Arc::new(gpu);
+            let size = LOAD_CHUNK * 2;
+            let buffer = Arc::new(gpu.buffer(size, BufferUsage::STORAGE).unwrap());
+            let held = std::fs::metadata(&file).unwrap().len() / 4 * 4;
+            let loads: Vec<_> = (0..3)
+                .map(|_| {
+                    let file = std::fs::File::open(&file).unwrap();
+                    gpu.load_file(&buffer, 0, file, 0, size.min(held)).unwrap()
+                })
+                .collect();
+            let compiling = Arc::clone(&gpu);
+            let thread = std::thread::spawn(move || {
+                let mut source = String::new();
+                write!(source, "@compute @workgroup_size({}) fn main() {{}}", round + 1).unwrap();
+                let device = (*compiling.device).clone();
+                compiling.compiled(move || {
+                    checked_on(&device, || {
+                        drop(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: None,
+                            source: wgpu::ShaderSource::Wgsl(source.into()),
+                        }));
+                    })
+                })
+            });
+            drop(buffer);
+            // On some rounds the script's loads go first, on the others the device.
+            if round % 2 == 0 {
+                drop(loads);
+                drop(gpu);
+            } else {
+                drop(gpu);
+                for load in loads {
+                    assert!(load.wait().is_ok() || load.poll().is_err());
+                }
+            }
+            thread.join().unwrap().unwrap();
+        }
     }
 
     #[test]

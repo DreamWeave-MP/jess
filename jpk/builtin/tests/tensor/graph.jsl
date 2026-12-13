@@ -1167,6 +1167,32 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
   end)
 
+  suite.it('multiplies every position of a run beside what a workgroup takes at once', function()
+    -- A run of several takes sixteen positions of these weights at a time, and the rows a run writes
+    -- end with it, whatever the last sixteen would take.
+    local weights = matrix('f32', 5, 12, 1)
+    local rows = matrix('f32', 40, 12, 1)
+    for _, positions in { 2, 15, 16, 17, 31, 33 } do
+      local graph = engine:graph { positions = positions, capacity = positions }
+      graph:keep(graph:matmul('answers', graph:lookup('rows', rows.tensor), weights.tensor))
+      local model = graph:compile()
+      local runs = [for now in { 1, 2, 14, 15, 16, 17, 18, 31, 32, 33 } if now <= positions => now]
+      for _, now in runs do
+        local given = [for index in range(1, now) => (index * 7 + now) % 40]
+        model:run(given, 0)
+        local input = oracle.lookup('f32', rows.bytes, 0, 12, given)
+        local expected, sizes = oracle.multiply('f32', weights.bytes, 0, 5, 12, input)
+        local found = model:read 'answers'
+        for index, want in expected do
+          local apart = math.abs(buffer.readf32(found, (index - 1) * 4) - want)
+          if not (apart <= 20 * Unit * sizes[index]) then
+            error(`{now} of {positions} positions: number {index} is {apart} from {want}`)
+          end
+        end
+      end
+    end
+  end)
+
   suite.it('refuses a batch a position, a compiled graph more nodes, and a means any assignment', function()
     local weights = matrix('f32', 4, 4, 1)
     local graph = engine:graph { name = 'strict', batch = 4 }
@@ -1205,6 +1231,41 @@ suite.describe('@jess/tensor graphs on a GPU', function()
 
     model:run(2)
     model:run(2, 0)
+  end)
+
+  suite.it('keeps what a model runs, and not every kernel there ever was', function()
+    local weights = matrix('f32', 8, 8, 1)
+    local function graphOfColumns(columns: number): tensor.Model
+      local graph = engine:graph { positions = 1, capacity = 1 }
+      local rows = tensor.view(weights.tensor.buffer, 0, 'f32', { 1, columns })
+      graph:keep(graph:chain('scaled', { graph:lookup('rows', rows) }, { { 'scale', 2 } }))
+      return graph:compile()
+    end
+
+    local kept = graphOfColumns(1)
+    local before, made = device.live.pipelines, device.made.pipelines
+    for columns = 2, 64 do
+      graphOfColumns(columns):run({ 0 }, 0)
+    end
+
+    -- Beside what was there, the engine's last 64.
+    local most = before + 64
+    expect(device.made.pipelines - made > 100).toBe(true)
+    -- Luau collects as it allocates.
+    local tries = 0
+    while device.live.pipelines > most and tries < 20000 do
+      table.create(4096, tries)
+      tries += 1
+    end
+
+    if device.live.pipelines > most then
+      error(`{device.live.pipelines} pipelines are still alive, of {device.made.pipelines} made`)
+    end
+
+    local compiled = device.pipelines.compiled
+    graphOfColumns(1):run({ 0 }, 0)
+    kept:run({ 0 }, 0)
+    expect(device.pipelines.compiled).toBe(compiled)
   end)
 
   suite.it('refuses positions past what it has room for', function()

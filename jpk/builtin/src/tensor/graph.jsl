@@ -38,11 +38,11 @@ export type Options = {
   --- Whether its plans time each pass, for `GpuPlan:timings`, which costs every run time on the CPU.
   timed: boolean?,
   --- Whether a multiply of a run of many positions may keep its sums as halves where that is the
-  --- faster, by a device's own matrices: they round to 11 bits at every product, and past 65504 are an
-  --- infinity.
+  --- faster, by a device's own matrices: they round to 11 bits at every addition, and from 65520 are
+  --- an infinity.
   halfSums: boolean?,
   --- Whether attention keeps its keys and values as halves where the device unpacks them: half the
-  --- memory and half the reading, each rounded to 11 bits, and one past 65504 a NaN.
+  --- memory and half the reading, each rounded to 11 bits, and one of size 65520 and up a NaN.
   halfCache: boolean?,
   --- The most the graph may ask for: 4096 nodes, 16384 passes, and 4 GiB by default.
   limits: Limits?,
@@ -85,10 +85,13 @@ export type Recurrent = {
 
 export type Window = { first: number, rows: number, range: GpuBufferRange, word: number, phase: number }
 
+--- A kernel's pipeline, and the number each name its program binds has.
+export type Made = { pipeline: GpuPipeline, numbers: { [string]: number } }
+
 export type Tools = {
   device: GpuDevice,
-  pipeline: (kernel: kernels.Kernel) -> GpuPipeline,
-  numbers: (kernel: kernels.Kernel) -> { [string]: number },
+  --- What the engine made of a kernel, the same for every kernel of its key while anything holds it.
+  make: (kernel: kernels.Kernel) -> Made,
   windows: (matrix: Weights) -> { Window },
   turns: (positions: number, dimensions: number, base: number) -> buffer,
   --- What `tensor.Engine` says of its subgroups.
@@ -192,9 +195,11 @@ export type Graph = {
 type Binding = GpuBuffer | GpuPlanRange | string
 
 --- What a run is made of: its slices, what each imports, what plan has each buffer, and the passes
---- whose workgroups follow the run.
+--- whose workgroups follow the run. What it was made of is held for as long as it may run, so that
+--- another graph of the same kernels compiles none of them.
 type Assembly = {
   plans: { GpuPlan },
+  made: { [string]: Made },
   imports: { { [string]: GpuBuffer | GpuTexture } },
   owner: { [string]: GpuPlan },
   moving: { { pass: Pass, kernel: kernels.Kernel, plan: GpuPlan, workgroups: { number } } },
@@ -1251,6 +1256,14 @@ local function graph(tools: Tools, options: Options): Graph
         error(`@jess/tensor: {title} is compiled already: one graph makes one model`)
       end
 
+      -- Held by name until the plans are made, so that what one step looks up the next finds.
+      local making: { [string]: Made } = {}
+      local function make(kernel: kernels.Kernel): Made
+        local found = making[kernel.key] or tools.make(kernel)
+        making[kernel.key] = found
+        return found
+      end
+
       -- A pass that writes halves beside a value that no other pass of a run of several reads, and
       -- the graph doesn't keep, writes only the halves there. How many of those passes bind each
       -- value is counted once, so that this looks at each pass's bindings once.
@@ -1260,7 +1273,7 @@ local function graph(tools: Tools, options: Options): Graph
           continue
         end
 
-        local numbers, named = tools.numbers(pass.kernel), {}
+        local numbers, named = make(pass.kernel).numbers, {}
         for name, given in pass.bindings do
           if type(given) == 'string' and numbers[name] ~= nil and not named[given] then
             named[given] = true
@@ -1405,7 +1418,7 @@ local function graph(tools: Tools, options: Options): Graph
 
       local function describe(pass: Pass, alone: boolean, written: { [string]: boolean }): GpuPlanPass
         local kernel = kernelOf(pass, alone)
-        local numbers = tools.numbers(kernel)
+        local numbers = make(kernel).numbers
         local bound: { [number]: GpuBuffer | GpuPlanRange | string | GpuTexture | GpuSampler } = {}
         local reads: { GpuPlanLevel }, storage: { GpuPlanStorage } = {}, {}
         local reading: { [string]: boolean } = {}
@@ -1440,7 +1453,7 @@ local function graph(tools: Tools, options: Options): Graph
         return {
           name = pass.name,
           kind = 'compute',
-          pipeline = tools.pipeline(kernel),
+          pipeline = make(kernel).pipeline,
           pass = bound,
           reads = reads,
           storage = storage,
@@ -1452,7 +1465,7 @@ local function graph(tools: Tools, options: Options): Graph
       local function assemble(alone: boolean): Assembly
         local most = if alone then 1 else positions
         local written: { [string]: boolean } = {}
-        local made: Assembly = { plans = {}, imports = {}, owner = {}, moving = {} }
+        local made: Assembly = { plans = {}, made = {}, imports = {}, owner = {}, moving = {} }
         for _, part in if alone then steps else sliced do
           local described: { GpuPlanPass } = {}
           local used: { [string]: boolean } = {}
@@ -1463,7 +1476,9 @@ local function graph(tools: Tools, options: Options): Graph
 
             table.insert(described, describe(pass, alone, written))
             -- What its kernel binds: a pass may name a buffer only its other kernel does.
-            local numbers = tools.numbers(kernelOf(pass, alone))
+            local kernel = kernelOf(pass, alone)
+            local numbers = make(kernel).numbers
+            made.made[kernel.key] = make(kernel)
             for binding, given in pass.bindings do
               if type(given) == 'string' and numbers[binding] then
                 used[given] = true
