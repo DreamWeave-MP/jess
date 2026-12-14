@@ -202,12 +202,15 @@ separated_literal_suffix = "warn"
 # as_conversions = "warn"
 
 # Full debug info made target/ balloon past 40 GB. Line tables keep backtraces readable; dependencies
-# get none.
+# get none. Dependencies, l3i's Luau included, build at opt-level 1: without the verified
+# toolchain's LTO nothing else optimizes them, and the suite ran 755 s instead of 314 s; jess itself
+# stays at 0, so an edit rebuilds as fast as before.
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 # Whole-program optimization: about 7% faster and 8% less CPU on the representative CLI workload, for a slower build.
 [profile.release]

@@ -414,7 +414,7 @@ pub(crate) fn host_table(runtime: &Runtime, read: bool, write: bool) -> l3i::Res
     })?;
     let builtin = runtime.bind_function("jess.package.builtin", |call: &Call<'_>| {
         crate::lua::lua::push_table(call, 0, crate::lua::builtin::FILES.len(), |frame, files| {
-            for (path, source) in crate::lua::builtin::FILES {
+            for (path, source) in crate::lua::builtin::files() {
                 files.raw_set_value(frame, path, source)?;
             }
             Ok(())
@@ -904,7 +904,8 @@ pub(crate) fn bootstrap<T: serde::de::DeserializeOwned + Serialize>(
     let workspaces = crate::lua::stdlib::host_workspaces(runtime)?;
     let images = crate::lua::stdlib::host_images(runtime)?;
     let stack = runtime.stack();
-    let chunk = jess.load(&stack, BOOTSTRAP_CHUNK, BOOTSTRAP.as_bytes())?;
+    let bootstrap = crate::lua::embedded::source("src/lua/stdlib/bootstrap.jsl", BOOTSTRAP);
+    let chunk = jess.load(&stack, BOOTSTRAP_CHUNK, bootstrap.as_bytes())?;
     let entries: Table = chunk.invoke(&stack, (&packages, &workspaces, &images))?;
     let function: Function = entries.get(&stack, entry)?;
     function

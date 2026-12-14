@@ -28,6 +28,7 @@ pub mod builtin;
 pub mod check;
 mod convert;
 pub mod document;
+mod embedded;
 mod files;
 mod gc;
 mod gpu;

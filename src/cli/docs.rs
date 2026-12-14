@@ -8,7 +8,10 @@ use std::io::Write;
 
 use clap::Args;
 
-include!(concat!(env!("OUT_DIR"), "/guide.rs"));
+#[path = "guide.rs"]
+mod guide;
+
+use guide::PAGES;
 
 #[derive(Debug, Args)]
 pub struct DocsArgs {

@@ -2,7 +2,12 @@ name: Corprus Crucible Manufacturing
 
 on:
   workflow_dispatch:
+  # A pull request that changes only what no build, test or package reads runs nothing: recorded
+  # benchmark results, and the governance text the docs workflow publishes.
   pull_request:
+    paths-ignore:
+      - "tools/bench/results/**"
+      - "GOVERNANCE.md"
   push:
     branches: main
     tags: ["*"]
