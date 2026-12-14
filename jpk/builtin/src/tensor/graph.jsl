@@ -1380,6 +1380,16 @@ local function graph(tools: Tools, options: Options): Graph
         end
       end
 
+      -- A pass that takes a workgroup a row, of more rows than a device runs at once.
+      local mostWorkgroups = device.limits.workgroups
+      for _, pass in passes do
+        local rows = pass.rows or if pass.each then positions else 1
+        local widest = math.max(table.unpack(pass.kernel.workgroups(rows, capacity)))
+        if widest > mostWorkgroups then
+          fail(pass.name, `{rows} rows take {widest} workgroups, and this device runs at most {mostWorkgroups} of them`)
+        end
+      end
+
       -- What the plans hold at once: what is kept or crosses slices, all the while, and in each plan,
       -- each other buffer from the first pass that uses it to the last, which the plan lets share
       -- memory with those of its own size that no pass uses beside it. So of each size there are as

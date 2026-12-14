@@ -1167,6 +1167,20 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
   end)
 
+  suite.it('refuses more rows than a device has workgroups for, where a pass takes one a row', function()
+    local most = device.limits.workgroups
+    local function scaled(batch: number): tensor.Graph
+      local graph = engine:graph { name = 'long', batch = batch }
+      graph:keep(graph:chain('scaled', { graph:input('rows', 1) }, { { 'scale', 2 } }))
+      return graph
+    end
+
+    scaled(most):compile()
+    expect(function() scaled(most + 1):compile() end).toThrow(
+      `long's scaled: {most + 1} rows take {most + 1} workgroups, and this device runs at most {most} of them`
+    )
+  end)
+
   suite.it('counts each size its values have apart, as the plans hold them', function()
     local rows = matrix('f32', 8, 64, 1)
     local widths = [for index in range(0, 6) => 64 - index * 8]

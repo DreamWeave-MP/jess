@@ -676,7 +676,9 @@ the next write. A graph that looks nothing up runs `model:run(count, position)` 
 sequence those rows fall, for its cache: it never moves where in what was written a run starts. A
 graph made with `batch` instead of `positions` and `capacity` holds that many rows, each apart from
 the others: no position, which a run of it refuses, no cache, and no attention, which it refuses
-too. A graph takes no node, and keeps no value, once it is compiled.
+too. A graph takes no node, and keeps no value, once it is compiled. A node that takes a workgroup a
+row, as all but `matmul`, `dense`, `transpose`, and `means` do, runs at most `device.limits.workgroups` rows, 65,535 on most
+devices: compiling a graph with room for more names the node.
 
 Most values have a row for each position of a run, or one row. `transpose` and `means` make values
 with a number of rows of their own: the columns of what they were given, or the groups. Those go on
