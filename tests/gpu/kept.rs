@@ -75,7 +75,7 @@ fn a_kept_buffer_sized_by_the_viewport_holds_a_frame() {
     let pixels = graph
         .add("pixels", ResourceDesc::Buffer(image), ResourceOrigin::Kept)
         .unwrap();
-    let orange = LoadOp::Clear(ClearValue::Color([1.0, 0.5, 0.0, 1.0]));
+    let orange = LoadOp::Clear(ClearValue::Color([1.0, 0.6, 0.0, 1.0]));
     graph
         .add_pass(pass(PassKind::Mesh, "clear").write(PassOutput::color(color, orange, StoreOp::Store)))
         .unwrap();
@@ -99,7 +99,7 @@ fn a_kept_buffer_sized_by_the_viewport_holds_a_frame() {
     gpu.run(&plan, &DrawSets::new(), &[]).unwrap();
     let read = gpu.read_kept(&plan, "pixels", 0, 0).unwrap();
     assert_eq!(read.len(), 256 * 16);
-    assert_eq!(read[256 * 15..256 * 15 + 4], [255, 128, 0, 255]);
+    assert_eq!(read[256 * 15..256 * 15 + 4], [255, 153, 0, 255]);
 
     let small = plan.resized(&gpu, Extent { width: 8, height: 4 }).unwrap();
     assert_eq!(small.buffer_bytes("pixels").unwrap(), 256 * 4);

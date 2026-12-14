@@ -42,8 +42,8 @@ fn comparisons_choose_between_values() {
         "let e0 = input.v_shade < 0.5;",
         "let e1 = input.v_layer >= 2u;",
         "let e2 = !(e0);",
-        "let e3 = e2 || e1;",
-        "let e4 = e3 && e0;",
+        "let e3 = e2 | e1;",
+        "let e4 = e3 & e0;",
         "let e5 = e4 == e3;",
         "let e6 = select(vec4<f32>(0.0, 0.0, 1.0, 1.0), vec4<f32>(1.0, 0.0, 0.0, 1.0), e5);",
     ] {

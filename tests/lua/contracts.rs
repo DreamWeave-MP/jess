@@ -178,6 +178,7 @@ fn the_types_cover_exactly_the_kernel_s_modules() {
             "@jess/sharedBuffer",
             "@jess/sse",
             "@jess/style",
+            "@jess/tensor",
             "@jess/test",
             "@jess/timer",
             "@jess/websocket",

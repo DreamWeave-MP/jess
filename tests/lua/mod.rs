@@ -17,3 +17,5 @@ mod script_support;
 mod shader;
 mod shared_buffer_native;
 mod stdlib;
+#[cfg(feature = "gpu")]
+mod tensor;

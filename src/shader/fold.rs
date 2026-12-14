@@ -162,7 +162,25 @@ impl Program {
 fn forward_statements(block: &mut [Statement], forward: &[ExpressionId]) {
     for statement in block {
         match statement {
-            Statement::Emit(_) | Statement::Discard { .. } => {}
+            Statement::Emit(_)
+            | Statement::Barrier { .. }
+            | Statement::MatrixClear { .. }
+            | Statement::MatrixProduct { .. }
+            | Statement::Discard { .. } => {}
+            Statement::SharedWrite { index, value, .. } => {
+                *index = forward[index.index()];
+                *value = forward[value.index()];
+            }
+            Statement::MatrixAdd { left_at, right_at, .. } => {
+                for value in left_at.iter_mut().chain(right_at) {
+                    *value = forward[value.index()];
+                }
+            }
+            Statement::MatrixWrite { at, .. } | Statement::FactorLoad { at, .. } => {
+                for value in at {
+                    *value = forward[value.index()];
+                }
+            }
             Statement::Store { value, .. } => *value = forward[value.index()],
             Statement::Write { place, value, .. } | Statement::Atomic { place, value, .. } => {
                 place.rewrite_indices(|index| *index = forward[index.index()]);

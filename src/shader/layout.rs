@@ -97,19 +97,19 @@ impl StructLayout {
         let (mut end, mut align) = (0u32, 1u32);
         for &position in &order {
             let (extent, stride) = members[position as usize];
-            let offset = end.next_multiple_of(extent.align);
+            let offset = up(end, extent.align);
             layouts[position as usize] = MemberLayout {
                 offset,
                 size: extent.size,
                 align: extent.align,
                 stride,
             };
-            end = offset + extent.size;
+            end = offset.saturating_add(extent.size);
             align = align.max(extent.align);
         }
         StructLayout {
             align,
-            size: end.next_multiple_of(align),
+            size: up(end, align),
             members: layouts,
             order,
         }
@@ -128,10 +128,15 @@ fn element_extent(element: Element, structs: &[StructLayout]) -> Extent {
     }
 }
 
+/// `size` up to a multiple of `align`, or the largest there is: validation refuses what comes near.
+fn up(size: u32, align: u32) -> u32 {
+    size.checked_next_multiple_of(align).unwrap_or(u32::MAX)
+}
+
 /// The bytes from one element of an array to the next.
 fn element_stride(element: Element, structs: &[StructLayout]) -> u32 {
     let extent = element_extent(element, structs);
-    extent.size.next_multiple_of(extent.align)
+    up(extent.size, extent.align)
 }
 
 /// A member's extent with Jess's rule applied, and its stride if it is an array.
@@ -142,7 +147,7 @@ fn member_extent(ty: DataType, structs: &[StructLayout]) -> (Extent, Option<u32>
             let extent = element_extent(Element::Struct(id), structs);
             let padded = Extent {
                 align: extent.align.next_multiple_of(16),
-                size: extent.size.next_multiple_of(16),
+                size: up(extent.size, 16),
             };
             (padded, None)
         }

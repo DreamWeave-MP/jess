@@ -192,9 +192,17 @@ fn script_to_run() -> Option<(std::path::PathBuf, Vec<String>)> {
 /// Leaves `runtime` and what came out of it for the process's exit to reclaim.
 ///
 /// The exit comes right after, and freeing a whole load order piece by piece only delays it. What
-/// buffers and needs closing to finish (a writer a script never closed) is closed first.
+/// buffers and needs closing to finish (a writer a script never closed) is closed first. A run
+/// that opened a GPU is freed instead, its devices with it: a GPU driver works on threads of its
+/// own, and an exit with a device alive tears the driver down under them.
 pub fn leave<T>(runtime: l3i::Runtime, values: T) {
     runtime.shutdown();
+    #[cfg(feature = "gpu")]
+    if jess::gpu::opened() {
+        drop(values);
+        drop(runtime);
+        return;
+    }
     std::mem::forget((runtime, values));
 }
 

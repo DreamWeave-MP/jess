@@ -4,8 +4,9 @@
 //! which window system made the window. Each frame takes the surface's next image as a jess
 //! [`Texture`], which a pass or a plan draws into like any target, and presents it.
 
+use super::contained::Contained;
 use super::texture::{TextureDesc, TextureShape, TextureUsage};
-use super::{Gpu, GpuError, Texture};
+use super::{Gpu, GpuError, Texture, guarded};
 use crate::render::TextureFormat;
 
 /// When a presented image reaches the screen.
@@ -31,7 +32,7 @@ const FORMATS: [TextureFormat; 4] = [
 pub struct Surface {
     /// None between losing the surface and making it again, which is tried every frame until it
     /// works.
-    raw: Option<wgpu::Surface<'static>>,
+    raw: Option<Contained<wgpu::Surface<'static>>>,
     config: wgpu::SurfaceConfiguration,
     format: TextureFormat,
     /// The present modes the surface offers, as it said when it was made.
@@ -54,7 +55,7 @@ impl std::fmt::Debug for Surface {
 /// One image of a surface, drawn into and then presented.
 #[derive(Debug)]
 pub struct SurfaceFrame {
-    raw: wgpu::SurfaceTexture,
+    raw: Contained<wgpu::SurfaceTexture>,
     texture: Texture,
 }
 
@@ -87,7 +88,7 @@ impl Gpu {
         W: Into<wgpu::SurfaceTarget<'static>> + Clone + Send + 'static,
     {
         let raw = self.raw_surface(window.clone().into())?;
-        let capabilities = raw.get_capabilities(&self.adapter);
+        let capabilities = guarded(&self.device, || raw.get_capabilities(&self.adapter))?;
         if capabilities.formats.is_empty() {
             return Err(GpuError::Device("the adapter can't present to this window".to_owned()));
         }
@@ -129,15 +130,16 @@ impl Gpu {
         })
     }
 
-    fn raw_surface(&self, window: wgpu::SurfaceTarget<'static>) -> Result<wgpu::Surface<'static>, GpuError> {
-        self.instance
-            .create_surface(window)
+    fn raw_surface(&self, window: wgpu::SurfaceTarget<'static>) -> Result<Contained<wgpu::Surface<'static>>, GpuError> {
+        guarded(&self.device, || self.instance.create_surface(window))?
+            .map(Contained::new)
             .map_err(|problem| GpuError::Device(format!("no surface on the window: {problem}")))
     }
 
     /// Presents `frame`: what was drawn into it reaches the window.
     pub fn present(&self, frame: SurfaceFrame) {
-        self.queue.present(frame.raw);
+        // A frame that can't be shown is the next one's error.
+        drop(guarded(&self.device, || self.queue.present(frame.raw.into_inner())));
     }
 }
 
@@ -216,8 +218,8 @@ impl Surface {
             self.remake(gpu)?;
             return Ok(None);
         };
-        let raw = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(raw) | wgpu::CurrentSurfaceTexture::Suboptimal(raw) => raw,
+        let raw = match guarded(&gpu.device, || surface.get_current_texture())? {
+            wgpu::CurrentSurfaceTexture::Success(raw) | wgpu::CurrentSurfaceTexture::Suboptimal(raw) => Contained::new(raw),
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
             wgpu::CurrentSurfaceTexture::Outdated => {
                 gpu.checked(|| surface.configure(&gpu.device, &self.config))?;
@@ -240,7 +242,7 @@ impl Surface {
             samples: 1,
             usage: TextureUsage::TARGET,
         };
-        let texture = Texture::wrap(gpu, raw.texture.clone(), desc);
+        let texture = guarded(&gpu.device, || Texture::wrap(gpu, raw.texture.clone(), desc))?;
         Ok(Some(SurfaceFrame { raw, texture }))
     }
 

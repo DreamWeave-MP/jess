@@ -1,5 +1,6 @@
 //! Samplers: how a shader reads a texture between and outside its texels.
 
+use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::{Gpu, GpuError};
 
@@ -78,7 +79,7 @@ pub struct SamplerDesc {
 /// A way of reading textures.
 #[derive(Debug)]
 pub struct Sampler {
-    pub(crate) raw: wgpu::Sampler,
+    pub(crate) raw: Contained<wgpu::Sampler>,
     desc: SamplerDesc,
     _live: Token,
 }
@@ -124,7 +125,7 @@ impl Gpu {
             })
         })?;
         Ok(Sampler {
-            raw,
+            raw: Contained::new(raw),
             desc: *desc,
             _live: self.live.token(Kind::Sampler),
         })

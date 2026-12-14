@@ -169,8 +169,8 @@ fn textures_are_read_at_levels_by_texel_and_asked_their_size() {
         "textureDimensions(t_material_fog)",
         "textureNumLevels(t_material_height)",
         "textureNumLayers(t_material_decals)",
-        "textureLoad(t_material_ids, e6, 0u)",
-        "textureLoad(t_material_decals, e6, e9, 0u)",
+        "textureLoad(t_material_ids, e6, i32(0u))",
+        "textureLoad(t_material_decals, e6, e9, i32(0u))",
         "textureSampleBias(t_material_height, s_pass_linear, input.v_uv, -0.5)",
     ] {
         assert!(module.source.contains(line), "no {line:?} in:\n{}", module.source);

@@ -182,6 +182,7 @@ jess app.jsw                                   # anywhere, offline, no workspace
 - `jess.http`: [`@jess/http`](@/docs/api/http.md) and [`@jess/sse`](@/docs/api/sse.md).
 - `jess.net`: [`@jess/net`](@/docs/api/net.md) and [`@jess/websocket`](@/docs/api/websocket.md).
 - `jess.render`: [`@jess/render`](@/docs/api/render.md), `@jess/render/camera`, and `@jess/render/cull`.
+- `jess.tensor`: [`@jess/tensor`](@/docs/api/tensor.md).
 
 Its tests ship in it.
 

@@ -4,7 +4,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::shader::flow::{LocalId, Stage};
+use crate::shader::flow::{LocalId, SharedId, Stage};
 use crate::shader::interface::{AttributeId, Frequency, ResourceId, StorageId};
 use crate::shader::types::Type;
 
@@ -241,6 +241,8 @@ pub enum PlaceRoot {
     Uniform(Frequency),
     /// A storage buffer; the first step is an index, of an element.
     Storage(StorageId),
+    /// An array a workgroup shares, in the compute stage; the first step is an index.
+    Shared(SharedId),
 }
 
 /// One step into a struct or an array.
@@ -386,7 +388,9 @@ impl BinaryOperator {
         }
     }
 
-    /// The operator as WGSL writes it.
+    /// The operator as WGSL writes it. `And` and `Or` are `&` and `|`, which don't short-circuit:
+    /// nothing an expression does has an effect, and naga takes `&&` and `||` for a branch through a
+    /// local, which it holds to vary wherever a matrix is.
     #[must_use]
     pub fn symbol(self) -> &'static str {
         match self {
@@ -400,11 +404,9 @@ impl BinaryOperator {
             BinaryOperator::LessEqual => "<=",
             BinaryOperator::Greater => ">",
             BinaryOperator::GreaterEqual => ">=",
-            BinaryOperator::And => "&&",
-            BinaryOperator::Or => "||",
             BinaryOperator::Remainder => "%",
-            BinaryOperator::BitAnd => "&",
-            BinaryOperator::BitOr => "|",
+            BinaryOperator::And | BinaryOperator::BitAnd => "&",
+            BinaryOperator::Or | BinaryOperator::BitOr => "|",
             BinaryOperator::BitXor => "^",
             BinaryOperator::ShiftLeft => "<<",
             BinaryOperator::ShiftRight => ">>",
@@ -445,7 +447,7 @@ impl UnaryOperator {
     }
 }
 
-/// A built-in function. Its name is the one Luau and WGSL both give it.
+/// A built-in function. Its name is the one Luau gives it, and WGSL too, but for the bitcasts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Function {
     /// The smaller of two values, per component.
@@ -532,11 +534,54 @@ pub enum Function {
     Dpdy,
     /// `abs(dpdx(value)) + abs(dpdy(value))`. Fragment stage only.
     Fwidth,
+    /// The hyperbolic sine, per component.
+    Sinh,
+    /// The hyperbolic cosine, per component.
+    Cosh,
+    /// The hyperbolic tangent, per component.
+    Tanh,
+    /// `a * b + c`, per component, rounded once or twice as the device likes.
+    Fma,
+    /// An integer's bits read as floats, per component.
+    BitcastFloat,
+    /// A value's bits read as signed integers, per component.
+    BitcastInt,
+    /// A value's bits read as unsigned integers, per component.
+    BitcastUInt,
+    /// Two floats as halves in a `UInt`, the first in the low bits.
+    Pack2x16Float,
+    /// The two halves in a `UInt`, the low bits first, as a `Vec2f`.
+    Unpack2x16Float,
+    /// The four signed bytes in a `UInt`, the low bits first, as a `Vec4i`.
+    Unpack4xI8,
+    /// The four unsigned bytes in a `UInt`, the low bits first, as a `Vec4u`.
+    Unpack4xU8,
+    /// The dot product of the four signed bytes in each of two `UInt`s, an `Int`.
+    Dot4I8Packed,
+    /// The dot product of the four unsigned bytes in each of two `UInt`s, a `UInt`.
+    Dot4U8Packed,
+    /// `count` bits of an integer from `offset`, per component; an `Int`'s keep their sign.
+    ExtractBits,
+    /// An integer with `count` bits from `offset` taken from another's low bits, per component.
+    InsertBits,
+    /// How many bits of an integer are set, per component.
+    CountOneBits,
+    /// Where an integer's highest bit that isn't its sign is, per component.
+    FirstLeadingBit,
+    /// The sum of a value over every invocation of the subgroup, per component. Compute stage only,
+    /// where the whole workgroup is.
+    SubgroupAdd,
+    /// The largest of a value over every invocation of the subgroup, per component. Compute stage
+    /// only, where the whole workgroup is.
+    SubgroupMax,
+    /// A value as the invocation of the subgroup whose index there is this one's, exclusive-or a
+    /// `UInt` mask, holds it. Compute stage only, where the whole workgroup is.
+    SubgroupShuffleXor,
 }
 
 impl Function {
     /// Every function, in the order the docs list them.
-    pub const ALL: [Function; 42] = [
+    pub const ALL: [Function; 62] = [
         Function::Min,
         Function::Max,
         Function::Clamp,
@@ -579,9 +624,29 @@ impl Function {
         Function::Dpdx,
         Function::Dpdy,
         Function::Fwidth,
+        Function::Sinh,
+        Function::Cosh,
+        Function::Tanh,
+        Function::Fma,
+        Function::BitcastFloat,
+        Function::BitcastInt,
+        Function::BitcastUInt,
+        Function::Pack2x16Float,
+        Function::Unpack2x16Float,
+        Function::Unpack4xI8,
+        Function::Unpack4xU8,
+        Function::Dot4I8Packed,
+        Function::Dot4U8Packed,
+        Function::ExtractBits,
+        Function::InsertBits,
+        Function::CountOneBits,
+        Function::FirstLeadingBit,
+        Function::SubgroupAdd,
+        Function::SubgroupMax,
+        Function::SubgroupShuffleXor,
     ];
 
-    /// The function's name, as Luau, errors, and WGSL write it.
+    /// The function's name, as Luau and errors write it, and WGSL, but for the bitcasts.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -627,6 +692,26 @@ impl Function {
             Function::Dpdx => "dpdx",
             Function::Dpdy => "dpdy",
             Function::Fwidth => "fwidth",
+            Function::Sinh => "sinh",
+            Function::Cosh => "cosh",
+            Function::Tanh => "tanh",
+            Function::Fma => "fma",
+            Function::BitcastFloat => "bitcastFloat",
+            Function::BitcastInt => "bitcastInt",
+            Function::BitcastUInt => "bitcastUint",
+            Function::Pack2x16Float => "pack2x16float",
+            Function::Unpack2x16Float => "unpack2x16float",
+            Function::Unpack4xI8 => "unpack4xI8",
+            Function::Unpack4xU8 => "unpack4xU8",
+            Function::Dot4I8Packed => "dot4I8Packed",
+            Function::Dot4U8Packed => "dot4U8Packed",
+            Function::ExtractBits => "extractBits",
+            Function::InsertBits => "insertBits",
+            Function::CountOneBits => "countOneBits",
+            Function::FirstLeadingBit => "firstLeadingBit",
+            Function::SubgroupAdd => "subgroupAdd",
+            Function::SubgroupMax => "subgroupMax",
+            Function::SubgroupShuffleXor => "subgroupShuffleXor",
         }
     }
 
@@ -642,8 +727,17 @@ impl Function {
             | Function::Dot
             | Function::Cross
             | Function::Distance
-            | Function::Reflect => 2,
-            Function::Clamp | Function::Smoothstep | Function::Mix | Function::Refract => 3,
+            | Function::Reflect
+            | Function::Dot4I8Packed
+            | Function::Dot4U8Packed
+            | Function::SubgroupShuffleXor => 2,
+            Function::Clamp
+            | Function::Smoothstep
+            | Function::Mix
+            | Function::Refract
+            | Function::Fma
+            | Function::ExtractBits => 3,
+            Function::InsertBits => 4,
             _ => 1,
         }
     }
@@ -652,6 +746,15 @@ impl Function {
     #[must_use]
     pub fn needs_derivatives(self) -> bool {
         matches!(self, Function::Dpdx | Function::Dpdy | Function::Fwidth)
+    }
+
+    /// Whether it works over the invocations of a subgroup together, which not every device can.
+    #[must_use]
+    pub fn is_subgroup(self) -> bool {
+        matches!(
+            self,
+            Function::SubgroupAdd | Function::SubgroupMax | Function::SubgroupShuffleXor
+        )
     }
 }
 
@@ -755,11 +858,20 @@ pub enum Builtin {
     WorkgroupId,
     /// How many workgroups the dispatch has, a `Vec3u`. Compute stage only.
     NumWorkgroups,
+    /// How many invocations a subgroup has, a `UInt`, the same for all of them. Compute stage only.
+    SubgroupSize,
+    /// The invocation's index within its subgroup, a `UInt`. Compute stage only.
+    SubgroupInvocationId,
+    /// Which of its workgroup's subgroups the invocation is in, a `UInt`, counting from 0: the same
+    /// for every invocation of a subgroup. Compute stage only.
+    SubgroupId,
+    /// How many subgroups the workgroup has, a `UInt`. Compute stage only.
+    NumSubgroups,
 }
 
 impl Builtin {
     /// Every built-in value.
-    pub const ALL: [Builtin; 9] = [
+    pub const ALL: [Builtin; 13] = [
         Builtin::VertexIndex,
         Builtin::InstanceIndex,
         Builtin::Position,
@@ -769,6 +881,10 @@ impl Builtin {
         Builtin::LocalInvocationIndex,
         Builtin::WorkgroupId,
         Builtin::NumWorkgroups,
+        Builtin::SubgroupSize,
+        Builtin::SubgroupInvocationId,
+        Builtin::SubgroupId,
+        Builtin::NumSubgroups,
     ];
 
     /// Its name, as Luau and errors write it.
@@ -784,6 +900,10 @@ impl Builtin {
             Builtin::LocalInvocationIndex => "localInvocationIndex",
             Builtin::WorkgroupId => "workgroupId",
             Builtin::NumWorkgroups => "numWorkgroups",
+            Builtin::SubgroupSize => "subgroupSize",
+            Builtin::SubgroupInvocationId => "subgroupInvocationId",
+            Builtin::SubgroupId => "subgroupId",
+            Builtin::NumSubgroups => "numSubgroups",
         }
     }
 
@@ -791,7 +911,13 @@ impl Builtin {
     #[must_use]
     pub fn ty(self) -> Type {
         match self {
-            Builtin::VertexIndex | Builtin::InstanceIndex | Builtin::LocalInvocationIndex => Type::UInt,
+            Builtin::VertexIndex
+            | Builtin::InstanceIndex
+            | Builtin::LocalInvocationIndex
+            | Builtin::SubgroupSize
+            | Builtin::SubgroupInvocationId
+            | Builtin::SubgroupId
+            | Builtin::NumSubgroups => Type::UInt,
             Builtin::Position => Type::Vec4f,
             Builtin::FrontFacing => Type::Bool,
             Builtin::GlobalInvocationId | Builtin::LocalInvocationId | Builtin::WorkgroupId | Builtin::NumWorkgroups => {

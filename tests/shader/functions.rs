@@ -20,6 +20,7 @@ fn scalar(site: &mut Site<'_>, value: Value) -> Value {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one line or more per function
 fn every_function_lowers_to_wgsl_naga_accepts() {
     let mut builder = ProgramBuilder::new();
     let mut site = builder.site();
@@ -37,6 +38,7 @@ fn every_function_lowers_to_wgsl_naga_accepts() {
     let cell = varying(&mut site, "cell", Type::Vec3i);
     let count = read(&mut site, Frequency::Material, "count", Type::UInt);
     let basis = read(&mut site, Frequency::Material, "basis", Type::Mat3f);
+    let uv = read(&mut site, Frequency::Material, "uv", Type::Vec2f);
 
     let calls = [
         (Function::Min, vec![normal, shade]),
@@ -81,9 +83,28 @@ fn every_function_lowers_to_wgsl_naga_accepts() {
         (Function::Dpdx, vec![shade]),
         (Function::Dpdy, vec![normal]),
         (Function::Fwidth, vec![color]),
+        (Function::Sinh, vec![shade]),
+        (Function::Cosh, vec![normal]),
+        (Function::Tanh, vec![color]),
+        (Function::Fma, vec![normal, normal, normal]),
+        (Function::BitcastFloat, vec![cell]),
+        (Function::BitcastInt, vec![normal]),
+        (Function::BitcastUInt, vec![shade]),
+        (Function::Pack2x16Float, vec![uv]),
+        (Function::Unpack2x16Float, vec![count]),
+        (Function::Unpack4xI8, vec![count]),
+        (Function::Unpack4xU8, vec![count]),
+        (Function::Dot4I8Packed, vec![count, count]),
+        (Function::Dot4U8Packed, vec![count, count]),
+        (Function::ExtractBits, vec![cell, count, count]),
+        (Function::InsertBits, vec![cell, cell, count, count]),
+        (Function::CountOneBits, vec![cell]),
+        (Function::FirstLeadingBit, vec![count]),
     ];
+    // Subgroups work in the compute stage, and subgroups.rs calls them there.
     let called: Vec<Function> = calls.iter().map(|(function, _)| *function).collect();
-    assert_eq!(called, Function::ALL, "every function, in order");
+    let drawn: Vec<Function> = Function::ALL.into_iter().filter(|function| !function.is_subgroup()).collect();
+    assert_eq!(called, drawn, "every function, in order");
 
     let mut total = site.call(Function::Abs, &[count]).unwrap();
     total = scalar(&mut site, total);
@@ -111,12 +132,17 @@ fn every_function_lowers_to_wgsl_naga_accepts() {
         "transpose(u_material.f_basis)",
         "abs(u_material.f_count)",
         "fwidth(input.v_color)",
+        "bitcast<vec3<f32>>(input.v_cell)",
+        "bitcast<vec3<i32>>(input.v_normal)",
+        "bitcast<u32>(input.v_shade)",
+        "insertBits(input.v_cell, input.v_cell, u_material.f_count, u_material.f_count)",
     ] {
         assert!(module.source.contains(line), "no {line:?} in:\n{}", module.source);
     }
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one line or more per function
 fn functions_refuse_what_they_do_not_take() {
     let mut builder = ProgramBuilder::new();
     let mut site = builder.site();
@@ -170,6 +196,52 @@ fn functions_refuse_what_they_do_not_take() {
         (
             site.call(Function::Determinant, &[normal]),
             "determinant(Vec3f) is invalid: expected a matrix",
+        ),
+        (
+            site.call(Function::Tanh, &[cell]),
+            "tanh(Vec3i) is invalid: expected a Float or float vector",
+        ),
+        (
+            site.call(Function::Fma, &[normal, shade, normal]),
+            "fma(Vec3f, Float, Vec3f) is invalid: expected three Floats or float vectors of the same type",
+        ),
+        (
+            site.call(Function::BitcastFloat, &[basis]),
+            "bitcastFloat(Mat3f) is invalid: expected an Int, UInt, or Float, or a vector of one",
+        ),
+        (
+            site.call(Function::Pack2x16Float, &[normal]),
+            "pack2x16float(Vec3f) is invalid: expected a Vec2f",
+        ),
+        (
+            site.call(Function::Unpack2x16Float, &[shade]),
+            "unpack2x16float(Float) is invalid: expected a UInt",
+        ),
+        (
+            site.call(Function::Unpack4xI8, &[cell]),
+            "unpack4xI8(Vec3i) is invalid: expected a UInt",
+        ),
+        (
+            site.call(Function::Dot4I8Packed, &[count, shade]),
+            "dot4I8Packed(UInt, Float) is invalid: expected two UInts, each of four packed bytes",
+        ),
+        (
+            site.call(Function::ExtractBits, &[cell, shade, count]),
+            "extractBits(Vec3i, Float, UInt) is invalid: expected an Int or UInt value, and an offset and a count, \
+             each a UInt",
+        ),
+        (
+            site.call(Function::InsertBits, &[cell, count, count, count]),
+            "insertBits(Vec3i, UInt, UInt, UInt) is invalid: expected two Int or UInt values of the same type, and \
+             an offset and a count, each a UInt",
+        ),
+        (
+            site.call(Function::CountOneBits, &[shade]),
+            "countOneBits(Float) is invalid: expected an Int or UInt value",
+        ),
+        (
+            site.call(Function::InsertBits, &[cell, cell]),
+            "insertBits(Vec3i, Vec3i) is invalid: expected four arguments",
         ),
         (
             site.call(Function::Sin, &[shade, shade]),

@@ -75,40 +75,62 @@ pub(super) fn reported(opened: &AdapterKey, low: &AdapterKey, high: Option<&Adap
     (high == Some(opened)).then_some(Power::High)
 }
 
-/// The adapter a device opened on, the device, and whether it is the preferred one.
+/// Which of the adapters a device could open on it opened on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// The preferred one.
+    Preferred,
+    /// The one asked for.
+    Original,
+    /// Another, since neither opened a device.
+    Other,
+}
+
+/// The adapter a device opened on, the device, and which adapter that is.
 #[derive(Debug)]
 pub(super) struct Chosen<A, D> {
     pub(super) adapter: A,
     pub(super) device: D,
-    pub(super) moved: bool,
+    pub(super) place: Place,
 }
 
-/// Opens a device on `preferred` if there is one, and on `original` if there isn't or it fails:
-/// `original` is kept until then, so a GPU that won't open a device costs nothing but the try.
+/// Opens a device on `preferred` if there is one; on `original` if there isn't or it fails; and then
+/// on each of `others` until one does. `original` is kept until then, so a GPU that won't open a
+/// device costs nothing but the try, and none of `others` is looked for before it is needed.
 ///
 /// # Errors
 ///
-/// What opening `original` returned, when that is the last thing tried.
+/// What opening `original` returned, when nothing opens one.
 pub(super) fn open_preferred<A, D, E>(
     original: A,
     preferred: Option<A>,
+    others: impl IntoIterator<Item = A>,
     mut open: impl FnMut(&A) -> Result<D, E>,
 ) -> Result<Chosen<A, D>, E> {
+    let mut opened = |adapter: A, place| open(&adapter).map(|device| Chosen { adapter, device, place });
     if let Some(preferred) = preferred
-        && let Ok(device) = open(&preferred)
+        && let Ok(chosen) = opened(preferred, Place::Preferred)
     {
-        return Ok(Chosen {
-            adapter: preferred,
-            device,
-            moved: true,
-        });
+        return Ok(chosen);
     }
-    let device = open(&original)?;
-    Ok(Chosen {
-        adapter: original,
-        device,
-        moved: false,
+    opened(original, Place::Original).or_else(|problem| {
+        others
+            .into_iter()
+            .find_map(|other| opened(other, Place::Other).ok())
+            .ok_or(problem)
     })
+}
+
+/// Where `kind` comes among the adapters tried after the one `power` chose: hardware before
+/// software, and of hardware, what that preference would rather have.
+pub(super) fn rank(power: Power, kind: DeviceKind) -> u8 {
+    match (power, kind) {
+        (Power::Low, DeviceKind::Integrated) | (Power::High, DeviceKind::Discrete) => 0,
+        (Power::Low, DeviceKind::Discrete) | (Power::High, DeviceKind::Integrated) => 1,
+        (_, DeviceKind::Virtual) => 2,
+        (_, DeviceKind::Other) => 3,
+        (_, DeviceKind::Cpu) => 4,
+    }
 }
 
 #[cfg(test)]
@@ -232,21 +254,57 @@ mod tests {
             }
         };
 
-        let chosen = open_preferred("low", Some("display"), open(&[])).unwrap();
-        assert_eq!((chosen.adapter, chosen.moved), ("display", true));
+        let none = std::iter::empty::<&str>;
+        let chosen = open_preferred("low", Some("display"), none(), open(&[])).unwrap();
+        assert_eq!((chosen.adapter, chosen.place), ("display", Place::Preferred));
         assert_eq!(chosen.device, "device on display");
         assert_eq!(tried.take(), ["display"]);
 
-        let chosen = open_preferred("low", Some("display"), open(&["display"])).unwrap();
-        assert_eq!((chosen.adapter, chosen.moved), ("low", false));
+        let chosen = open_preferred("low", Some("display"), none(), open(&["display"])).unwrap();
+        assert_eq!((chosen.adapter, chosen.place), ("low", Place::Original));
         assert_eq!(tried.take(), ["display", "low"], "the original, after the preferred failed");
 
-        let chosen = open_preferred("low", None, open(&[])).unwrap();
-        assert_eq!((chosen.adapter, chosen.moved), ("low", false));
+        let chosen = open_preferred("low", None, none(), open(&[])).unwrap();
+        assert_eq!((chosen.adapter, chosen.place), ("low", Place::Original));
         assert_eq!(tried.take(), ["low"]);
 
-        let failed = open_preferred("low", Some("display"), open(&["display", "low"])).unwrap_err();
+        let failed = open_preferred("low", Some("display"), none(), open(&["display", "low"])).unwrap_err();
         assert_eq!(failed, "low", "the original's error");
         assert_eq!(tried.take(), ["display", "low"]);
+
+        let found = std::cell::Cell::new(0);
+        let others = || ["high", "software", "gl"].into_iter().inspect(|_| found.set(found.get() + 1));
+        let chosen = open_preferred("low", None, others(), open(&[])).unwrap();
+        assert_eq!((chosen.adapter, found.get()), ("low", 0), "no other is looked for");
+        assert_eq!(tried.take(), ["low"]);
+
+        let chosen = open_preferred("low", Some("display"), others(), open(&["display", "low", "high"])).unwrap();
+        assert_eq!((chosen.adapter, chosen.place), ("software", Place::Other));
+        assert_eq!(found.get(), 2, "OpenGL is never reached");
+        assert_eq!(tried.take(), ["display", "low", "high", "software"]);
+
+        let failed = open_preferred("low", None, others(), open(&["low", "high", "software", "gl"])).unwrap_err();
+        assert_eq!(failed, "low", "the original's error");
+        assert_eq!(tried.take(), ["low", "high", "software", "gl"]);
+    }
+
+    #[test]
+    fn hardware_is_tried_before_software_in_the_order_a_preference_has_it() {
+        let ranked = |power| {
+            let mut kinds = [
+                DeviceKind::Cpu,
+                DeviceKind::Virtual,
+                DeviceKind::Discrete,
+                DeviceKind::Other,
+                DeviceKind::Integrated,
+            ];
+            kinds.sort_by_key(|kind| rank(power, *kind));
+            kinds
+        };
+        let rest = [DeviceKind::Virtual, DeviceKind::Other, DeviceKind::Cpu];
+        assert_eq!(ranked(Power::Low)[..2], [DeviceKind::Integrated, DeviceKind::Discrete]);
+        assert_eq!(ranked(Power::High)[..2], [DeviceKind::Discrete, DeviceKind::Integrated]);
+        assert_eq!(ranked(Power::Low)[2..], rest);
+        assert_eq!(ranked(Power::High)[2..], rest);
     }
 }

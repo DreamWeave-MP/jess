@@ -1,13 +1,34 @@
 //! Bind groups: what one frequency binds for a pipeline, checked against what its program
 //! declares there.
 
+use std::ops::Range;
 use std::sync::Arc;
 
+use super::contained::Contained;
 use super::live::{Kind, Token};
 use super::pipeline::{Group, Layout, Slot};
-use super::{Buffer, BufferUsage, Gpu, GpuError, Sampler, Texture, TextureShape, TextureUsage};
+use super::{Buffer, BufferUsage, Gpu, GpuError, GpuInfo, Sampler, Texture, TextureShape, TextureUsage};
 use crate::render::SampleKind;
-use crate::shader::{Frequency, ResourceId, ResourceKind, StorageId};
+use crate::shader::{Access, Frequency, ResourceId, ResourceKind, StorageId};
+
+/// The part of a buffer a storage binding reads or writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferRange {
+    /// Where it starts, in bytes: a multiple of the device's storage offset alignment.
+    pub offset: u64,
+    /// How many bytes it is, a multiple of the element's stride; the rest of the buffer for `None`.
+    pub size: Option<u64>,
+}
+
+impl BufferRange {
+    /// Its bytes in `buffer`, whose size it was checked against.
+    fn bytes(self, buffer: &Buffer) -> Range<u64> {
+        let end = self
+            .size
+            .map_or_else(|| buffer.size(), |size| self.offset.saturating_add(size));
+        self.offset..end
+    }
+}
 
 /// One thing a group binds.
 #[derive(Clone, Copy, Debug)]
@@ -23,15 +44,54 @@ pub enum Binding<'a> {
     Sampler(ResourceId, &'a Sampler),
     /// A declared storage buffer.
     Storage(StorageId, &'a Buffer),
+    /// A declared storage buffer, bound to part of a buffer.
+    StorageRange(StorageId, &'a Buffer, BufferRange),
 }
 
 /// What one frequency binds, for every pipeline whose program lays that frequency out the same.
 #[derive(Debug)]
 pub struct BindGroup {
-    pub(crate) raw: wgpu::BindGroup,
+    pub(crate) raw: Contained<wgpu::BindGroup>,
     pub(crate) frequency: Frequency,
     layout: Arc<Layout>,
+    held: Vec<Held>,
     _live: Token,
+}
+
+/// A buffer a group binds, and what it does there.
+#[derive(Debug)]
+struct Held {
+    buffer: u64,
+    bytes: Range<u64>,
+    writes: bool,
+    name: String,
+}
+
+/// What is wrong with one dispatch binding every buffer of `groups`, if anything: a buffer is
+/// read or written, not both, whatever its ranges; and what is written doesn't overlap.
+pub fn alias_problem(groups: [Option<&BindGroup>; 3]) -> Option<String> {
+    let held: Vec<&Held> = groups.iter().flatten().flat_map(|group| &group.held).collect();
+    for (index, first) in held.iter().enumerate() {
+        for second in &held[index + 1..] {
+            if first.buffer != second.buffer || !(first.writes || second.writes) {
+                continue;
+            }
+            if first.writes != second.writes {
+                let (read, written) = if first.writes { (second, first) } else { (first, second) };
+                return Some(format!(
+                    "{} reads the buffer {} writes: one dispatch can't do both, even in ranges apart, unless both are declared readWrite",
+                    read.name, written.name
+                ));
+            }
+            if first.bytes.start < second.bytes.end && second.bytes.start < first.bytes.end {
+                return Some(format!(
+                    "{} and {} write one buffer and overlap: bytes {} to {} and {} to {}",
+                    first.name, second.name, first.bytes.start, first.bytes.end, second.bytes.start, second.bytes.end
+                ));
+            }
+        }
+    }
+    None
 }
 
 impl BindGroup {
@@ -75,6 +135,7 @@ impl Gpu {
             )));
         };
         let mut entries = Vec::with_capacity(group.slots.len());
+        let mut held = Vec::new();
         for (number, slot, name) in &group.slots {
             let what = slot_name(*slot, name);
             let mut matching = bindings.iter().filter(|binding| answers(**binding, *slot));
@@ -83,9 +144,10 @@ impl Gpu {
                     "the {frequency} bind group needs exactly one {what}"
                 )));
             };
-            check_binding(*binding, *slot).map_err(|expected| {
+            check_binding(*binding, *slot, &self.info).map_err(|expected| {
                 GpuError::Invalid(format!("the {frequency} bind group's {what} is invalid: expected {expected}"))
             })?;
+            held.extend(buffer_of(*binding, *slot, what));
             entries.push(wgpu::BindGroupEntry {
                 binding: *number,
                 resource: resource(*binding),
@@ -108,9 +170,10 @@ impl Gpu {
             })
         })?;
         Ok(BindGroup {
-            raw,
+            raw: Contained::new(raw),
             frequency,
             layout: layout.clone(),
+            held,
             _live: self.live.token(Kind::BindGroup),
         })
     }
@@ -123,13 +186,59 @@ fn answers(binding: Binding<'_>, slot: Slot) -> bool {
         (Binding::Texture(id, _) | Binding::Level(id, ..) | Binding::Sampler(id, _), Slot::Resource(declared, _)) => {
             id == declared
         }
-        (Binding::Storage(id, _), Slot::Storage(declared, ..)) => id == declared,
+        (Binding::Storage(id, _) | Binding::StorageRange(id, ..), Slot::Storage(declared, ..)) => id == declared,
         _ => false,
     }
 }
 
-/// Whether `binding` fits `slot`, or what was expected instead.
-fn check_binding(binding: Binding<'_>, slot: Slot) -> Result<(), String> {
+/// What `binding` holds of a buffer for `slot`, called `name`, if it is one.
+fn buffer_of(binding: Binding<'_>, slot: Slot, name: String) -> Option<Held> {
+    let (buffer, bytes) = match binding {
+        Binding::Uniform(buffer) | Binding::Storage(_, buffer) => (buffer, 0..buffer.size()),
+        Binding::StorageRange(_, buffer, range) => (buffer, range.bytes(buffer)),
+        _ => return None,
+    };
+    Some(Held {
+        buffer: buffer.id(),
+        bytes,
+        writes: matches!(slot, Slot::Storage(_, Access::ReadWrite | Access::Atomic, _)),
+        name,
+    })
+}
+
+/// What is wrong with binding `range` of `buffer` to a storage buffer of `stride`-byte elements on
+/// the device of `info`, if anything.
+fn range_problem(buffer: &Buffer, range: BufferRange, stride: u32, info: &GpuInfo) -> Option<String> {
+    let alignment = u64::from(info.storage_offset_alignment);
+    let BufferRange { offset, .. } = range;
+    if !offset.is_multiple_of(alignment) {
+        return Some(format!(
+            "a range that starts at a multiple of {alignment} bytes, the device's storageOffsetAlignment, not at {offset}"
+        ));
+    }
+    let bytes = range.bytes(buffer);
+    if bytes.start >= bytes.end || bytes.end > buffer.size() {
+        return Some(format!(
+            "a range inside the buffer's {} bytes, not bytes {} to {}",
+            buffer.size(),
+            bytes.start,
+            bytes.end
+        ));
+    }
+    let size = bytes.end - bytes.start;
+    if !size.is_multiple_of(u64::from(stride)) {
+        return Some(format!("a range of whole {stride}-byte elements, not of {size} bytes"));
+    }
+    (size > info.max_storage_binding).then(|| {
+        format!(
+            "at most {} bytes, the device's storageBindingSize, not a {size}-byte range",
+            info.max_storage_binding
+        )
+    })
+}
+
+/// Whether `binding` fits `slot` on the device of `info`, or what was expected instead.
+fn check_binding(binding: Binding<'_>, slot: Slot, info: &GpuInfo) -> Result<(), String> {
     let problem = match (binding, slot) {
         (Binding::Uniform(buffer), Slot::Uniform(size)) => {
             (!buffer.usage().contains(BufferUsage::UNIFORM) || buffer.size() < size).then(|| {
@@ -140,15 +249,28 @@ fn check_binding(binding: Binding<'_>, slot: Slot) -> Result<(), String> {
                 )
             })
         }
-        (Binding::Storage(_, buffer), Slot::Storage(_, _, stride)) => {
-            (!buffer.usage().contains(BufferUsage::STORAGE) || buffer.size() < u64::from(stride)).then(|| {
+        (Binding::StorageRange(_, buffer, _), Slot::Storage(..)) if !buffer.usage().contains(BufferUsage::STORAGE) => {
+            Some(format!("a storage buffer, not a {} buffer", buffer.usage()))
+        }
+        (Binding::StorageRange(_, buffer, range), Slot::Storage(_, _, stride)) => range_problem(buffer, range, stride, info),
+        (Binding::Storage(_, buffer), Slot::Storage(_, _, stride)) => (!buffer.usage().contains(BufferUsage::STORAGE)
+            || buffer.size() < u64::from(stride))
+        .then(|| {
+            format!(
+                "a storage buffer of at least one {stride}-byte element, not a {}-byte {} buffer",
+                buffer.size(),
+                buffer.usage()
+            )
+        })
+        .or_else(|| {
+            (buffer.size() > info.max_storage_binding).then(|| {
                 format!(
-                    "a storage buffer of at least one {stride}-byte element, not a {}-byte {} buffer",
-                    buffer.size(),
-                    buffer.usage()
+                    "at most {} bytes, the device's storageBindingSize, not a {}-byte buffer",
+                    info.max_storage_binding,
+                    buffer.size()
                 )
             })
-        }
+        }),
         (Binding::Texture(_, texture), Slot::Resource(_, kind)) => texture_problem(texture, kind, None),
         (Binding::Level(_, texture, level, layer), Slot::Resource(_, kind)) => {
             texture_problem(texture, kind, Some((level, layer)))
@@ -222,6 +344,12 @@ fn texture_problem(texture: &Texture, kind: ResourceKind, level: Option<(u32, u3
 fn resource(binding: Binding<'_>) -> wgpu::BindingResource<'_> {
     match binding {
         Binding::Uniform(buffer) | Binding::Storage(_, buffer) => buffer.raw.as_entire_binding(),
+        Binding::StorageRange(_, buffer, range) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &buffer.raw,
+            offset: range.offset,
+            // A range without a size ends where the buffer does, as wgpu's does.
+            size: range.size.and_then(std::num::NonZeroU64::new),
+        }),
         Binding::Sampler(_, sampler) => wgpu::BindingResource::Sampler(&sampler.raw),
         // A texture's own view is of its shape, which check_binding matched to the declaration.
         Binding::Texture(_, texture) => wgpu::BindingResource::TextureView(&texture.view),
@@ -242,6 +370,6 @@ fn binding_name(binding: Binding<'_>) -> String {
         Binding::Uniform(_) => "uniform block".to_owned(),
         Binding::Texture(id, _) | Binding::Level(id, ..) => format!("texture {}", id.index()),
         Binding::Sampler(id, _) => format!("sampler {}", id.index()),
-        Binding::Storage(id, _) => format!("storage buffer {}", id.index()),
+        Binding::Storage(id, _) | Binding::StorageRange(id, ..) => format!("storage buffer {}", id.index()),
     }
 }

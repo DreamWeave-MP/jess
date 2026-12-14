@@ -1,0 +1,69 @@
+--!strict
+--[[
+What a matrix multiply of @jess/tensor takes on the GPU, by weight format, at fixed shapes:
+
+  jess run tools/bench/tensor.jsl [low|high]
+
+Each line is the median of 41 runs of `GpuPlan:timings`, for a matrix of so many rows by so many
+columns over 1 and 32 positions, after 5 runs that warm the GPU up. It can't see time before a pass
+starts, how hot the GPU is, or who else is using it. The driver isn't reported: note it with the
+numbers. A build without the verified toolchain is refused.
+]]
+
+local tensor = require '@jess/tensor'
+
+if not jess.bench.verified then
+  error('tensor bench: this jess was built without the verified toolchain: measure on a release', 0)
+end
+
+local Formats = { 'f32', 'f16', 'q8_0', 'q4_0', 'q4_K', 'q6_K' }
+local Shapes = { { 11008, 2048 }, { 2048, 11008 }, { 2048, 2048 } }
+local Warm, Runs = 5, 41
+
+local asked = ...
+local device = jess.gpu.device { power = if asked == 'low' then 'low' else 'high' }
+local engine = tensor.engine(device)
+print(`{device.name} ({device.backend}), milliseconds`)
+
+for _, shape in Shapes do
+  for _, format in Formats do
+    local rows, columns = shape[1], shape[2]
+    local arena = engine:arena()
+    local weights = arena:tensor(format, { rows, columns })
+    local pattern = buffer.create(weights.bytes // 4 * 4)
+    buffer.fill(pattern, 0, 0x3c)
+    weights.buffer:write(weights.offset, pattern)
+    local embedding = arena:tensor('f32', { 64, columns })
+    local line = `{rows}x{columns} {format}`
+    for _, positions in { 1, 32 } do
+      local graph = engine:graph { name = 'timed', positions = positions, capacity = 64, timed = true }
+      local answer = graph:multiply('multiply', graph:lookup('input', embedding), weights)
+      graph:keep(answer)
+      local model = graph:compile()
+      local indices: { number } = {}
+      for index = 1, positions do
+        indices[index] = index
+      end
+
+      local times: { number } = {}
+      for run = 1, Warm + Runs do
+        model:run(indices, 0)
+        local spent = 0
+        for _, timing in model.plans[1]:timings() or {} do
+          if string.find(timing.pass, '^multiply') then
+            spent += timing.ms or 0
+          end
+        end
+
+        if run > Warm then
+          table.insert(times, spent)
+        end
+      end
+
+      table.sort(times)
+      line ..= string.format(', %d positions %.3f', positions, times[Runs // 2 + 1])
+    end
+
+    print(line)
+  end
+end
