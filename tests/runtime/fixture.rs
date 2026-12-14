@@ -26,8 +26,6 @@ local echo = require('@test/echo')
 local journal = require('@test/journal')
 local scratch = require('@test/scratch')
 
-marker = 'A'
-hostOnly = true
 scratch.tag = 'A'
 
 local decoder
@@ -76,7 +74,7 @@ context.bind('main', {
 
 const WORKER_A1: &str = r"
 local total = 0
-marker = 'worker'
+local marker = 'worker'
 
 return function(message)
   for _, value in message.values do
@@ -155,6 +153,13 @@ fn two_domains_one_plan() {
         .register_context(ContextSpec::new("main").schedule([Phase::OnDemand]))
         .unwrap();
     assert_ne!(main_a, main_b);
+    a.domain
+        .with_runtime(|runtime| {
+            runtime.set_global("marker", &"A")?;
+            runtime.set_global("hostOnly", &true)
+        })
+        .unwrap()
+        .unwrap();
     a.domain.load_source("=domain-a", DOMAIN_A).unwrap();
     b.domain.load_source("=domain-b", DOMAIN_B).unwrap();
     assert_eq!((a.domain.state(), b.domain.state()), (DomainState::Ready, DomainState::Ready));
@@ -230,7 +235,7 @@ fn two_domains_one_plan() {
     assert_eq!(
         support::eval::<String>(&a.domain, "return marker"),
         "A",
-        "the worker's global write stayed in the worker"
+        "the worker's local marker left the host global alone"
     );
 
     // 10. An unsupported transfer is an error naming the path, and a diagnostic.

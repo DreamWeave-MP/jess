@@ -20,8 +20,7 @@ fn an_ordinary_buffer_is_copied_once_each_way() {
     harness
         .domain
         .with_runtime(|runtime| {
-            runtime.exec(&format!("payload = buffer.create({PAYLOAD})"))?;
-            let value = runtime.global("payload")?;
+            let value = runtime.eval::<l3i::value::Value>(&format!("return buffer.create({PAYLOAD})"))?;
             runtime.stack().with_frame(|frame| {
                 value.with_value(frame, |frame, view| {
                     let (message, _, read) = measure(|| Message::read(frame, view, "payload").unwrap());
@@ -47,19 +46,19 @@ fn copy_into_allocates_nothing_per_call() {
             runtime.exec(
                 r"
 local builder = require('@jess/sharedBuffer').create(4096)
-payload = builder:seal()
-target = buffer.create(4096)
+local payload = builder:seal()
+local target = buffer.create(4096)
 
-function copies(count)
+require('@test/scratch').copies = function(count)
   for _ = 1, count do
     payload:copyInto(target, 0, 0, 4096)
   end
 end
 ",
             )?;
-            runtime.exec("copies(1)")?;
-            let (single, one, _) = measure(|| runtime.exec("copies(1)"));
-            let (repeated, hundred_thousand, _) = measure(|| runtime.exec("copies(100000)"));
+            runtime.exec("require('@test/scratch').copies(1)")?;
+            let (single, one, _) = measure(|| runtime.exec("require('@test/scratch').copies(1)"));
+            let (repeated, hundred_thousand, _) = measure(|| runtime.exec("require('@test/scratch').copies(100000)"));
             single?;
             repeated?;
             assert!(
@@ -72,8 +71,8 @@ end
         .unwrap();
 }
 
-/// Seals 64 KiB of f64s equal to their index in the global `payload`, and reads it as a message.
-/// The domain's global is one owner and the returned message another.
+/// Seals 64 KiB of f64s equal to their index in the scratch module, and reads it as a message.
+/// The domain's module is one owner and the returned message another.
 fn sealed(domain: &ScriptDomain) -> Message {
     domain
         .with_runtime(|runtime| {
@@ -83,10 +82,10 @@ local builder = require('@jess/sharedBuffer').create(65536)
 for index = 0, 8191 do
   builder:writef64(index * 8, index)
 end
-payload = builder:seal()
+require('@test/scratch').payload = builder:seal()
 ",
             )?;
-            let value = runtime.global("payload")?;
+            let value = runtime.eval::<l3i::value::Value>("return require('@test/scratch').payload")?;
             runtime.stack().with_frame(|frame| {
                 value.with_value(frame, |frame, view| Ok(Message::read(frame, view, "payload").unwrap()))
             })
@@ -154,7 +153,7 @@ fn a_worker_releases_what_it_kept_when_it_stops() {
     let worker = domain
         .spawn_worker(WorkerSpec::new(
             "kept",
-            "return function(message) kept = message return 'kept' end",
+            "local kept return function(message) kept = message return 'kept' end",
         ))
         .unwrap();
     domain.send_to_worker(worker, message.clone()).unwrap();
@@ -175,6 +174,7 @@ fn collection_in_a_live_worker_releases_a_dropped_handle() {
         .spawn_worker(WorkerSpec::new(
             "collected",
             r"
+local kept
 return function(message)
   if message == 'collect' then
     kept = nil
@@ -257,8 +257,7 @@ fn a_refused_message_releases_what_it_had_read() {
     let baseline = original.owners();
     domain
         .with_runtime(|runtime| {
-            runtime.exec("refused = { payload, function() end }")?;
-            let value = runtime.global("refused")?;
+            let value = runtime.eval::<l3i::value::Value>("return { require('@test/scratch').payload, function() end }")?;
             runtime.stack().with_frame(|frame| {
                 value.with_value(frame, |frame, view| {
                     assert!(Message::read(frame, view, "refused").is_err());
