@@ -938,7 +938,8 @@ local function graph(tools: Tools, options: Options): Graph
 
       -- What the plans hold at once: what is kept or crosses slices, all the while, and in each plan,
       -- each other buffer from the first pass that uses it to the last, which the plan lets share
-      -- memory with those no pass uses beside it.
+      -- memory with those of its own size that no pass uses beside it. So of each size there are as
+      -- many as are ever used at once.
       local held = bytes
       for name, made in crossing do
         if not buffers[name].kept then
@@ -975,22 +976,26 @@ local function graph(tools: Tools, options: Options): Graph
             table.insert(ending[last[name]], name)
           end
 
-          local now, most = 0, 0
+          local now: { [number]: number }, most: { [number]: number } = {}, {}
           for index in part do
             for _, name in starting[index] or {} do
-              now += if alone then least[name] else assert(buffers[name].size)
-              most = math.max(most, now)
-              if held + most > mostBytes then
+              local size = if alone then least[name] else assert(buffers[name].size)
+              now[size] = (now[size] or 0) + 1
+              if now[size] <= (most[size] or 0) then
+                continue
+              end
+
+              most[size] = now[size]
+              held += size
+              if held > mostBytes then
                 fail(name, `the graph takes more than {mostBytes} bytes`)
               end
             end
 
             for _, name in ending[index] or {} do
-              now -= if alone then least[name] else assert(buffers[name].size)
+              now[if alone then least[name] else assert(buffers[name].size)] -= 1
             end
           end
-
-          held += most
         end
       end
 

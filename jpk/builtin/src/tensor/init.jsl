@@ -566,8 +566,9 @@ binding and `tensor.kernels.joins` says they can be: one multiply needn't end be
 Every index is a whole number below the rows of what it is looked up in: a run of any other is refused.
 A graph compiles once. `limits` bounds what a graph from a file may ask for, and one past it is refused as it is built.
 `bytes` counts what its plans hold at once: what is kept, and the values a run makes from the first pass
-that uses each to the last, which share memory where no pass uses them together. The most of those
-at once is known when the graph compiles, which refuses one past it.
+that uses each to the last. Two of those share memory where no pass uses them together and they are of
+one size, so a graph whose values narrow holds each width apart. How much that comes to is known when
+the graph compiles, which refuses one past it. The few words that tell a pass its place aren't counted.
 
 {{ api_symbol(value="@jess/tensor.Model") }}
 
