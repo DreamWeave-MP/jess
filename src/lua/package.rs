@@ -1812,7 +1812,7 @@ fn run_command(
     // that, whatever the request granted beyond it.
     activate_with(&runtime, &locations, &layers, Some(&target.capabilities), &search)?;
     let jess = crate::lua::state(&runtime)?;
-    let (chunk, function) = {
+    let module = {
         let mounted = jess.packages.borrow();
         let mounted = mounted
             .as_ref()
@@ -1821,12 +1821,10 @@ fn run_command(
             .index_of(package)
             .ok_or_else(|| error(format!("{package} activated without itself")))?;
         let stack = runtime.stack();
-        let module = mounted
+        mounted
             .load(&stack, index, &target.entry)?
-            .ok_or_else(|| error(format!("target {id}: {package} doesn't hold '{}'", target.entry)))?;
-        let function = jess.load_as(&stack, &module.key, &module.chunk, &module.source)?;
-        (module.chunk, function)
+            .ok_or_else(|| error(format!("target {id}: {package} doesn't hold '{}'", target.entry)))?
     };
-    let values = crate::lua::scripts::run_loaded(&runtime, chunk.trim_start_matches('@'), &function, &request.args)?;
+    let values = crate::lua::scripts::run_entry(&runtime, &module, &request.args)?;
     Ok(TargetRun { runtime, values })
 }

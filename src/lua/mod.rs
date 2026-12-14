@@ -206,11 +206,6 @@ pub fn runtime_with_profile(options: Options, capabilities: &[String], profiling
     // and a full call, which is most of the time a numeric script spends. What jess replaces
     // (`print`, `require`) is replaced above, before any script loads.
     runtime.sandbox_globals()?;
-    // The first load seals global bindings. Install arg after sandboxing so the table
-    // itself stays writable across script calls, including those after package activation.
-    let globals = Table::from_value(runtime.global("_G")?)?;
-    let arg = Table::new(&runtime.stack(), 0, 1)?;
-    l3i::readonly::set_read_only_field(&runtime, &globals, "arg", &arg)?;
     if profiling {
         runtime.set_sampled_context(Some(1));
     }

@@ -7,7 +7,7 @@ use l3i::runtime::{CallContext, CallKind, MemoryCategory};
 use l3i::userdata::Userdata;
 use l3i::value::{Function, Table, Value};
 
-use crate::lua::{Jess, error, state};
+use crate::lua::{error, state};
 
 /// A normalized virtual script path.
 #[must_use]
@@ -56,8 +56,8 @@ pub fn run_file(runtime: &Runtime, path: &Path, args: &[String]) -> l3i::Result<
     require_jsl(path)?;
     let source = std::fs::read(path).map_err(|source| error(format!("failed to read '{}': {source}", path.display())))?;
     let name = path.display().to_string();
-    let function = load(runtime, &name, &source)?;
-    run_loaded(runtime, &name, &function, args)
+    let chunk = chunk_name(&name);
+    run_script(runtime, &chunk, &chunk, &name, &source, args)
 }
 
 /// `source` without a shebang line.
@@ -94,35 +94,51 @@ pub fn require_jsl(path: &Path) -> l3i::Result<()> {
     )))
 }
 
-/// Runs a loaded chunk as a script: `args` through `...` and the global `arg` table, whose index
-/// 0 is `name`.
-pub(crate) fn run_loaded(runtime: &Runtime, name: &str, function: &Function, args: &[String]) -> l3i::Result<Vec<Value>> {
+pub(crate) fn run_entry(
+    runtime: &Runtime,
+    module: &super::package::PackageModule,
+    args: &[String],
+) -> l3i::Result<Vec<Value>> {
+    run_script(
+        runtime,
+        &module.key,
+        &module.chunk,
+        module.chunk.trim_start_matches('@'),
+        &module.source,
+        args,
+    )
+}
+
+/// Keep the argument table local to this invocation, even when a previous
+/// script retained it, gave it a metatable or froze it.
+fn run_script(
+    runtime: &Runtime,
+    key: &str,
+    chunk: &str,
+    name: &str,
+    source: &[u8],
+    args: &[String],
+) -> l3i::Result<Vec<Value>> {
     let jess = state(runtime)?;
-    let call_args = {
-        let arg = Table::from_value(runtime.global("arg")?)?;
-        let stack = runtime.stack();
-        stack.with_frame(|frame| {
-            let table = arg.push_to(frame)?;
-            table.clear(frame)?;
-            frame.push_string(name)?;
-            table.raw_set_index(frame, 0)?;
-            for (index, value) in args.iter().enumerate() {
-                frame.push_string(value)?;
-                table.raw_set_index(frame, index as i64 + 1)?;
-            }
-            Ok(())
-        })?;
-        args.iter()
-            .map(|value| {
-                crate::lua::stored(&stack, |frame| {
-                    frame.push_string(value)?;
-                    Ok(())
-                })
-            })
-            .collect::<l3i::Result<Vec<_>>>()?
-    };
-    let _scope = script_call(runtime);
-    call_variadic(runtime, &jess, function, &call_args).map_err(crate::lua::callback_error)
+    let arg = Table::new(&runtime.stack(), args.len(), 1)?;
+    runtime.stack().with_frame(|frame| {
+        let table = arg.push_to(frame)?;
+        frame.push_string(name)?;
+        table.raw_set_index(frame, 0)?;
+        for (index, value) in args.iter().enumerate() {
+            frame.push_string(value)?;
+            table.raw_set_index(frame, index as i64 + 1)?;
+        }
+        Ok(())
+    })?;
+    super::with_environment(runtime, Some(&arg), |stack| {
+        let function = jess.load_as(stack, key, chunk, source)?;
+        let unpack = jess.load(stack, "=jess", b"local chunk, args = ...\nreturn chunk(table.unpack(args))")?;
+        let _scope = script_call(runtime);
+        unpack
+            .invoke_multi(stack, (&function, &arg))
+            .map_err(crate::lua::callback_error)
+    })
 }
 
 /// Runs a file or requires a module and checks its first returned userdata value.
@@ -158,24 +174,4 @@ pub fn load_module<T: Userdata + Clone>(runtime: &Runtime, module: &Path) -> l3i
             )))
         })
         .map_err(crate::lua::callback_error)
-}
-
-fn call_variadic(runtime: &Runtime, jess: &Jess, function: &Function, args: &[Value]) -> l3i::Result<Vec<Value>> {
-    let stack = runtime.stack();
-    let list = Table::new(&stack, args.len(), 0)?;
-    stack.with_frame(|frame| {
-        let table = list.push_to(frame)?;
-        for (index, value) in args.iter().enumerate() {
-            value.push_to(frame)?;
-            table.raw_set_index(frame, index as i64 + 1)?;
-        }
-        Ok(())
-    })?;
-    let unpack = jess.load(
-        &stack,
-        "=jess",
-        b"local chunk, args, count = ...\nreturn chunk(table.unpack(args, 1, count))",
-    )?;
-    #[allow(clippy::cast_precision_loss)]
-    unpack.invoke_multi(&stack, (function, &list, args.len() as f64))
 }

@@ -61,3 +61,40 @@ fn a_file_run_again_after_an_edit_runs_the_edit() {
     assert!((two - 2.0).abs() < f64::EPSILON, "{two}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn each_script_gets_its_own_argument_table() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first.jsl");
+    let second = root.path().join("second.jsl");
+    std::fs::write(
+        &first,
+        r"
+        assert(arg == _G.arg and arg[1] == ...)
+        assert(table.isfrozen(_G))
+        setmetatable(arg, { __index = { marker = true } })
+        table.freeze(arg)
+        return function() return arg[0], arg[1], arg.marker end
+        ",
+    )
+    .unwrap();
+    std::fs::write(
+        &second,
+        r"
+        assert(arg == _G.arg and arg[1] == ... and arg[1] == 'second')
+        assert(getmetatable(arg) == nil and not table.isfrozen(arg))
+        assert(require('./reader') == 'second')
+        arg[1] = 'changed'
+        ",
+    )
+    .unwrap();
+    std::fs::write(root.path().join("reader.jsl"), "return arg[1]").unwrap();
+    let runtime = lua();
+    let values = jess::lua::scripts::run_file(&runtime, &first, &["first".to_owned()]).unwrap();
+    let retained = jess::lua::l3i::value::Function::from_value(values[0].clone()).unwrap();
+    jess::lua::scripts::run_file(&runtime, &second, &["second".to_owned()]).unwrap();
+    let (name, value, marker): (String, String, bool) = retained.invoke(&runtime.stack(), ()).unwrap();
+    assert_eq!(std::path::Path::new(&name), first);
+    assert_eq!(value, "first");
+    assert!(marker);
+}
