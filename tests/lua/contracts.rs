@@ -226,3 +226,18 @@ fn generic_contract_fixtures_keep_their_answers() {
         );
     }
 }
+
+#[test]
+fn crypto_authenticates_the_message_and_its_context() {
+    common::run(
+        &common::runtime(),
+        r"
+        local crypto = require '@dream/crypto'
+        local key = crypto.generateKey('aes-256-gcm')
+        local sealed = key:seal('contents', 'slot')
+        assert(buffer.tostring(assert(key:open(sealed, 'slot'))) == 'contents')
+        assert(key:open(sealed, 'another slot') == nil)
+        key:destroy()
+        ",
+    );
+}
