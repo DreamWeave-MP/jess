@@ -1,5 +1,4 @@
-//! Runtime fast-path integration checks that belong to Jess itself. Whether the fast path is fast
-//! is the safeenv canary's to measure, on a verified build; a test checks what it computes.
+//! Check the builtin workload without imposing a timing threshold.
 
 use super::common;
 
@@ -27,6 +26,6 @@ fn run_canary(script: &Path, data: &Path) {
 }
 
 #[test]
-fn builtins_compute_alike_in_the_safe_environment_and_an_unsafe_copy() {
+fn builtins_compute_the_expected_sum() {
     run_canary(&fixtures().join("safeenv.jsl"), Path::new("."));
 }
