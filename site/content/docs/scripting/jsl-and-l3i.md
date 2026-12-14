@@ -24,6 +24,10 @@ print(table.concat(doubled, ', '))
 
 The L3i dialect reference specifies [comprehensions, generators, reducers, and sinks](https://DreamWeave-MP.github.io/l3i/docs/dialect/#comprehensions), [slices](https://DreamWeave-MP.github.io/l3i/docs/dialect/#slices), and [record patterns](https://DreamWeave-MP.github.io/l3i/docs/dialect/#record-patterns), including their lowering, restrictions, and error cases. It describes L3i's published documentation; use the definitions and checks from the Jess version you actually run to verify version-specific behavior.
 
+L3i 4.0 adds `match` with guards, safe navigation (`?.`, `?[`, `?:`), nil defaults (`??` and `??=`), `local … else … end`, the `first` and `keyed` reducers, and named buffer layouts with `layout`. A module can use `export local`, `export const` and `export function` to return a frozen table of its exports. The `@noinline` attribute keeps a function out of the inliner.
+
+The first chunk loaded into an environment seals its globals, the Luau libraries and the string and vector metatables. Keep mutable state in locals or in a table your module owns. `setfenv` is gone. Reading the environment with `getfenv` leaves builtin fast paths enabled.
+
 ## The APIs
 
 - Luau provides values, tables, functions, buffers, and its standard libraries. [Luau's documentation](https://luau.org) explains the language.

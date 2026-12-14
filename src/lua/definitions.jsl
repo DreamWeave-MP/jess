@@ -4855,6 +4855,10 @@ error: dream.process.env: needs the 'process.environment' capability, which this
 | [`@dream/tls`](https://DreamWeave-MP.github.io/l3i/docs/builtin-extensions/#dream-tls) | TLS sessions over a connected TCP stream | none of its own: making the stream took `network.tcp.connect` or `network.tcp.listen` |
 | [`@dream/udp`](https://DreamWeave-MP.github.io/l3i/docs/builtin-extensions/#dream-udp) | An authenticated datagram transport, client and server | `network.transport` |
 
+HTTPS, WSS and other TLS connections need X25519 with ML-KEM-768, P-384 with ML-KEM-1024, or P-384. A server offering only plain X25519 or P-256 can no longer connect to Jess.
+
+`udp.server` listens on `address` by default. Set `bind` to a local address behind NAT, or to a wildcard address with the port to listen on every interface. Each runtime can have 64 UDP clients and servers open in total. Connect tokens last 60 seconds by default and at most 300 seconds.
+
 `jess luau-types` writes a stub for each under `types/dream/`, and the `.jessrc` that `jess init` writes aliases `@dream/` to them, so `local fs = require '@dream/fs'` is fully typed under `--!strict` without an annotation. The stubs describe the L3i the jess you have was built against; regenerate them when you upgrade.
 
 Two things are jess's, not L3i's, and have pages here: [`@dream/fs`](@/docs/api/fs.md) is where [`@jess/backup`](@/docs/api/backup.md) comes in, and the [`require`](@/docs/api/jess.md#require) that resolves these names is jess's.
