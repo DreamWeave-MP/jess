@@ -54,7 +54,7 @@ export type Bound = {
 --- The kernels of one device, each made once while anything runs it.
 export type Engine = {
   device: GpuDevice,
-  --- The kernel's pipeline, the same one for every kernel of its key.
+  --- The kernel's pipeline, the same one for every kernel of its key while anything holds it.
   pipeline: (self: Engine, kernel: Kernel) -> GpuPipeline,
   --- Binds buffers by the names the kernel's program gives them.
   bind: (self: Engine, kernel: Kernel, buffers: { [string]: Bindable }) -> Bound,
@@ -222,6 +222,9 @@ function tensor.engine(device: GpuDevice): Engine
   -- Held weakly: what a model or a binding runs is there for the next, and what nothing runs goes.
   local made: { [string]: Made } = {}
   setmetatable(made, { __mode = 'v' })
+  -- A pipeline a script kept by itself doesn't hold its kernel, and is still the one for its key.
+  local pipelines: { [string]: GpuPipeline } = {}
+  setmetatable(pipelines, { __mode = 'v' })
   local recent: { Made } = {}
   local turn = 0
   local function make(kernel: Kernel): Made
@@ -231,7 +234,9 @@ function tensor.engine(device: GpuDevice): Engine
     end
 
     local program = kernel.build()
-    local found: Made = { pipeline = device:pipeline(program), numbers = numbers(program) }
+    local pipeline = pipelines[kernel.key] or device:pipeline(program)
+    pipelines[kernel.key] = pipeline
+    local found: Made = { pipeline = pipeline, numbers = numbers(program) }
     made[kernel.key] = found
     recent[turn % Recent + 1] = found
     turn += 1
