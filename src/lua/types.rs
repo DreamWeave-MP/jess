@@ -124,7 +124,7 @@ pub fn types() -> l3i::Result<Types> {
     // The built-in package's modules, verbatim: a Luau module's type is its source.
     let jess = crate::lua::state(&runtime)?;
     let manifest = crate::lua::builtin::manifest(&runtime.stack(), &jess)?;
-    for (path, source) in crate::lua::builtin::FILES {
+    for (path, source) in crate::lua::builtin::files() {
         if let Some(rest) = path.strip_prefix(PAYLOAD_SOURCE).filter(|rest| is_jsl(rest)) {
             stub_files.push(TypeFile {
                 path: format!("jess/{rest}"),

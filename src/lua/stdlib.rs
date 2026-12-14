@@ -89,11 +89,22 @@ fn default_sink(record: &LogRecord) {
 /// A member of a built-in module: its name, Luau type, and one-line doc.
 type Member = (&'static str, &'static str, &'static str);
 
-/// A built-in module: its path, embedded source, and the members it exports.
+/// A standard library module's source file: its path from the repository root, and its embedded
+/// copy, as [`crate::lua::embedded::source`] takes them.
+macro_rules! stdlib {
+    ($file:literal) => {
+        (
+            concat!("src/lua/stdlib/", $file),
+            include_str!(concat!("stdlib/", $file)),
+        )
+    };
+}
+
+/// A built-in module: its path, source file, and the members it exports.
 struct BuiltIn {
     path: &'static str,
     doc: &'static str,
-    source: &'static str,
+    source: (&'static str, &'static str),
     members: &'static [Member],
 }
 
@@ -101,7 +112,7 @@ const FIELDS: &str = "JessLogFields";
 const LOG: BuiltIn = BuiltIn {
     path: "@jess/log",
     doc: "Structured logging: loggers with context, and capture for tests.",
-    source: include_str!("stdlib/log.jsl"),
+    source: stdlib!("log.jsl"),
     members: &[
         (
             "new",
@@ -138,7 +149,7 @@ const LOG: BuiltIn = BuiltIn {
 const TEST: BuiltIn = BuiltIn {
     path: "@jess/test",
     doc: "Test suites: describe, it, hooks, expectations, and a report.",
-    source: include_str!("stdlib/test.jsl"),
+    source: stdlib!("test.jsl"),
     members: &[
         ("new", "() -> JessTestSuite", "An empty suite to register cases on and run."),
         (
@@ -152,7 +163,7 @@ const TEST: BuiltIn = BuiltIn {
 const JPK: BuiltIn = BuiltIn {
     path: "@jess/jpk",
     doc: "The JPK container: a narrow ZIP subset, read with budgets and written canonically.",
-    source: include_str!("stdlib/jpk.jsl"),
+    source: stdlib!("jpk.jsl"),
     members: &[
         (
             "open",
@@ -175,7 +186,7 @@ const JPK: BuiltIn = BuiltIn {
 const PACKAGE: BuiltIn = BuiltIn {
     path: "@jess/package",
     doc: "Packages from a Package Source or a JPK: manifests, content digests, packing, and resolution.",
-    source: include_str!("stdlib/package.jsl"),
+    source: stdlib!("package.jsl"),
     members: &[
         (
             "open",
@@ -230,7 +241,7 @@ const PACKAGE: BuiltIn = BuiltIn {
 const WORKSPACE: BuiltIn = BuiltIn {
     path: "jess.workspace",
     doc: "",
-    source: include_str!("stdlib/workspace.jsl"),
+    source: stdlib!("workspace.jsl"),
     members: &[],
 };
 
@@ -239,7 +250,7 @@ const WORKSPACE: BuiltIn = BuiltIn {
 const PUBLISHER: BuiltIn = BuiltIn {
     path: "jess.publisher",
     doc: "",
-    source: include_str!("stdlib/publisher.jsl"),
+    source: stdlib!("publisher.jsl"),
     members: &[],
 };
 
@@ -248,7 +259,7 @@ const PUBLISHER: BuiltIn = BuiltIn {
 const INSTALL: BuiltIn = BuiltIn {
     path: "jess.install",
     doc: "",
-    source: include_str!("stdlib/install.jsl"),
+    source: stdlib!("install.jsl"),
     members: &[],
 };
 
@@ -257,7 +268,7 @@ const INSTALL: BuiltIn = BuiltIn {
 const IMAGES: BuiltIn = BuiltIn {
     path: "jess.jsw",
     doc: "",
-    source: include_str!("stdlib/jsw.jsl"),
+    source: stdlib!("jsw.jsl"),
     members: &[],
 };
 
@@ -680,7 +691,9 @@ fn exports(runtime: &Runtime, built_in: &BuiltIn, dependencies: impl l3i::call::
         if let Some(bytecode) = cache.get(built_in.path) {
             return Ok(bytecode.clone());
         }
-        let bytecode = Rc::new(l3i::source::compile(built_in.source, &runtime.compile_options())?);
+        let (file, embedded) = built_in.source;
+        let source = crate::lua::embedded::source(file, embedded);
+        let bytecode = Rc::new(l3i::source::compile(source, &runtime.compile_options())?);
         cache.insert(built_in.path, bytecode.clone());
         Ok(bytecode)
     })?;
