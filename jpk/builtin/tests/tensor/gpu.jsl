@@ -1439,6 +1439,25 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(engine:pipeline(tensor.kernels.topMerge { lists = 9, count = 64 })).toBe(merge)
   end)
 
+  suite.it('gives the pipeline a script kept, however many kernels came since', function()
+    local function lookup(columns: number): tensor.Kernel
+      return tensor.kernels.lookup { format = 'f32', rows = 1, columns = columns, packed = false }
+    end
+
+    local kept = engine:pipeline(lookup(4))
+    -- The kernel is held by nothing once the engine has made this many: a collection frees it.
+    local kernel = setmetatable({ lookup(4) }, { __mode = 'v' })
+    for columns = 5, 5 + 64 do
+      engine:pipeline(lookup(columns))
+    end
+
+    while kernel[1] do
+      table.create(4096, 0)
+    end
+
+    expect(engine:pipeline(lookup(4))).toBe(kept)
+  end)
+
   suite.it('takes -0 and +0 for equals, and gives back +0 for both', function()
     local input = exactly { -0.0, 0, -1, -0.0, 0 }
     local best = top(input, 5)

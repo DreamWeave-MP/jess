@@ -1,7 +1,8 @@
 //! Reads: bytes the GPU copies back for the CPU, asked for now and taken when they are there, so
 //! a frame never waits on the GPU to finish what it is drawing to learn what it drew.
 
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use super::contained::Contained;
@@ -9,11 +10,15 @@ use super::plan::Live;
 use super::{Buffer, Gpu, GpuError, Plan, Texture, guarded, polled};
 
 /// What a mapping callback reports, once the GPU has copied the bytes and the buffer is mapped.
-type Mapped = Arc<(Mutex<Option<Result<(), wgpu::BufferAsyncError>>>, Condvar)>;
+type Mapped = Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>;
 
 /// How long a wait gives a callback that another thread's poll took to run, once the GPU has nothing
 /// left to do. Only one that never does takes it all.
 const TAKEN: Duration = Duration::from_secs(30);
+
+/// How long a wait looks again at once, only letting other threads run: a small read is here sooner
+/// than the shortest rest ends.
+const EAGER: Duration = Duration::from_micros(100);
 
 /// The least and the most a wait rests between looking at what the GPU has finished.
 const SHORTEST: Duration = Duration::from_micros(50);
@@ -34,6 +39,8 @@ fn rest(waited: Duration) -> Duration {
 #[derive(Debug)]
 pub struct PendingRead {
     device: Contained<wgpu::Device>,
+    /// Without its queue a device never says what finished, nor that all of it did.
+    _queue: Contained<wgpu::Queue>,
     /// What the GPU copies into, until its bytes are here.
     staging: Option<Contained<wgpu::Buffer>>,
     mapped: Mapped,
@@ -100,31 +107,32 @@ impl PendingRead {
         let mut finished: Option<Instant> = None;
         loop {
             let all = polled(&self.device)?;
-            if self.heard(rest(began.elapsed())) {
+            if self.heard() {
                 return Ok(());
             }
             if all && finished.get_or_insert_with(Instant::now).elapsed() > TAKEN {
                 return Ok(());
             }
+            let waited = began.elapsed();
+            if waited < EAGER {
+                thread::yield_now();
+            } else {
+                // Not a condition variable's timeout, which Windows counts in whole milliseconds and
+                // ends at a tick of its timer, up to 15.6 ms on. A sleep has a finer timer there.
+                thread::sleep(rest(waited));
+            }
         }
     }
 
-    /// Whether the mapping finished, waiting up to `rest` to hear of it.
-    fn heard(&self, rest: Duration) -> bool {
-        let (mapped, reported) = &*self.mapped;
-        reported
-            .wait_timeout_while(mapped.lock().unwrap_or_else(PoisonError::into_inner), rest, |mapped| {
-                mapped.is_none()
-            })
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .is_some()
+    /// Whether the mapping finished.
+    fn heard(&self) -> bool {
+        self.mapped.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 
     /// The bytes out of the mapped staging buffer, if the mapping finished. However that went, the
     /// staging buffer is done with: a read kept for its bytes holds them once.
     fn take(&mut self) -> Result<(), GpuError> {
-        let finished = self.mapped.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let finished = self.mapped.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Some(finished) = finished else {
             return Ok(());
         };
@@ -197,12 +205,12 @@ impl Gpu {
         let reported = Arc::clone(&mapped);
         guarded(&self.device, || {
             staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-                *reported.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-                reported.1.notify_all();
+                *reported.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
             });
         })?;
         Ok(PendingRead {
             device: Contained::new((*self.device).clone()),
+            _queue: Contained::new((*self.queue).clone()),
             staging: Some(Contained::new(staging)),
             mapped,
             rows,
@@ -273,6 +281,8 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use crate::gpu::BufferUsage;
 
@@ -305,7 +315,7 @@ mod tests {
         failed.wait().unwrap();
         failed.bytes = None;
         failed.staging = Some(Contained::new((*buffer.raw).clone()));
-        *failed.mapped.0.lock().unwrap() = Some(Err(wgpu::BufferAsyncError));
+        *failed.mapped.lock().unwrap() = Some(Err(wgpu::BufferAsyncError));
         let problem = failed.wait().unwrap_err();
         assert!(failed.staging.is_none(), "a failed one is done with it too");
         assert_eq!(failed.poll().unwrap_err(), problem);
@@ -314,26 +324,52 @@ mod tests {
 
     #[test]
     fn the_device_is_anyones_while_a_read_waits() {
+        const MANY: usize = 100;
         let Some((gpu, buffer)) = holding("the_device_is_anyones", &[7; 16]) else {
             return;
         };
-        let mut read = gpu.read_buffer_later(&buffer, 0, 16).unwrap();
-        while read.mapped.0.lock().unwrap().is_none() {
-            polled(&gpu.device).unwrap();
-        }
-        // Mapped, and not told so until this thread has used the device.
-        let told: Mapped = Arc::default();
-        let finished = std::mem::replace(&mut read.mapped, Arc::clone(&told));
-        std::thread::scope(|scope| {
-            let waiting = scope.spawn(move || read.into_bytes());
-            for round in 0..20u8 {
-                gpu.write_buffer(&buffer, 0, &[round; 16]).unwrap();
-                assert_eq!(gpu.read_buffer(&buffer, 0, 16).unwrap(), [round; 16]);
-            }
-            *told.0.lock().unwrap() = finished.0.lock().unwrap().take();
-            told.1.notify_all();
-            assert_eq!(waiting.join().unwrap().unwrap(), [7; 16]);
+        let wide = 32 << 20;
+        let from = gpu.buffer(wide, BufferUsage::STORAGE).unwrap();
+        let into = gpu.buffer(wide, BufferUsage::STORAGE).unwrap();
+        // wgpu destroys a buffer under the lock it presents a window's image under, which a wait of its
+        // own holds until the GPU is done. Copies keep the GPU busy ahead of a read, more of them each
+        // round until this thread has destroyed many before the wait heard of the read. A wait that
+        // held the lock would let it only between letting go and hearing, however long the GPU took.
+        let used = (0..9).any(|doubled| {
+            let read = gpu
+                .read_later(16, None, |encoder, staging| {
+                    for _ in 0..4 << doubled {
+                        encoder.copy_buffer_to_buffer(&from.raw, 0, &into.raw, 0, wide);
+                    }
+                    encoder.copy_buffer_to_buffer(&buffer.raw, 0, staging, 0, 16);
+                })
+                .unwrap();
+            let mapped = Arc::clone(&read.mapped);
+            let taken = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let waiting = scope.spawn(|| {
+                    let bytes = read.into_bytes();
+                    taken.store(true, Ordering::Release);
+                    bytes
+                });
+                // Let it begin to wait: were it late, this would only find the device free.
+                thread::sleep(Duration::from_millis(5));
+                let mut times = 0;
+                while times < MANY && !taken.load(Ordering::Acquire) && mapped.lock().unwrap().is_none() {
+                    let small = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: 16,
+                        usage: wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    small.destroy();
+                    times += 1;
+                }
+                assert_eq!(waiting.join().unwrap().unwrap(), [7; 16]);
+                times == MANY
+            })
         });
+        assert!(used, "the lock was free only once each read had arrived");
     }
 
     #[test]

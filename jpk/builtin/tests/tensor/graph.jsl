@@ -1167,6 +1167,32 @@ suite.describe('@jess/tensor graphs on a GPU', function()
     end
   end)
 
+  suite.it('counts each size its values have apart, as the plans hold them', function()
+    local rows = matrix('f32', 8, 64, 1)
+    local widths = [for index in range(0, 6) => 64 - index * 8]
+    local steps = [for index in range(2, #widths) => matrix('f32', widths[index], widths[index - 1], 1)]
+    local function narrowing(bytes: number?): tensor.Graph
+      local graph = engine:graph { name = 'narrowing', positions = 32, capacity = 32, limits = { bytes = bytes } }
+      local state = graph:lookup('rows', rows.tensor)
+      for index, weights in steps do
+        state = graph:matmul(`step {index}`, state, weights.tensor)
+      end
+
+      graph:keep(state)
+      return graph
+    end
+
+    -- No two are of one size, so none shares memory: a run of 32 holds them all, and so does a run of
+    -- one, in plans of its own, but for the last, which is kept.
+    local several = sum[for width in widths => 32 * width * 4]
+    local single = sum[for width in widths[1:#widths - 1] => width * 4]
+    local before = device.memory.buffers
+    local model = narrowing(several + single):compile()
+    expect(model.single ~= model.plans).toBe(true)
+    expect(device.memory.buffers - before <= several + single + 1024).toBe(true)
+    expect(function() narrowing(several + single - 1):compile() end).toThrow('the graph takes more than')
+  end)
+
   suite.it('multiplies every position of a run beside what a workgroup takes at once', function()
     -- A run of several takes sixteen positions of these weights at a time, and the rows a run writes
     -- end with it, whatever the last sixteen would take.

@@ -55,7 +55,7 @@ impl std::fmt::Debug for Surface {
 /// One image of a surface, drawn into and then presented.
 #[derive(Debug)]
 pub struct SurfaceFrame {
-    raw: wgpu::SurfaceTexture,
+    raw: Contained<wgpu::SurfaceTexture>,
     texture: Texture,
 }
 
@@ -139,7 +139,7 @@ impl Gpu {
     /// Presents `frame`: what was drawn into it reaches the window.
     pub fn present(&self, frame: SurfaceFrame) {
         // A frame that can't be shown is the next one's error.
-        drop(guarded(&self.device, || self.queue.present(frame.raw)));
+        drop(guarded(&self.device, || self.queue.present(frame.raw.into_inner())));
     }
 }
 
@@ -219,7 +219,7 @@ impl Surface {
             return Ok(None);
         };
         let raw = match guarded(&gpu.device, || surface.get_current_texture())? {
-            wgpu::CurrentSurfaceTexture::Success(raw) | wgpu::CurrentSurfaceTexture::Suboptimal(raw) => raw,
+            wgpu::CurrentSurfaceTexture::Success(raw) | wgpu::CurrentSurfaceTexture::Suboptimal(raw) => Contained::new(raw),
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
             wgpu::CurrentSurfaceTexture::Outdated => {
                 gpu.checked(|| surface.configure(&gpu.device, &self.config))?;
@@ -242,7 +242,7 @@ impl Surface {
             samples: 1,
             usage: TextureUsage::TARGET,
         };
-        let texture = Texture::wrap(gpu, raw.texture.clone(), desc);
+        let texture = guarded(&gpu.device, || Texture::wrap(gpu, raw.texture.clone(), desc))?;
         Ok(Some(SurfaceFrame { raw, texture }))
     }
 

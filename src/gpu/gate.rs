@@ -2,16 +2,20 @@
 //!
 //! wgpu's OpenGL backend reaches the driver through one lock, and a thread that waits too long for
 //! it panics: 6 seconds on Linux, 1 on Windows. A compile or a wait for the GPU on one thread holds
-//! it that long, while another thread of Jess's (a frame, a load) asks for it. Once a device on
-//! OpenGL opens, every call into wgpu, and every object freed, waits its turn here first, where
-//! waiting has no limit, so the lock is never waited for at all. A thread inside may enter again.
-//! No other backend waits here.
+//! it that long, while another thread of Jess's (a frame, a load) asks for it. From before the first
+//! instance that reaches OpenGL is made, every call into wgpu, and every object freed, waits its turn
+//! here first, where waiting has no limit, so the lock is never waited for at all. A thread inside may
+//! enter again.
+//!
+//! The gate is one for the process. An instance made for other backends alone never keeps it; once
+//! one that reaches OpenGL does, as `WGPU_BACKEND=vulkan,gl` asks for, devices on every backend take
+//! turns, and a compile on one thread holds up a frame on another.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::{self, ThreadId};
 
-/// Whether a device on OpenGL has opened: from then on the gate is kept.
+/// Whether an instance that reaches OpenGL was made, or is about to be: the gate is kept from then on.
 static KEPT: AtomicBool = AtomicBool::new(false);
 
 /// The thread inside, and how many times it entered.
