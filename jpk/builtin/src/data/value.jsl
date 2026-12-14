@@ -248,7 +248,11 @@ local function json(value: Value, out: Writer)
     write(out, intText(value))
   elseif kind == 'float' then
     local number = floatOf(value)
-    write(out, if number ~= number or math.abs(number) == math.huge then 'null' else shortest(number, true))
+    if number ~= number or math.abs(number) == math.huge then
+      error('json: a number that is NaN or infinite has no JSON', 0)
+    end
+
+    write(out, shortest(number, true))
   elseif kind == 'string' then
     write(out, jsonString(value :: string))
   elseif kind == 'array' then
@@ -1423,11 +1427,11 @@ array	map	variant
 
 Writes a value in one of the three formats. The codecs' own `encode` functions call this with their format; it's here for code that picks the format at run time.
 
-Non-finite floats are written as `null` in JSON, `.nan` or `.inf` (with a minus sign for negative infinity) in YAML, and `nan` or `inf` in TOML. TOML requires a map or variant at the document root; other root kinds raise an unsupported-type error.
+NaN and infinity are an error in JSON, which has no way to write them, where `serde_json` writes `null`: a reader couldn't tell a number that was lost from a real null. YAML writes them as `.nan` and `.inf`, and TOML as `nan` and `inf`, with a minus sign for negative infinity. TOML requires a map or variant at the document root; other root kinds raise an unsupported-type error.
 
 Encoding visits nested values recursively and does not detect cycles. Do not place an array, map, or variant inside itself: cyclic values eventually exhaust the Luau stack.
 
-- **Errors:** `data: unknown format '<name>' (expected json, yaml, or toml)`, plus whatever the format refuses: a null in TOML (`toml: unsupported unit type`), a `None` inside a TOML array (`toml: unsupported None value`), a bare table anywhere.
+- **Errors:** `data: unknown format '<name>' (expected json, yaml, or toml)`, plus whatever the format refuses: NaN or infinity in JSON (`json: a number that is NaN or infinite has no JSON`), a null in TOML (`toml: unsupported unit type`), a `None` inside a TOML array (`toml: unsupported None value`), a bare table anywhere.
 
 ```luau
 --!strict

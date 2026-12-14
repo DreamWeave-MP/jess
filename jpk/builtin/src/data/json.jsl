@@ -451,7 +451,7 @@ Writes a value built with [`@jess/data/value`](@/docs/api/value.md) as compact J
 
 - **Parameters:** `value`, from `value.struct`, `value.map`, `value.array`, `value.variant`, `value.float`, or a scalar.
 - **Returns:** the document, with no trailing newline.
-- **Errors:** `data: a bare table is neither a list nor a map: build it with array, map, or struct` for a Luau table that wasn't built with the value module. A Luau table says neither whether it is a list or a map nor what order its keys come in, and a writer that guessed would write a different document from the same data on another day.
+- **Errors:** `data: a bare table is neither a list nor a map: build it with array, map, or struct` for a Luau table that wasn't built with the value module. A Luau table says neither whether it is a list or a map nor what order its keys come in, and a writer that guessed would write a different document from the same data on another day. `json: a number that is NaN or infinite has no JSON`, where `serde_json` writes `null`. To write a null for such a number, pass `jess.null` in its place.
 
 ```luau
 --!strict
