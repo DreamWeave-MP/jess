@@ -3382,7 +3382,7 @@ function kernels.flux(spec: { columns: number, subgroup: number? }): Kernel
       local before = first - shader.select(opening, uint(0), uint(columns))
       local sum = shader.var(shader.float(0))
       strided(columns, index, function(place)
-        sum:set(sum.value + Elementwise.relu { input[first + place] - input[before + place] })
+        sum:set(sum.value + Elementwise.relu({ input[first + place] - input[before + place] }, {}))
       end)
 
       local total = workgroup(sum.value, index, Wide, add, spec.subgroup)
