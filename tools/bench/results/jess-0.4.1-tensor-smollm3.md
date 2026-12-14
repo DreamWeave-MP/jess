@@ -182,6 +182,21 @@ No frame is longer than two of the display's, plus a fraction of a millisecond. 
 
 The rest costs the model nothing that shows. `bench/speed.jsl MODEL 512 matrices` on NVIDIA, 8 runs each, taking turns on a warm card: 2520 prompt ids a second before and 2514 after, 108.9 decoded before and 110.0 after. An earlier rest of a sixteenth of the time waited, up to half a millisecond, made decoding 2% slower, and is a hundred and twenty-eighth now.
 
+Since then a read looks again at once for its first 0.1 ms, and sleeps between looks after that. Verified releases of `5a3928f`, before, and `bf2c669`, after, taking turns, on Linux; on Windows with a real GPU neither has been measured (#107).
+
+| | before | after |
+| --- | ---: | ---: |
+| 64 bytes written and read, RTX 2070 Super, ms | 0.127 | 0.037 |
+| the same, Intel UHD, ms | 0.264 | 0.252 |
+| the same, lavapipe, ms | 0.138 | 0.041 |
+| prompt ids a second, RTX 2070 Super | 2527 | 2527 |
+| decoded ids a second, RTX 2070 Super | 111.9 | 111.5 |
+| longest frame beside a worker's 1 slice, RTX 2070 Super, ms | 17.0 | 16.9 |
+| the same of 8 slices, ms | 17.0 | 17.0 |
+| the same of 1 slice, Intel UHD, ms | 66.2 | 17.0 |
+
+Reads are the median of 3 runs of 200, ids the mean of 8 runs, and frames the longest of 2 runs on NVIDIA and 1 on Intel. Intel's 66.2 ms is one frame of the one run before; the 2 runs above, of the same build, had none past 16.9 ms.
+
 With a worker compiling 120 new pipelines on the window's device instead (`compiling`, the drivers' caches off, 3 rounds), and the window asking for its own pipeline every frame, the script's part of a frame was 1.9 to 2.1 ms on NVIDIA where one lock covered every compile, and 0.12 to 0.13 ms now.
 
 ## What this can't see
