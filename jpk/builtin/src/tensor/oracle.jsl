@@ -393,7 +393,7 @@ function oracle.flux(input: { number }, columns: number): { number }
 end
 
 --- The frequency at the center of each row of `columns` magnitudes of samples taken `rate` times a
---- second, 0 for a silent row.
+--- second, 0 for a silent row or a sum below 0.
 function oracle.centroid(input: { number }, columns: number, rate: number): { number }
   local output: { number } = {}
   local spacing = rate / math.max((columns - 1) * 2, 1)
@@ -404,7 +404,8 @@ function oracle.centroid(input: { number }, columns: number, rate: number): { nu
       whole += input[first + column]
     end
 
-    table.insert(output, if whole > 0 then weighed / whole else 0)
+    -- A sum that is a NaN is below nothing, and above nothing.
+    table.insert(output, if whole <= 0 then 0 else weighed / whole)
   end
 
   return output

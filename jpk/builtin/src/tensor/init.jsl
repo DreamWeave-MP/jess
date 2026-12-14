@@ -600,7 +600,8 @@ has four whole numbers a run can change without a pipeline or a bind group being
   sample, which a device's `workgroupMemory` bounds (2048 samples on every device). `twiddles`
   holds `tensor.kernels.twiddles(size)`. `flux` gives how much each row of a spectrum rose from the
   row before, the sum of what each frequency rose by, and 0 for the first row of a run; `centroid`
-  the mean frequency of each row weighed by its magnitudes, 0 for a silent row.
+  the mean frequency of each row weighed by its magnitudes, 0 for a silent row. A NaN among the samples
+  of a row is a NaN in each of these, not silence, and in what the row after it rose by.
 - `rows` reduces each row of `columns` to one number: with `reduce` `'sum'` its sum, `'mean'` its
   mean, or `'max'` its largest, a NaN where the row has one.
 - `norm` divides a row by the root of its mean square and multiplies by `weight`; with `center` it

@@ -90,6 +90,11 @@ local function within(name: string, got: { number }, expected: { number }, bound
   end
 end
 
+--- Whether two numbers are one, or both are NaNs.
+local function same(left: number, right: number): boolean
+  return left == right or (left ~= left and right ~= right)
+end
+
 --- Where each half-precision float of a block is.
 local Halves: { [string]: { number } } = {
   f16 = { 0 },
@@ -707,6 +712,89 @@ suite.describe('@jess/tensor on a GPU', function()
         within(`centroid of {columns}`, read(output, #rows), oracle.centroid(input, columns, rate), function()
           return (columns + 8) * Unit * rate
         end)
+      end
+    end
+  end)
+
+  suite.it('finds no center of what is below 0, nor of what is no number', function()
+    local none = 0 / 0
+    local rows = {
+      { 0, -1e30, -1e30, -1e30, 0 },
+      { 0, 1e-30, 0, -1e30, 0 },
+      { 0, -1e-30, -1e-30, 0, 0 },
+      { 1, 2, none, 4, 5 },
+      { none, 1e30, 0, 0, 0 },
+      { 1, 2, math.huge, 4, 5 },
+      { 1, math.huge, 1, -math.huge, 1 },
+      { 1, 2, -math.huge, 4, 5 },
+      { 0, 0, 1, 0, 0 },
+    }
+
+    local input = [for values in rows for value in values => value]
+    local expected = oracle.centroid(input, 5, 48000)
+    for _, subgroup in { 1, engine.subgroup or 1 } do
+      local output = held(nil, #rows)
+      local kernel = tensor.kernels.centroid {
+        columns = 5,
+        rate = 48000,
+        subgroup = if subgroup > 1 then subgroup else nil,
+      }
+
+      engine:bind(kernel, { input = held(input), output = output }):run(#rows)
+      for row, found in read(output, #rows) do
+        expect({ row, same(found, expected[row]) }).toEqual { row, true }
+      end
+    end
+
+    expect(expected[1]).toBe(0)
+    expect(expected[2]).toBe(0)
+    expect(same(expected[4], none)).toBe(true)
+  end)
+
+  suite.it('keeps a NaN through the rise of a row, but in the first, which rose from nothing', function()
+    local none = 0 / 0
+    local rows = {
+      { none, 1, math.huge },
+      { 1, 1, 1 },
+      { 2, 0, 3 },
+      { 2, none, 3 },
+      { 1, 2, 3 },
+      { 1, 2, math.huge },
+      { 4, 1, 2 },
+    }
+
+    local input = [for values in rows for value in values => value]
+    for _, subgroup in { 1, engine.subgroup or 1 } do
+      local output = held(nil, #rows)
+      local kernel = tensor.kernels.flux { columns = 3, subgroup = if subgroup > 1 then subgroup else nil }
+      engine:bind(kernel, { input = held(input), output = output }):run(#rows)
+      local expected = oracle.flux(input, 3)
+      for row, found in read(output, #rows) do
+        expect({ row, same(found, expected[row]) }).toEqual { row, true }
+      end
+    end
+  end)
+
+  suite.it('finds no spectrum of a row with a NaN or an infinity in it, and that of the rows beside it', function()
+    for _, size in { 2, 8, 256 } do
+      local frequencies = size // 2 + 1
+      for _, wrong in { 0 / 0, math.huge, -math.huge } do
+        for _, place in { 1, size // 2 + 1, size } do
+          local input = random(size * 3, 1)
+          input[size + place] = wrong
+          local twiddles = arena:tensor('f32', { size })
+          twiddles.buffer:write(twiddles.offset, tensor.kernels.twiddles(size))
+          local output = held(nil, frequencies * 3)
+          local bindings = { input = held(input), twiddles = twiddles, output = output }
+          engine:bind(tensor.kernels.spectrum { size = size }, bindings):run(3)
+          local lost = if wrong == wrong then 'neither' else 'a NaN'
+          for index, found in read(output, frequencies * 3) do
+            local finite = math.abs(found) < math.huge
+            if finite ~= (index <= frequencies or index > frequencies * 2) or (lost == 'a NaN' and found == math.huge) then
+              error(`{size} samples, {wrong} at {place}: frequency number {index} is {found}`)
+            end
+          end
+        end
       end
     end
   end)

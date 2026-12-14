@@ -3349,7 +3349,12 @@ function kernels.spectrum(spec: { size: number }): Kernel
         local larger = shader.var(shader.max(shader.abs(realValue), shader.abs(imaginaryValue))).value
         local ratio = shader.min(shader.abs(realValue), shader.abs(imaginaryValue)) / larger
         local scaled = larger * shader.sqrt(ratio * ratio + 1)
+        -- Past every number's bits are an infinity's, and then a NaN's: the larger is what it says.
+        local realSize = shader.bitAnd(floatBits(realValue), uint(0x7fffffff))
+        local imaginarySize = shader.bitAnd(floatBits(imaginaryValue), uint(0x7fffffff))
+        local most = shader.var(shader.max(realSize, imaginarySize)).value
         local magnitude = shader.select(shader.greater(larger, shader.float(0)), scaled, shader.float(0))
+        magnitude = shader.select(shader.less(most, uint(Infinity)), magnitude, float(most))
         shader.write(frame.pass.output, row * uint(frequencies) + frequency, magnitude)
       end)
     end,
@@ -3358,7 +3363,8 @@ function kernels.spectrum(spec: { size: number }): Kernel
 end
 
 --- How much each row of `columns` magnitudes, a spectrum, grew from the row before: the sum of
---- what each rose by, and 0 for the first row of a run. A workgroup takes a row.
+--- what each rose by, and 0 for the first row of a run. Where a frequency of either row is a NaN, so
+--- is the sum. A workgroup takes a row.
 function kernels.flux(spec: { columns: number, subgroup: number? }): Kernel
   local columns = spec.columns
   positive('flux', { columns = columns })
@@ -3371,14 +3377,16 @@ function kernels.flux(spec: { columns: number, subgroup: number? }): Kernel
     function(frame)
       local input, index, row = frame.pass.input, frame.index, frame.group.y
       local first = row * uint(columns)
-      -- The first row is compared with itself, which rose by nothing.
-      local before = first - shader.select(shader.equal(row, uint(0)), uint(0), uint(columns))
+      -- The first row is compared with itself, whose rise is nothing, whatever is in it.
+      local opening = shader.equal(row, uint(0))
+      local before = first - shader.select(opening, uint(0), uint(columns))
       local sum = shader.var(shader.float(0))
       strided(columns, index, function(place)
-        sum:set(sum.value + shader.max(input[first + place] - input[before + place], shader.float(0)))
+        sum:set(sum.value + Elementwise.relu { input[first + place] - input[before + place] })
       end)
 
       local total = workgroup(sum.value, index, Wide, add, spec.subgroup)
+      total = shader.select(opening, shader.float(0), total)
       shader.when(shader.equal(index, uint(0)), function() shader.write(frame.pass.output, row, total) end)
     end,
     function(positions) return { 1, positions } end
@@ -3387,7 +3395,7 @@ end
 
 --- The frequency at the center of each row of `columns` magnitudes, a spectrum of samples taken
 --- `rate` times a second: the mean of the frequencies, each weighed by its magnitude, and 0 for a
---- silent row. A workgroup takes a row. It brings magnitudes of a very large or small row nearer to 1
+--- silent row or a sum below 0, and a NaN where the row has a NaN or ∞. A workgroup takes a row. It brings magnitudes of a very large or small row nearer to 1
 --- first, by 2^64, so that their sums are numbers a float holds and divides by: in the bits of each,
 --- since a compiler may take a factor of every term out of a sum, which would then overflow as it did.
 function kernels.centroid(spec: { columns: number, rate: number, subgroup: number? }): Kernel
@@ -3409,7 +3417,9 @@ function kernels.centroid(spec: { columns: number, rate: number, subgroup: numbe
       local input, index, row = frame.pass.input, frame.index, frame.group.y
       local first = row * uint(columns)
       local largest = shader.var(shader.float(0))
-      strided(columns, index, function(place) largest:set(shader.max(largest.value, input[first + place])) end)
+      strided(columns, index, function(place)
+        largest:set(shader.max(largest.value, shader.abs(input[first + place])))
+      end)
       local most = shader.var(workgroup(largest.value, index, Wide, shader.max, spec.subgroup)).value
       local large = shader.greater(most, shader.float(2 ^ 64))
       local small = shader.less(most, shader.float(2 ^ -64))
@@ -3431,6 +3441,10 @@ function kernels.centroid(spec: { columns: number, rate: number, subgroup: numbe
       local bottom = workgroup(whole.value, index, Wide, add, spec.subgroup)
       local center =
         shader.select(shader.greater(bottom, shader.float(0)), top / bottom * spacing, shader.float(0))
+      -- Only a row with a NaN or an infinity sums to either: none of it is a frequency.
+      local sumBits = floatBits(bottom)
+      local lost = shader.logicalOr(isNaN(sumBits), shader.equal(sumBits, uint(Infinity)))
+      center = shader.select(lost, float(NotANumber), center)
       shader.when(shader.equal(index, uint(0)), function() shader.write(frame.pass.output, row, center) end)
     end,
     function(positions) return { 1, positions } end
