@@ -544,6 +544,26 @@ suite.describe('encode', function()
     expect(function() json.encodeTable(0 / 0) end).toThrow 'NaN or infinite'
   end)
 
+  suite.it('refuses a number JSON can\'t write, wherever it is, and writes it in YAML and TOML', function()
+    for _, number in { 0 / 0, math.huge, -math.huge } do
+      local documents: { values.Value } = {
+        number,
+        values.float(number),
+        values.array { 1, number },
+        values.struct { { 'ratio', number } },
+        values.variant('ratio', number),
+      }
+
+      for _, document in documents do
+        expect(function() json.encode(document) end).toThrow 'json: a number that is NaN or infinite has no JSON'
+        expect(function() values.encode(document, 'json') end).toThrow 'NaN or infinite'
+      end
+    end
+
+    expect(yaml.encode(values.array { 0 / 0, math.huge, -math.huge })).toBe '- .nan\n- .inf\n- -.inf\n'
+    expect(toml.encode(values.struct { { 'ratio', -math.huge } })).toBe 'ratio = -inf\n'
+  end)
+
   suite.it('has one null, jess.null, everywhere', function()
     expect(json.null).toBe(jess.null)
     expect(yaml.decode 'null').toBe(jess.null)
