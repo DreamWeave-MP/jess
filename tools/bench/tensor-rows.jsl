@@ -32,7 +32,14 @@ local function rowsOf(count: number, columns: number): buffer
   return bytes
 end
 
-local function measure(title: string, batch: number, columns: number, build: (graph: tensor.Graph, input: tensor.Value) -> ())
+--- Times the passes `build` adds over runs of `count` rows, of a graph with room for `batch`.
+local function measure(
+  title: string,
+  batch: number,
+  columns: number,
+  count: number,
+  build: (graph: tensor.Graph, input: tensor.Value) -> ()
+)
   local graph = engine:graph { name = title, batch = batch, timed = true }
   build(graph, graph:input('rows', columns))
   local model = graph:compile()
@@ -40,7 +47,7 @@ local function measure(title: string, batch: number, columns: number, build: (gr
   local times: { [string]: { number } } = {}
   local order: { string } = {}
   for run = 1, Warm + Runs do
-    model:run(batch)
+    model:run(count)
     for _, timing in model.plans[1]:timings() or {} do
       if run <= Warm then
         continue
@@ -67,23 +74,25 @@ for _, shape in { { 16384, 16, 64 }, { 4096, 128, 256 } } do
   local batch, columns, count = shape[1], shape[2], shape[3]
   local points = arena:tensor('f32', { count, columns })
   points.buffer:write(points.offset, rowsOf(count, columns))
-  measure(`k-means {batch}x{columns} to {count}`, batch, columns, function(graph, input)
-    local apart = graph:distance('apart', input, points)
-    graph:keep(graph:means('means', input, graph:argminRows('nearest', apart), count))
-    graph:keep(graph:leastRows('closest', apart, 8))
-  end)
+  for _, now in { batch, batch // 16 } do
+    measure(`k-means {now} of {batch}x{columns} to {count}`, batch, columns, now, function(graph, input)
+      local apart = graph:distance('apart', input, points)
+      graph:keep(graph:means('means', input, graph:argminRows('nearest', apart), count))
+      graph:keep(graph:leastRows('closest', apart, 8))
+    end)
+  end
 end
 
 for _, shape in { { 16384, 64 }, { 1024, 4096 } } do
   local batch, columns = shape[1], shape[2]
-  measure(`rows {batch}x{columns}`, batch, columns, function(graph, input)
+  measure(`rows {batch}x{columns}`, batch, columns, batch, function(graph, input)
     graph:keep(graph:softmax('softmax', input))
     graph:keep(graph:sumRows('sum', input))
     graph:keep(graph:transpose('turned', input))
   end)
 end
 
-measure('sound 2048x1024', 2048, 1024, function(graph, input)
+measure('sound 2048x1024', 2048, 1024, 2048, function(graph, input)
   local spectrum = graph:spectrum('spectrum', input)
   graph:keep(graph:flux('flux', spectrum))
   graph:keep(graph:centroid('centroid', spectrum, 48000))
