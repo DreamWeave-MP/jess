@@ -154,14 +154,6 @@ pub fn run_in(runtime: &Runtime, paths: &[PathBuf]) -> l3i::Result<TestRun> {
     Ok(run)
 }
 
-/// Runs package tests with their host-owned scratch directory exposed as `scratchRoot`.
-pub(crate) fn run_in_with_scratch(runtime: &Runtime, paths: &[PathBuf], scratch: &Path) -> l3i::Result<TestRun> {
-    let globals = Table::from_value(runtime.global("_G")?)?;
-    let scratch = scratch.display().to_string();
-    l3i::readonly::set_read_only_field(runtime, &globals, "scratchRoot", &scratch)?;
-    run_in(runtime, paths)
-}
-
 /// Runs one module's suite in `runtime`, adding its report to `run`.
 fn run_module(runtime: &Runtime, path: &Path, run: &mut TestRun) -> l3i::Result<()> {
     let logs = Rc::new(RefCell::new(Vec::new()));

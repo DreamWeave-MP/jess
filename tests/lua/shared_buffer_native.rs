@@ -44,7 +44,8 @@ fn with_state() -> Runtime {
         &["shared-buffer.create".to_owned(), "shared-buffer.limit".to_owned()],
     )
     .unwrap();
-    let state = Table::from_value(runtime.eval::<Value>("return {}").unwrap()).unwrap();
+    let state = Table::new(&runtime.stack(), 0, 0).unwrap();
+    set_global(&runtime, "bits", &Bits64(8));
     set_global(&runtime, "state", &state);
     runtime
 }
@@ -187,7 +188,6 @@ fn message(error: &impl ToString) -> String {
 #[test]
 fn failed_guards_raise_what_the_method_raises() {
     let (runtime, _) = fixture();
-    set_global(&runtime, "bits", &Bits64(8));
     let offsets = [
         "-1",
         "-0.5",

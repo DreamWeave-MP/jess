@@ -201,14 +201,16 @@ pub fn runtime_with_profile(options: Options, capabilities: &[String], profiling
     })?;
     runtime.set_global("require", &require)?;
     runtime.set_global("print", &print_function(&runtime)?)?;
-    // `vector:writef32x3(buffer, offset)`: three f32 stores, which native code lowers to stores
-    // behind one bounds check; this is the interpreter half a failed guard lands in.
-    runtime.install_vector_buffer_writer()?;
     // Luau only resolves builtins like `buffer.readi32` and `math.floor` once, and only calls them
     // on its fast path, in an environment marked safe. Without it every call is a table lookup
     // and a full call, which is most of the time a numeric script spends. What jess replaces
     // (`print`, `require`) is replaced above, before any script loads.
     runtime.sandbox_globals()?;
+    // The first load seals global bindings. Install arg after sandboxing so the table
+    // itself stays writable across script calls, including those after package activation.
+    let globals = Table::from_value(runtime.global("_G")?)?;
+    let arg = Table::new(&runtime.stack(), 0, 1)?;
+    l3i::readonly::set_read_only_field(&runtime, &globals, "arg", &arg)?;
     if profiling {
         runtime.set_sampled_context(Some(1));
     }

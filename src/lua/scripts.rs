@@ -98,11 +98,12 @@ pub fn require_jsl(path: &Path) -> l3i::Result<()> {
 /// 0 is `name`.
 pub(crate) fn run_loaded(runtime: &Runtime, name: &str, function: &Function, args: &[String]) -> l3i::Result<Vec<Value>> {
     let jess = state(runtime)?;
-    let (arg, call_args) = {
+    let call_args = {
+        let arg = Table::from_value(runtime.global("arg")?)?;
         let stack = runtime.stack();
-        let arg = Table::new(&stack, args.len(), 1)?;
         stack.with_frame(|frame| {
             let table = arg.push_to(frame)?;
+            table.clear(frame)?;
             frame.push_string(name)?;
             table.raw_set_index(frame, 0)?;
             for (index, value) in args.iter().enumerate() {
@@ -111,19 +112,15 @@ pub(crate) fn run_loaded(runtime: &Runtime, name: &str, function: &Function, arg
             }
             Ok(())
         })?;
-        let call_args = args
-            .iter()
+        args.iter()
             .map(|value| {
                 crate::lua::stored(&stack, |frame| {
                     frame.push_string(value)?;
                     Ok(())
                 })
             })
-            .collect::<l3i::Result<Vec<_>>>()?;
-        (arg, call_args)
+            .collect::<l3i::Result<Vec<_>>>()?
     };
-    let globals = Table::from_value(runtime.global("_G")?)?;
-    l3i::readonly::set_read_only_field(runtime, &globals, "arg", &arg)?;
     let _scope = script_call(runtime);
     call_variadic(runtime, &jess, function, &call_args).map_err(crate::lua::callback_error)
 }

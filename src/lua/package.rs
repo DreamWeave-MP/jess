@@ -1478,8 +1478,12 @@ struct Shared<'a> {
 }
 
 /// The package under test as one provider activated it, in a runtime with every layer active.
-fn activate_for_tests(shared: &Shared<'_>, provider: usize) -> l3i::Result<(Runtime, PlanPackage)> {
+fn activate_for_tests(shared: &Shared<'_>, provider: usize, scratch: Option<&Path>) -> l3i::Result<(Runtime, PlanPackage)> {
     let runtime = crate::lua::runtime_with_capabilities(shared.options.clone(), shared.capabilities)?;
+    if let Some(folder) = scratch {
+        let globals = Table::from_value(runtime.global("_G")?)?;
+        l3i::readonly::set_read_only_field(&runtime, &globals, "scratchRoot", &folder.display().to_string())?;
+    }
     let mut locations = vec![shared.providers[provider].clone()];
     locations.extend_from_slice(shared.packages);
     let plan = activate_with(&runtime, &locations, shared.layers, None, shared.search)?;
@@ -1526,18 +1530,15 @@ fn test_each_alone(shared: &Shared<'_>, jobs: usize) -> l3i::Result<Vec<(crate::
                         let (provider, module) = (job / count, job % count);
                         let began = std::time::Instant::now();
                         let ran = (|| -> l3i::Result<crate::lua::testing::ModuleReport> {
-                            let (runtime, _) = activate_for_tests(shared, provider)?;
                             let folder = shared
                                 .scratch
                                 .join(if provider == 0 { "source" } else { "jpk" })
                                 .join(module.to_string());
                             std::fs::create_dir_all(&folder)
                                 .map_err(|source| error(format!("failed to create '{}': {source}", folder.display())))?;
-                            let mut run = crate::lua::testing::run_in_with_scratch(
-                                &runtime,
-                                std::slice::from_ref(&shared.modules[module]),
-                                &folder,
-                            )?;
+                            let (runtime, _) = activate_for_tests(shared, provider, Some(&folder))?;
+                            let mut run =
+                                crate::lua::testing::run_in(&runtime, std::slice::from_ref(&shared.modules[module]))?;
                             let mut report = run.modules.pop().ok_or_else(|| error("a module ran without a report"))?;
                             // The module's whole cost: its runtime and the package's activation in
                             // it are made for this module and for nothing else.
@@ -1559,7 +1560,7 @@ fn test_each_alone(shared: &Shared<'_>, jobs: usize) -> l3i::Result<Vec<(crate::
         // The digests and locations, from an activation of this thread's own: a provider that
         // cannot be activated at all is said once, here, and not once a module.
         for (provider, slot) in packages.iter_mut().enumerate() {
-            match activate_for_tests(shared, provider) {
+            match activate_for_tests(shared, provider, None) {
                 Ok((_, package)) => *slot = Some(package),
                 Err(error) => {
                     failure.get_or_insert_with(|| crate::lua::error_message(&error));

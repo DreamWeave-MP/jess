@@ -657,8 +657,20 @@ fn install(cx: &mut InstallContext<'_>, built_in: &BuiltIn, dependencies: impl l
     let runtime = cx.runtime();
     // One root stack at a time: the exports are read before the module installer opens its own.
     let (exports, values) = {
-        let exports = exports(runtime, built_in, dependencies)?;
+        // Loading a factory into the application environment would seal it before
+        // the remaining extensions and Jess have installed their globals.
+        let globals = Table::from_value(runtime.global("_G")?)?;
         let stack = runtime.stack();
+        let env = Table::from_value(crate::lua::stored(&stack, |frame| {
+            globals.push_to(frame)?.clone_table(frame)?;
+            Ok(())
+        })?)?;
+        let chunk = stack.with_frame(|frame| {
+            let loaded = runtime.load_with_env(frame, built_in.path, built_in.source, &runtime.compile_options(), &env)?;
+            Function::from_value(Value::store(loaded)?)
+        })?;
+        let factory: Function = chunk.invoke(&stack, ())?;
+        let exports: Table = factory.invoke(&stack, dependencies)?;
         let values = built_in
             .members
             .iter()
