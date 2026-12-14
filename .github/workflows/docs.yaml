@@ -12,6 +12,9 @@ on:
       - "site/**"
       - "tools/site/**"
       - "tests/fixtures/docs/**"
+      - "tests/cli/docs.rs"
+      - "tests/lua/luau_style.rs"
+      - "tests/lua/network_capability/application.rs"
       - "jess.lock"
       - "jess-workspace.toml"
       - "jpk/builtin/**"
@@ -25,6 +28,9 @@ on:
       - "site/**"
       - "tools/site/**"
       - "tests/fixtures/docs/**"
+      - "tests/cli/docs.rs"
+      - "tests/lua/luau_style.rs"
+      - "tests/lua/network_capability/application.rs"
       - "jess.lock"
       - "jess-workspace.toml"
       - "jpk/builtin/**"
@@ -51,22 +57,17 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # Pull requests restore main's cache and save none of their own, which only pushed main's
-      # caches out of the repository's 10 GB.
       - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # The docs build is not a measurement, so it takes the development build: the dev profile,
-      # and clang and lld linking without cross-language LTO, as tools/dev/no-lto.sh arranges for
-      # an edit loop. `--release` still applied the release profile's fat LTO.
+      # The docs build is not a measurement, so it takes the development build: clang and lld link
+      # without cross-language LTO, as tools/dev/no-lto.sh arranges for an edit loop.
       - name: Build jess
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
           . tools/dev/no-lto.sh
-          cargo build --locked
-          echo "$CARGO_TARGET_DIR/debug" >> "$GITHUB_PATH"
+          cargo build --release --locked
+          echo "$CARGO_TARGET_DIR/release" >> "$GITHUB_PATH"
 
       # The generator, exactly as jess.lock pins it, from its publisher: the dreamweave-site site,
       # whose first release the lock has pinned since the DreamWeave sites came up.
@@ -87,13 +88,14 @@ jobs:
           jess check tests/fixtures/docs/arguments.jsl tests/fixtures/docs/http-denied.jsl
           jess run --capability process.spawn --capability filesystem.read tools/site/tests/cli-reference.jsl
 
-      # The integration tests that read the docs (cli::docs, the application tutorial's
-      # lua::network_capability::application, and the source API blocks' style) run in
-      # release.yaml's test jobs, on every pull request.
       - name: Check the tutorials
         run: |
           jess check tools/site/tests/tutorials.jsl
           JESS_DOCS_RUNTIME="$(command -v jess)" jess test --capability process.spawn --capability process.environment --capability filesystem.read --capability filesystem.write tools/site/tests/tutorials.jsl
+          . tools/dev/no-lto.sh
+          cargo test --locked --test integration cli::docs::
+          cargo test --locked --test integration lua::network_capability::application::
+          cargo test --locked --test integration lua::luau_style::source_api_documentation_blocks_follow_the_style
 
       - name: Build the site
         run: jess workspace run --trusted jess-site-build -- site/public
