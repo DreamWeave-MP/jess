@@ -486,3 +486,38 @@ pub(crate) fn stored(scope: &impl Scope, build: impl FnOnce(&Frame<'_>) -> l3i::
         Value::store(frame.top_value())
     })
 }
+
+/// Load cached bytecode against a private copy of the globals. L3i 4's
+/// `load_with_env` accepts only source. Like L3i's sandbox loader, give a new
+/// Lua thread its own globals before `LoadScope` seals them on the first load.
+fn with_environment<T>(
+    runtime: &Runtime,
+    arg: Option<&Table>,
+    body: impl FnOnce(&l3i::stack::Stack<'_>) -> l3i::Result<T>,
+) -> l3i::Result<T> {
+    let globals = Table::from_value(runtime.global("_G")?)?;
+    let thread = runtime.new_thread()?;
+    let stack = runtime.stack();
+    let env = Table::from_value(stored(&stack, |frame| {
+        globals.push_to(frame)?.clone_table(frame)?;
+        Ok(())
+    })?)?;
+    env.set(&stack, "_G", &env)?;
+    if let Some(arg) = arg {
+        env.set(&stack, "arg", arg)?;
+    }
+    thread.with_stack(&stack, |loader| {
+        loader.with_frame(|frame| {
+            env.push_to(frame)?;
+            // SAFETY: the idle, newly created thread has no loaded chunks. The
+            // top slot holds a table from this VM. Replacing this thread's
+            // globals pops that table and neither allocates nor runs Lua.
+            #[allow(ffi_unwind_calls)] // Replacing the globals of a fresh thread cannot raise.
+            unsafe {
+                l3i::ffi::lua_replace(Scope::state(frame), l3i::ffi::LUA_GLOBALSINDEX);
+            }
+            Ok(())
+        })?;
+        body(loader)
+    })
+}
