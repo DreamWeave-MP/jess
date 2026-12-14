@@ -39,7 +39,8 @@ fn rest(waited: Duration) -> Duration {
 #[derive(Debug)]
 pub struct PendingRead {
     device: Contained<wgpu::Device>,
-
+    /// Without its queue a device never says what finished, nor that all of it did.
+    _queue: Contained<wgpu::Queue>,
     /// What the GPU copies into, until its bytes are here.
     staging: Option<Contained<wgpu::Buffer>>,
     mapped: Mapped,
@@ -209,7 +210,7 @@ impl Gpu {
         })?;
         Ok(PendingRead {
             device: Contained::new((*self.device).clone()),
-
+            _queue: Contained::new((*self.queue).clone()),
             staging: Some(Contained::new(staging)),
             mapped,
             rows,
