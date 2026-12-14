@@ -34,4 +34,8 @@ The first chunk loaded into an environment seals its globals, the Luau libraries
 - [L3i's `@dream/*` modules](@/docs/api/l3i.md) provide primitives such as filesystem, bytes, networking, and process access. Jess gates operations that require authority.
 - The [`jess` global](@/docs/api/jess.md), its `@jess/*` runtime modules, and the built-in package provide Jess's domains, application services, codecs, tools, and other APIs. Package exports add application-specific behavior on top.
 
+Use `require '@dream/compute'` for CPU array math. A slot describes the shape of an input. Combine slots and constants into an expression, compile it once, then run it on different buffers or immutable tensors. Workers get their own programs and budgets. Each runtime allows 64 MiB shared by native tensors, prepared weights, temporaries and scratch space, 4,096 expression nodes and 512 programs. Each call runs on the calling thread.
+
+Use `require '@dream/crypto'` for authenticated encryption, signatures, key agreement, HKDF and Argon2id passwords. Keys are handles. A runtime may hold 4,096 live keys. One password operation may use up to 256 MiB, or the runtime's [heap ceiling](@/docs/cli/run.md#a-heap-ceiling) if smaller.
+
 An editor's types are generated for one installed Jess. [Editor Setup](@/docs/getting-started/editor-setup.md) explains how to generate and refresh them. The type checker and runtime are separate: check code before running it, and remember that a successful check cannot grant a capability or guarantee a file exists.
