@@ -590,7 +590,7 @@ has four whole numbers a run can change without a pipeline or a bind group being
   row (to 256) takes it, in `most` rounds that each pass over the row, so `most` is at most 64.
   `transpose` turns `rows` rows into columns through tiles in workgroup memory; `means` gives the
   mean of each of `groups` groups of rows, those whose `assignment` row names it, and then how many
-  they are: a workgroup a column of a group, whose invocations add in a fixed tree with no atomics,
+  they are: a workgroup takes eight columns of a group, and adds in a fixed tree with no atomics,
   so it is the same every run, though not added in the order of the rows. With `counted`, both
   take the rows before what `count` holds, and `transpose` writes 0 for the rest.
   A sum is a float's: where it overflows, the mean of `means` and of `rows` is ±∞, though the mean
@@ -774,8 +774,8 @@ Of a chain's steps, `abs`, `relu`, `min`, `max`, `clamp`, and `where` are exact;
 2.5 of the result's spacings (2^-23 of its size each) where the divisor is between 2^-126 and
 2^126, `rsqrt` within 2, `sqrt` as close as 1 over `rsqrt`, `log` within 3, or 2^-21 where its input
 is between 0.5 and 2, and `exp` within 3 + 2|x|: what WGSL promises. `sigmoid`, `silu`, `tanh`, and
-`gelu` are as close as the `exp` and `tanh` they are made of. The reference, `@jess/tensor/oracle`,
-rounds each step to a float as the program does, so a step that overflows overflows in both.
+`gelu` are as close as the `exp` and `tanh` they are made of. The reference this module's own tests
+hold it to rounds each step to a float as the program does, so a step that overflows overflows in both.
 
 What goes through halves is off by two things more, and they add up apart:
 
