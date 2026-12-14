@@ -38,6 +38,29 @@ Each figure is the median of 41 runs of `GpuPlan:timings`, in milliseconds, afte
 
 The card was busy for part of two of the NVIDIA runs, which is why the better is given. The other passes agree between the builds.
 
+### Rows that aren't numbers, and runs that don't fill a graph
+
+`spectrum`, `flux` and `centroid` keep a NaN they are given. Verified releases of `5a3928f`, before, and `bf2c669`, after, the better of two runs each, on `sound 2048×1024`:
+
+| Pass | NVIDIA before | NVIDIA after | Intel UHD before | Intel UHD after |
+| --- | ---: | ---: | ---: | ---: |
+| spectrum | 0.3376 | 0.3423 | 6.4037 | 6.5065 |
+| flux | 0.0183 | 0.0190 | 0.7318 | 0.7370 |
+| centroid | 0.0255 | 0.0259 | 1.6501 | 1.6577 |
+
+Up to 4% more on NVIDIA. On Intel, two runs of one build differ by more than the builds do.
+
+`means` of a run that fills a sixteenth of its graph, after, beside one that fills it:
+
+| Graph | Rows | NVIDIA | Intel UHD |
+| --- | ---: | ---: | ---: |
+| k-means 16384×16 to 64 | 16384 | 0.0287 | 0.4663 |
+| | 1024 | 0.0063 | 0.1507 |
+| k-means 4096×128 to 256 | 4096 | 0.1801 | 6.0303 |
+| | 256 | 0.0677 | 3.7742 |
+
+A short run still looks at its rows once for every group and eight columns, and writes every group.
+
 ## The first change
 
 Where nothing changed (transpose, the sound passes, a sum over wide rows), the figures agree to within a few microseconds, which is how far one run is from the next. Narrow rows gain the most, since they no longer keep 256 invocations waiting on barriers. `least` still passes over its row once for each of `most`. Its wide rows didn't change, and remain the dearest pass here.
