@@ -593,8 +593,8 @@ suite.describe('matrices', function()
       state = graph:chain('scaled', { state }, { { 'scale', 1 } })
     end
 
-    graph:keep(graph:multiply('left', state, leftTensor))
-    graph:keep(graph:multiply('right', state, rightTensor))
+    graph:keep(graph:matmul('left', state, leftTensor))
+    graph:keep(graph:matmul('right', state, rightTensor))
     return graph:compile(), left, right
   end
 
@@ -706,19 +706,19 @@ suite.describe('matrices', function()
 
       local graph = engine:graph { positions = 64, capacity = 128, halfSums = true, halfCache = halfCache }
       local state = graph:lookup('embedding', held.embedding)
-      local normal = graph:norm('attention norm', state, held.attentionNorm, 1e-5)
+      local normal = graph:rmsNorm('attention norm', state, held.attentionNorm, 1e-5)
       local seen = graph:attention(
         'attention',
-        graph:multiply('query', normal, held.query),
-        graph:multiply('key', normal, held.key),
-        graph:multiply('value', normal, held.value),
+        graph:matmul('query', normal, held.query),
+        graph:matmul('key', normal, held.key),
+        graph:matmul('value', normal, held.value),
         { heads = heads, sharing = sharing, dimensions = dimensions, base = 10000 }
       )
-      state = graph:multiply('attended', seen, held.output, state)
-      local inner = graph:norm('hidden norm', state, held.hiddenNorm, 1e-5)
-      local gate, up = graph:multiply('gate', inner, held.gate), graph:multiply('up', inner, held.up)
+      state = graph:matmul('attended', seen, held.output, state)
+      local inner = graph:rmsNorm('hidden norm', state, held.hiddenNorm, 1e-5)
+      local gate, up = graph:matmul('gate', inner, held.gate), graph:matmul('up', inner, held.up)
       local product = graph:chain('hidden', { gate, up }, { { 'silu' }, { 'mul', 2 } })
-      graph:keep(graph:multiply('down', product, held.down, state))
+      graph:keep(graph:matmul('down', product, held.down, state))
       return graph:compile()
     end
 
@@ -754,6 +754,35 @@ suite.describe('matrices', function()
       end
 
       position += count
+    end
+  end)
+
+  suite.it('finish a dense layer as a pass after their product does', function()
+    local columns, count = 256, 64
+    local bytes = weights('q4_K', columns, columns)
+    local held = device:buffer(buffer.len(bytes), 'storage')
+    held:write(0, bytes)
+    local matrix = tensor.view(held, 0, 'q4_K', { columns, columns })
+    local graph = engine:graph { name = 'dense', batch = count }
+    local rows = graph:input('rows', columns)
+    graph:keep(graph:dense('layer', rows, matrix, nil, 'tanh'))
+    graph:keep(graph:chain('apart', { graph:matmul('sums', rows, matrix) }, { { 'tanh' } }))
+    local model = graph:compile()
+    local given = buffer.create(count * columns * 4)
+    for index = 0, count * columns - 1 do
+      buffer.writef32(given, index * 4, (math.random() - 0.5) / 64)
+    end
+
+    model:write('rows', given)
+    for _, total in { count, 1 } do
+      model:run(total)
+      local layer, apart = model:read 'layer', model:read 'apart'
+      for index = 0, total * columns - 1 do
+        local found, wanted = buffer.readf32(layer, index * 4), buffer.readf32(apart, index * 4)
+        if not (math.abs(found - wanted) <= 1e-4) then
+          error(`{total} rows: number {index} is {found}, not {wanted}`)
+        end
+      end
     end
   end)
 

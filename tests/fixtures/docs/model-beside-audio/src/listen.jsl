@@ -1,0 +1,83 @@
+--!strict
+local application = require '@jess/application'
+local audio = require '@jess/audio'
+local tensor = require '@jess/tensor'
+
+local Rate, Size, Slices, Every, Loops = 48000, 256, 4, 8, 3
+local Frames = Rate * 2
+-- How far ahead of the clock every command is stamped: more than a device period and a slow frame.
+local Lead = Rate // 4
+local Rows = Frames // Size
+
+-- Two seconds of a tone that climbs and falls, played on a loop.
+local samples, phase = buffer.create(Frames * 4), 0
+for frame = 0, Frames - 1 do
+  phase += 2 * math.pi * (220 + 660 * math.sin(math.pi * frame / Frames)) / Rate
+  buffer.writef32(samples, frame * 4, 0.2 * math.sin(phase))
+end
+
+-- The model hears the same samples: a row of `Size` of them at a time, a centroid a row.
+local engine = tensor.engine(jess.gpu.device())
+local graph = engine:graph { name = 'ears', batch = Rows, slices = Slices }
+local spectrum = graph:spectrum('spectrum', graph:input('samples', Size))
+graph:keep(graph:centroid('centroid', spectrum, Rate))
+local model = graph:compile()
+model:write('samples', samples)
+
+-- Compiling takes a while on some adapters, so the tone starts once the model is ready.
+local context = audio.output { device = 'null', rate = Rate }
+local started = context:now() + Lead
+local sound = audio.pcm(samples, { format = 'f32', channels = 1, rate = Rate })
+local voice = context:play(sound, { loop = true, at = started })
+
+local partway = false
+local scheduled = 0
+local centroids: buffer?
+local reading: GpuRead?
+
+-- Pans the first loop that starts `Lead` or more ahead from left to right as the tone's centroid
+-- rises: every command lands on its frame however late in a frame this runs.
+local function schedule(found: buffer)
+  local loop = math.max(math.ceil((context:now() + Lead - started) / Frames), 1)
+  if loop <= scheduled or loop > Loops then
+    return
+  end
+
+  local first = started + loop * Frames
+  context:group(function()
+    for row = 0, Rows - 1, Every do
+      local pan = math.clamp((buffer.readf32(found, row * 4) - 600) / 300, -1, 1)
+      voice:ramp('pan', pan, Every * Size, first + row * Size)
+    end
+  end)
+
+  scheduled = loop
+  print(`loop {loop}: {math.ceil(Rows / Every)} pans, from frame {first}`)
+end
+
+-- One slice a frame, or one look at whether the answer is here: never a wait.
+local function update()
+  if context:now() - started >= (Loops + 1) * Frames then
+    print(`late commands: {context:stats().late}`)
+    application.exit(0)
+    return
+  end
+
+  if centroids then
+    schedule(centroids)
+    return
+  end
+
+  local pending = reading
+  if pending then
+    centroids = pending:poll()
+    return
+  end
+
+  partway = not (if partway then model:step() else model:start(Rows))
+  if not partway then
+    reading = model:readLater 'centroid'
+  end
+end
+
+return { on = { host = { update = update } } }

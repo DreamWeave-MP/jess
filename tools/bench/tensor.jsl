@@ -37,7 +37,7 @@ for _, shape in Shapes do
     local line = `{rows}x{columns} {format}`
     for _, positions in { 1, 32 } do
       local graph = engine:graph { name = 'timed', positions = positions, capacity = 64, timed = true }
-      local answer = graph:multiply('multiply', graph:lookup('input', embedding), weights)
+      local answer = graph:matmul('multiply', graph:lookup('input', embedding), weights)
       graph:keep(answer)
       local model = graph:compile()
       local indices: { number } = {}

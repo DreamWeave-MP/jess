@@ -1,0 +1,16 @@
+manifest_version = 1
+
+[package]
+id = "com.example.listen"
+version = "0.1.0"
+jess_api = "1"
+include = ["src"]
+default_target = "listen"
+
+[managed.listen]
+module = "src/listen.jsl"
+
+[targets.listen]
+kind = "application"
+entry = "src/main.jsl"
+capabilities = ["audio.output", "gpu.device"]

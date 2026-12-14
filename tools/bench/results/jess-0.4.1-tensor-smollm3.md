@@ -126,6 +126,64 @@ At 1024 positions the buffers are 2,067,975,296 bytes.
 
 The longest frame was 27.4 ms (NVIDIA, one slice, an earlier run) and 78.8 ms (Intel, one slice). A cancel after 10 ids ended at 10 ids.
 
+## Beside a window, from a worker
+
+The same scene, with PLACE added to the arguments: the main script decodes (`main`), a worker on the window's device does (`shared`, `shareServices = true`), or a worker on a device it opens itself (`own`). A worker waits for each slice, and for the answer, instead of coming back a frame later. Verified release of `602408a`, at 120 Hz, with nothing else building. NVIDIA: 128 ids, 3 rounds. Intel: 24 ids, 2 rounds. Each figure is the mean of the rounds, and the longest frame is the longest of them all.
+
+| Adapter | Slices | | Pictures a second | Ids a second | Longest frame, ms |
+| --- | ---: | --- | ---: | ---: | ---: |
+| RTX 2070 Super | 1 | main | 108.2 | 64.8 | 16.8 |
+| | | shared | 96.3 | 85.0 | 302.2 |
+| | | own | 119.9 | 82.4 | 10.5 |
+| | 2 | main | 107.1 | 52.8 | 16.8 |
+| | | shared | 99.2 | 86.4 | 222.3 |
+| | | own | 120.0 | 81.7 | 9.1 |
+| | 8 | main | 116.6 | 14.6 | 16.7 |
+| | | shared | 105.3 | 81.2 | 71.4 |
+| | | own | 119.9 | 79.6 | 9.3 |
+| Intel UHD | 1 | main | 11.1 | 3.7 | 17.9 |
+| | | shared | 9.0 | 3.6 | 944.0 |
+| | | own | 120.1 | 3.5 | 10.4 |
+| | 8 | main | 28.2 | 3.7 | 17.0 |
+| | | shared | 62.4 | 3.8 | 142.5 |
+| | | own | 119.9 | 3.7 | 16.8 |
+| | 32 | main | 105.0 | 3.6 | 16.9 |
+| | | shared | 110.6 | 3.7 | 38.5 |
+| | | own | 120.0 | 3.4 | 12.1 |
+
+One `shared` round at 2 slices on the NVIDIA card showed no pictures at all, probably because its window was hidden. It is left out. Runs of 4 slices on that card fell between those of 2 and 8.
+
+A worker on its own device kept the window at its display's rate on both adapters, whatever the slices: 2 frames in 18 rounds took more than half again a frame alone. The main script can only start a slice a frame, so more slices cost it ids.
+
+On the window's device, a worker's wait can hold up the window: wgpu 30 keeps one of the device's locks for as long as a wait lasts, and that is the likely cause of the frames of 71 to 944 ms.
+
+What a device of its own costs: 2211 MiB of the card's memory at its most, against 2013 MiB from the main script and 2015 MiB shared. Memory of the process differed by at most 23 MB between the three. The scene is one triangle, so this doesn't say what a scene that fills the GPU would do.
+
+### After reads stopped waiting inside wgpu
+
+A read now asks wgpu what is finished and rests between, and never has it wait. Verified releases of `b6404d3`, before, and `5a3928f`, after, with `shared` as above: 3 rounds on NVIDIA, 2 on Intel, the two builds taking turns.
+
+| Adapter | Slices | | Pictures a second | Ids a second | Longest frame, ms |
+| --- | ---: | --- | ---: | ---: | ---: |
+| RTX 2070 Super | 1 | before | 99.9 | 86.2 | 269.7 |
+| | | after | 109.4 | 84.2 | 17.0 |
+| | 2 | before | 100.1 | 79.0 | 201.7 |
+| | | after | 110.1 | 83.1 | 16.8 |
+| | 8 | before | 109.1 | 80.3 | 54.2 |
+| | | after | 113.9 | 79.1 | 17.0 |
+| Intel UHD | 1 | before | 11.0 | 3.7 | 918.0 |
+| | | after | 67.5 | 3.8 | 16.9 |
+| | 8 | before | 61.8 | 3.6 | 128.3 |
+| | | after | 108.8 | 3.8 | 16.9 |
+| | 32 | before | 109.9 | 3.6 | 33.7 |
+| | | after | 118.0 | 3.7 | 16.8 |
+
+No frame is longer than two of the display's, plus a fraction of a millisecond. A device of its own still keeps more of the pictures.
+
+The rest costs the model nothing that shows. `bench/speed.jsl MODEL 512 matrices` on NVIDIA, 8 runs each, taking turns on a warm card: 2520 prompt ids a second before and 2514 after, 108.9 decoded before and 110.0 after. An earlier rest of a sixteenth of the time waited, up to half a millisecond, made decoding 2% slower, and is a hundred and twenty-eighth now.
+
+With a worker compiling 120 new pipelines on the window's device instead (`compiling`, the drivers' caches off, 3 rounds), and the window asking for its own pipeline every frame, the script's part of a frame was 1.9 to 2.1 ms on NVIDIA where one lock covered every compile, and 0.12 to 0.13 ms now.
+
 ## What this can't see
 
 Time before a pass starts, how hot the GPU is, and who else is using it. The desktop draws on the Intel chip, and the NVIDIA one was otherwise idle. A CPU-heavy job ran beside some of the frame and compile runs.
