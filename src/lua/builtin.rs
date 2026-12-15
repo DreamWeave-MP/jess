@@ -178,10 +178,21 @@ impl Manifest {
     }
 }
 
-/// The embedded file at `path`.
+/// The embedded file at `path`. A debug build reads the source tree's copy first
+/// ([`crate::lua::embedded`]).
 #[must_use]
 pub fn file(path: &str) -> Option<&'static str> {
-    FILES.iter().find(|(name, _)| *name == path).map(|(_, source)| *source)
+    FILES
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map(|(name, source)| crate::lua::embedded::source(&format!("jpk/builtin/{name}"), source))
+}
+
+/// [`FILES`], each as [`file`] reads it.
+pub fn files() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FILES
+        .iter()
+        .map(|(name, source)| (*name, crate::lua::embedded::source(&format!("jpk/builtin/{name}"), source)))
 }
 
 /// The module at `path` as the bootstrap loads it, under [`BOOTSTRAP_PREFIX`].
