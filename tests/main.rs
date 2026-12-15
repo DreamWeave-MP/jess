@@ -3,6 +3,11 @@
 //! in minutes and one that builds in an hour. Run one area with a filter:
 //! `cargo test --test integration cli::`, `... lua::package::`, `... lua::luau_style::`.
 
+// Exercise the command tree and guide renderer here. The executable alone runs main.
+#[path = "../src/main.rs"]
+#[expect(dead_code, reason = "command metadata tests do not dispatch the CLI")]
+mod program;
+
 mod allocations;
 mod cli;
 #[cfg(feature = "gpu")]

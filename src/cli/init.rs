@@ -6,7 +6,7 @@ use clap::{Args, ValueEnum};
 use jess::lua::init::{Editor, InitOptions};
 use serde::Serialize;
 
-use crate::output::{self, Format, Written};
+use super::output::{self, Format, Written};
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
@@ -63,7 +63,7 @@ impl From<CliEditor> for Editor {
 struct InitResult {
     dir: String,
     editor: &'static str,
-    types: crate::types::TypesReport,
+    types: super::types::TypesReport,
     written: Vec<Written>,
     /// Files already there, left as they are.
     skipped: Vec<String>,
@@ -124,7 +124,7 @@ pub fn run(args: &InitArgs, format: Format) -> Result<(), String> {
     let result = InitResult {
         dir: report.dir.display().to_string(),
         editor: editor.name(),
-        types: crate::types::TypesReport::new(&report.types, &report.types_written),
+        types: super::types::TypesReport::new(&report.types, &report.types_written),
         written: report
             .written
             .into_iter()

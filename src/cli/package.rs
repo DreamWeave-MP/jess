@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 
-use crate::output::{self, Format, Written};
+use super::output::{self, Format, Written};
 
 #[derive(Debug, Args)]
 pub struct PackArgs {
@@ -72,7 +72,7 @@ enum PackageCommand {
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=256))]
         jobs: Option<u16>,
         #[command(flatten)]
-        heap: crate::run::HeapArgs,
+        heap: super::run::HeapArgs,
     },
     /// Type-check a Package Source's Luau in strict mode, every .jsl file under it, with each
     /// require resolved as the runtime resolves it under the package's plan, its [dependencies]
@@ -112,9 +112,9 @@ pub struct RunTargetArgs {
     #[command(flatten)]
     grant: GrantArgs,
     #[command(flatten)]
-    run: crate::application::RunOptions,
+    run: super::application::RunOptions,
     #[command(flatten)]
-    heap: crate::run::HeapArgs,
+    heap: super::run::HeapArgs,
     /// Arguments for the target, which gets them as ... and in the global arg table.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<String>,
@@ -158,7 +158,7 @@ struct Inspected {
 }
 
 fn runtime() -> Result<l3i::Runtime, String> {
-    crate::run::lua_default()
+    super::run::lua_default()
 }
 
 fn text(path: &std::path::Path) -> String {
@@ -225,7 +225,7 @@ fn run_target(args: &RunTargetArgs) -> Result<u8, String> {
     }
     let launched = jess::lua::package::launch_with(&args.heap.options(), &request, args.run.launch())
         .map_err(|error| error.to_string())?;
-    crate::application::finish(launched, args.run.frames)
+    super::application::finish(launched, args.run.frames)
 }
 
 pub fn run(args: &PackageArgs, format: Format) -> Result<u8, String> {
