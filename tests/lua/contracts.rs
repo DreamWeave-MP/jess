@@ -12,13 +12,13 @@ fn only_generic_members_are_installed() {
         r"
         local expected = {
             'application', 'audio', 'bench', 'context', 'events', 'gc', 'gpu', 'granted', 'input',
-            'interfaces', 'null', 'payload', 'shader', 'sharedBuffer', 'timer', 'version', 'worker',
+            'interfaces', 'null', 'payload', 'script', 'shader', 'sharedBuffer', 'timer', 'version', 'worker',
         }
         local members = {}
         for name in jess do table.insert(members, name) end
         table.sort(members)
         assert(table.concat(members, ' ') == table.concat(expected, ' '), table.concat(members, ' '))
-        for _, name in { 'shader', 'sharedBuffer', 'gpu', 'context', 'worker', 'timer', 'events', 'interfaces', 'application', 'bench', 'gc' } do
+        for _, name in { 'script', 'shader', 'sharedBuffer', 'gpu', 'context', 'worker', 'timer', 'events', 'interfaces', 'application', 'bench', 'gc' } do
             assert(require('@jess/' .. name) == jess[name], name)
         end
         -- @jess/input is the built-in package's Luau, over jess.input.
@@ -174,6 +174,7 @@ fn the_types_cover_exactly_the_kernel_s_modules() {
             "@jess/render",
             "@jess/render/camera",
             "@jess/render/cull",
+            "@jess/script",
             "@jess/shader",
             "@jess/sharedBuffer",
             "@jess/sse",

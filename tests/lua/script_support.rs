@@ -207,3 +207,78 @@ fn a_failed_load_does_not_publish_arguments_to_preloaded_modules() {
     jess::lua::scripts::run_file(&runtime, &script, &["retry".to_owned()]).unwrap();
     assert_eq!(reader.invoke::<String, _>(&runtime.stack(), ()).unwrap(), "retry");
 }
+
+#[test]
+fn script_instances_keep_private_relative_imports_and_share_named_exports() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, source: &str| std::fs::write(root.path().join(path), source).unwrap();
+    write("counter.jsl", "local n = 0 return function() n += 1 return n end");
+    write("reader.jsl", "return function() return require('./counter')() end");
+    std::fs::create_dir(root.path().join("nested")).unwrap();
+    write("nested/counter.jsl", "return function() return 101 end");
+    write("nested/reader.jsl", "return function() return require('./counter')() end");
+    write("broken.jsl", "return false");
+    write(
+        "behaviour.jsl",
+        r"
+        local read = require('./reader')
+        local entity = require('@app/self')
+        local start = ...
+        assert(table.isfrozen(_G) and not getfenv)
+        return {
+            step = function(delta) return entity, start + delta + read(), require('@jess/json') end,
+            again = function() return require('./counter')() end,
+            retain = function() return require('./nested/reader') end,
+        }
+    ",
+    );
+    write(
+        "entry.jsl",
+        r"
+        local script = require('@jess/script')
+        local sandbox = require('@dream/sandbox')
+        assert(not pcall(sandbox.compile, 'denied', 'return 1'))
+        assert(script.load('@jess/json'))
+        local ok, template = pcall(script.load, './behaviour')
+        assert(ok, tostring(template))
+        local modules = { ['@app/self'] = 'first' }
+        local first = template:instantiate({ modules = modules }, 10)
+        modules['@app/self'] = 'second'
+        local second = template:instantiate({ modules = modules }, 20)
+        local id, count, json = first:call('step', 4)
+        assert(id == 'first' and count == 15 and json == require('@jess/json'))
+        assert(first:call('again') == 2)
+        local other, nextCount = second:call('step', 3)
+        assert(other == 'second' and nextCount == 24)
+        assert(not pcall(first.call, first, 'missing'))
+        local retained = first:call('retain')
+        first:close()
+        assert(retained() == 101)
+        assert(not pcall(first.call, first, 'step', 1))
+        assert(second:call('again') == 2)
+        local broken = script.load('./broken')
+        assert(not pcall(broken.instantiate, broken))
+    ",
+    );
+    jess::lua::scripts::run_file(&lua(), &root.path().join("entry.jsl"), &[]).unwrap();
+}
+
+#[test]
+fn sandbox_source_needs_a_grant_and_generates_typed_stubs() {
+    let runtime =
+        jess::lua::runtime_with_capabilities(jess::lua::Options::default(), &["script.compile".to_owned()]).unwrap();
+    let source = r"
+        local sandbox = require('@dream/sandbox')
+        local chunk = sandbox.compile('sum', 'local value = ... return value + 1')
+        local instance = sandbox.create({ name = 'sum' })
+        assert(instance:run(chunk, 3) == 4)
+        instance:close()
+    ";
+    run(&runtime, source);
+    let report = common::type_check(source);
+    assert!(report.is_empty(), "{report}");
+    let report = common::type_check(
+        "local script = require('@jess/script') local value = script.load('./x'):instantiate() value:call('step', 1) value:close()",
+    );
+    assert!(report.is_empty(), "{report}");
+}

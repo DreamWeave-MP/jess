@@ -55,7 +55,8 @@ fn top_level_generators_write_to_stdout() {
     );
     let definitions = fs::read_to_string(folder.join("jess.d.jsl")).unwrap();
     assert!(definitions.contains("declare jess: {"));
-    for module in ["fs", "compute", "crypto"] {
+    assert!(folder.join("jess/script.jsl").is_file());
+    for module in ["fs", "compute", "crypto", "sandbox"] {
         let stub = fs::read_to_string(folder.join(format!("dream/{module}.jsl"))).unwrap();
         assert!(stub.contains("local module"), "{module}");
     }
