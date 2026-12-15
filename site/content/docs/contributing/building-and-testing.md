@@ -30,6 +30,12 @@ It sets `RUSTFLAGS` to plain clang and lld, which replaces the config's flags (`
 
 The verified build wants two jobs at most: more parallel LTO links than that take a machine down. Without LTO, eight is comfortable.
 
+The development script uses ccache when installed. On Linux, to try a different linker for
+development, set `JESS_DEV_LINKER` to its absolute path before sourcing the script. For
+example, with Wild installed as `wild`, run `export JESS_DEV_LINKER="$(command -v wild)"`.
+Changing the linker changes Cargo's build flags, so expect to rebuild dependencies once.
+Leave the variable unset for lld. Verified builds always use the repository's linker.
+
 **A no-LTO build is never measured.** Luau runs without cross-language inlining in it, so it is slower than what ships, by an amount that varies with the workload. `jess --version` says `unverified toolchain, no cross-language LTO: not for measuring`, `jess.bench.verified` is `false`, and the [bench harness](@/docs/contributing/benchmarks.md) refuses to run. A measurement comes from a release build with the verified toolchain: a shell without `tools/dev/no-lto.sh`, and `cargo build --release`.
 
 On a development build the next process reads built-in scripts from the checkout that built
@@ -47,7 +53,8 @@ jess run --trusted tools/dev/gate.jsl
 jess run --trusted tools/dev/gate.jsl --verified
 ```
 
-The first uses the development toolchain. The second keeps cross-language LTO for tests.
+The first uses the development toolchain. The second keeps cross-language LTO for tests,
+builds in `target/verified` and gives lld a ThinLTO cache there with a 2 GiB pruning limit.
 Both run formatting, both Clippy configurations, Rust 1.95, rustdoc, the workspace tests
 and the built-in package tests. Each step takes the shared Cargo lock, runs with a 7 GiB
 memory limit and 2 GiB of swap, and prints elapsed seconds and peak cgroup memory including
@@ -55,8 +62,9 @@ the page cache. Logs stay under `target/gate`. The first failure prints the end 
 and stops the run.
 
 Clippy, the minimum Rust check and rustdoc use `L3I_CHECK_ONLY=1`. This skips compiling Luau
-and leaves nothing a binary can link. Keep those builds separate from tests, as the gate does
-with `target/check-fast` and `target/check-verified`, or Cargo rebuilds L3i every time you switch.
+and leaves nothing a binary can link. Both modes share `target/check-fast` for those steps
+with LTO off, since Rust 1.95 uses an older LLVM. Keep that directory separate from test
+builds or Cargo rebuilds L3i every time you switch.
 
 ## Features
 

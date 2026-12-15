@@ -22,15 +22,24 @@ set -e
 mode=$1 kind=$2 log=$3
 shift 3
 unset L3I_CHECK_ONLY
-if [[ $mode == fast ]]; then
+# Rust 1.95 uses an older LLVM than the system clang. All check-only steps can share the
+# development flags and one target directory, even when the tests use cross-language LTO.
+if [[ $mode == fast || $kind == check ]]; then
   source tools/dev/no-lto.sh
   export CARGO_BUILD_JOBS=8
 else
   unset RUSTFLAGS RUSTDOCFLAGS L3I_UNVERIFIED_TOOLCHAIN
-  export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2
+  export CARGO_TARGET_DIR="$PWD/target/verified" CARGO_BUILD_JOBS=2
+  if [[ $kind == test ]]; then
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    # Cargo appends these to the repository's verified clang and lld flags.
+    cache="-Clink-arg=-Wl,--thinlto-cache-dir=$CARGO_TARGET_DIR/thinlto"
+    policy="-Clink-arg=-Wl,--thinlto-cache-policy=cache_size_bytes=2g"
+    set -- "$@" --config "target.$host.rustflags=['$cache','$policy']"
+  fi
 fi
 if [[ $kind == check ]]; then
-  export L3I_CHECK_ONLY=1 CARGO_TARGET_DIR="$PWD/target/check-$mode"
+  export L3I_CHECK_ONLY=1 CARGO_TARGET_DIR="$PWD/target/check-fast"
 fi
 if [[ $kind == builtin ]]; then set -- "$CARGO_TARGET_DIR/debug/jess" "$@"; fi
 status=0

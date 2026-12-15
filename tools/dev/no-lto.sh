@@ -8,7 +8,7 @@
 # test loop it is most of the time and nearly all of the CPU.
 #
 # RUSTFLAGS replaces the config's flags (`--config` and CARGO_TARGET_<triple>_RUSTFLAGS only
-# append to them), so clang and lld still link but nothing is LTO'd; l3i's build script then
+# append to them), so clang still links with lld by default but nothing is LTO'd; l3i's build script then
 # warns instead of refusing. Builds go to target/fast, so the verified build in target/ survives
 # switching back.
 #
@@ -18,6 +18,10 @@
 # own benchmarks included.
 
 export RUSTFLAGS='-Clinker=clang -Clink-arg=-fuse-ld=lld'
+if [ -n "${JESS_DEV_LINKER:-}" ]; then
+  # An absolute path keeps build scripts and dependencies in other directories on the same linker.
+  export RUSTFLAGS="-Clinker=clang -Clink-arg=--ld-path=$JESS_DEV_LINKER"
+fi
 export L3I_UNVERIFIED_TOOLCHAIN=1
 CARGO_TARGET_DIR="$(git rev-parse --show-toplevel)/target/fast"
 export CARGO_TARGET_DIR
