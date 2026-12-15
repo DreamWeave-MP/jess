@@ -136,6 +136,10 @@ pub const FILES: &[(&str, &str)] = &[
         "tests/tensor/matrices.jsl",
         include_str!("../../jpk/builtin/tests/tensor/matrices.jsl"),
     ),
+    (
+        "tests/tensor/partition.jsl",
+        include_str!("../../jpk/builtin/tests/tensor/partition.jsl"),
+    ),
     ("tests/tensor/run.jsl", include_str!("../../jpk/builtin/tests/tensor/run.jsl")),
 ];
 

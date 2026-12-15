@@ -9,7 +9,9 @@ local oracle = require '../../src/tensor/oracle'
 local tensor = require '@jess/tensor'
 local test = require '@jess/test'
 local expect = test.expect
+local partition = require './partition'
 local suite = test.new()
+local it = partition(suite.it)
 -- A report comes at the end, so a case that never ends is known by the last number said, and a
 -- slow one by the seconds since the suite began.
 local case, began = 0, os.clock()
@@ -179,7 +181,7 @@ suite.describe('@jess/tensor on a GPU', function()
   math.randomseed(20261202)
 
   for _, shape in Shapes do
-    suite.it(`multiplies {described(shape)}`, function()
+    it(`multiplies {described(shape)}`, function()
       for _, start in starts(shape.format) do
         local positions = 3
         local bytes = weights(shape.format, shape.rows * shape.columns, start)
@@ -224,7 +226,7 @@ suite.describe('@jess/tensor on a GPU', function()
       end
     end)
 
-    suite.it(`multiplies several positions at once by {described(shape)}`, function()
+    it(`multiplies several positions at once by {described(shape)}`, function()
       local together = tensor.formats.of(shape.format).together
       -- A shape of odd rows adds a value to what it writes, as a residual sum does.
       local adding = shape.rows % 2 == 1
@@ -281,7 +283,7 @@ suite.describe('@jess/tensor on a GPU', function()
       end
     end)
 
-    suite.it(`looks up rows of {described(shape)}`, function()
+    it(`looks up rows of {described(shape)}`, function()
       for _, start in starts(shape.format) do
         local bytes = weights(shape.format, shape.rows * shape.columns, start)
         local indices: { number } = { shape.rows - 1, 0, shape.rows // 2 }
@@ -319,7 +321,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end)
   end
 
-  suite.it('unpacks exactly where a float holds every step', function()
+  it('unpacks exactly where a float holds every step', function()
     for _, format in { 'q8_0', 'q4_0', 'q4_K', 'q6_K' } do
       local columns = 256
       local bytes = weights(format, columns, 2)
@@ -364,7 +366,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('reads a matrix through windows smaller than it', function()
+  it('reads a matrix through windows smaller than it', function()
     for _, shape in Shapes do
       local start = if shape.format == 'f32' then 4 else 2
       local bytes = weights(shape.format, shape.rows * shape.columns, start)
@@ -433,7 +435,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finishes a product in its own pass as passes after it would, through windows and for any run', function()
+  it('finishes a product in its own pass as passes after it would, through windows and for any run', function()
     for _, shape in Shapes do
       local start = if shape.format == 'f32' then 4 else 2
       local bytes = weights(shape.format, shape.rows * shape.columns, start)
@@ -501,7 +503,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('refuses a finish as a chain refuses its steps, and tells those of other inputs apart', function()
+  it('refuses a finish as a chain refuses its steps, and tells those of other inputs apart', function()
     local function kernel(finish: { steps: { { number | string } }, inputs: number, bias: boolean? }): tensor.Kernel
       return tensor.kernels.multiply {
         format = 'f32',
@@ -523,7 +525,7 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(#three.reads).toBe(#two.reads + 1)
   end)
 
-  suite.it('keeps a NaN through relu', function()
+  it('keeps a NaN through relu', function()
     local kernel = tensor.kernels.chain({ columns = 4, inputs = 1, steps = { { 'relu' } } })
     local output = held(nil, 4)
     engine:bind(kernel, { input1 = held({ 0 / 0, -2, 3, -0.5 }), output = output }):run(1)
@@ -532,7 +534,7 @@ suite.describe('@jess/tensor on a GPU', function()
     expect({ found[2], found[3], found[4] }).toEqual({ 0, 3, 0 })
   end)
 
-  suite.it('selects exactly: abs, relu, min, max, clamp and where keep the bits they choose', function()
+  it('selects exactly: abs, relu, min, max, clamp and where keep the bits they choose', function()
     -- Subnormals too, which a device may take for 0 in arithmetic, and so in a comparison.
     local tiny, smallest = 2 ^ -149, 2 ^ -126
     local specials = exactly {
@@ -591,7 +593,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('takes zeros, infinities and NaNs as IEEE 754 does, at each step of every pair', function()
+  it('takes zeros, infinities and NaNs as IEEE 754 does, at each step of every pair', function()
     local specials = exactly { 0, -0.0, math.huge, -math.huge, 0 / 0, -2, 2, 0.25, 1e-3, 5e3, -7.5 }
     local lefts: { number }, rights: { number }, others: { number } = {}, {}, {}
     for _, left in specials do
@@ -659,7 +661,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('keeps the digits of silu and gelu where they near 0', function()
+  it('keeps the digits of silu and gelu where they near 0', function()
     local given = exactly { -0.5, -2, -4, -5.5, -6, -7, -8, -9, -10, -20, -50, -80, -87, -88.75, -90 }
     for _, name in { 'silu', 'gelu' } do
       for _, columns in { #given, #given - 1 } do
@@ -686,7 +688,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds the centroid of a spectrum of any size a float holds', function()
+  it('finds the centroid of a spectrum of any size a float holds', function()
     local rate = 48000
     for _, columns in { 2, 5, 300 } do
       local rows: { { number } } = {}
@@ -716,7 +718,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds no center of what is below 0, nor of what is no number', function()
+  it('finds no center of what is below 0, nor of what is no number', function()
     local none = 0 / 0
     local rows = {
       { 0, -1e30, -1e30, -1e30, 0 },
@@ -751,7 +753,7 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(same(expected[4], none)).toBe(true)
   end)
 
-  suite.it('keeps a NaN through the rise of a row, but in the first, which rose from nothing', function()
+  it('keeps a NaN through the rise of a row, but in the first, which rose from nothing', function()
     local none = 0 / 0
     local rows = {
       { none, 1, math.huge },
@@ -775,7 +777,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds no spectrum of a row with a NaN or an infinity in it, and that of the rows beside it', function()
+  it('finds no spectrum of a row with a NaN or an infinity in it, and that of the rows beside it', function()
     for _, size in { 2, 8, 256 } do
       local frequencies = size // 2 + 1
       for _, wrong in { 0 / 0, math.huge, -math.huge } do
@@ -799,7 +801,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds the means of a run\'s rows alone, however few of them there are', function()
+  it('finds the means of a run\'s rows alone, however few of them there are', function()
     local rows, groups = 300, 3
     for _, columns in { 1, 7, 8, 9, 17 } do
       local input = random(rows * columns, 2)
@@ -830,7 +832,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds the spectrum of each row, of every size a workgroup holds on any device', function()
+  it('finds the spectrum of each row, of every size a workgroup holds on any device', function()
     for _, size in { 2, 8, 256, 2048 } do
       local input = random(size * 2, 1)
       local frequencies = size // 2 + 1
@@ -850,7 +852,7 @@ suite.describe('@jess/tensor on a GPU', function()
     )
   end)
 
-  suite.it('finds the spectrum of silence, a constant, an impulse, Nyquist and a pure tone', function()
+  it('finds the spectrum of silence, a constant, an impulse, Nyquist and a pure tone', function()
     local size = 64
     local frequencies = size // 2 + 1
     local rows: { { values: { number }, expected: { number } } } = {}
@@ -908,7 +910,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('sums a group as floats, so a mean whose sum overflows is infinite', function()
+  it('sums a group as floats, so a mean whose sum overflows is infinite', function()
     local input = held { 3e38, 3e38, 1 }
     local assignment = arena:tensor('u32', { 6 })
     local bytes = buffer.create(24)
@@ -922,7 +924,7 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(read(output, 4)).toEqual { math.huge, 2, 1, 1 }
   end)
 
-  suite.it('makes mel filters that peak at 1 at their centers, evenly spaced in mels', function()
+  it('makes mel filters that peak at 1 at their centers, evenly spaced in mels', function()
     local size, bands, rate = 512, 10, 16000
     local frequencies = size // 2 + 1
     local filters = tensor.filterbank(size, bands, rate)
@@ -967,7 +969,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds the squared distance from each row to each point', function()
+  it('finds the squared distance from each row to each point', function()
     -- Within a tile, and past several in every direction.
     for _, shape in { { 5, 7, 3 }, { 37, 21, 40 } } do
       local columns, points, rows = shape[1], shape[2], shape[3]
@@ -982,7 +984,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds the least of each row, a NaN first and the first of equals', function()
+  it('finds the least of each row, a NaN first and the first of equals', function()
     local nan, infinity = 0 / 0, math.huge
     local input = {
       { 3, -1, -1, 2 },
@@ -1010,7 +1012,7 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(oracle.argmin(flat, 4)).toEqual { 1, 1, 0, 0, 3 }
   end)
 
-  suite.it('finds the least few of each row, NaNs first and the first of equals first', function()
+  it('finds the least few of each row, NaNs first and the first of equals first', function()
     local nan, infinity = 0 / 0, math.huge
     local cases: { { columns: number, most: number, values: { number } } } = {
       {
@@ -1045,7 +1047,7 @@ suite.describe('@jess/tensor on a GPU', function()
     )
   end)
 
-  suite.it('multiplies several matrices by one position in one pass', function()
+  it('multiplies several matrices by one position in one pass', function()
     local columns = 256
     local input = random(columns, 1)
     local parts: { tensor.Joined } = {}
@@ -1077,7 +1079,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('joins no more matrices than it has bindings for', function()
+  it('joins no more matrices than it has bindings for', function()
     local part: tensor.Joined = { format = 'q4_K', rows = 8, phase = 0 }
     expect(tensor.kernels.joins { parts = { part, part, part }, columns = 256 }).toBe(true)
     expect(tensor.kernels.joins { parts = { part, part, part, part }, columns = 256 }).toBe(false)
@@ -1088,7 +1090,7 @@ suite.describe('@jess/tensor on a GPU', function()
   end)
 
   -- A graph binds the matrices it joins by what `joining` says, for a run of one and of several.
-  suite.it('binds joined matrices where joining says, for one position or several', function()
+  it('binds joined matrices where joining says, for one position or several', function()
     local part: tensor.Joined = { format = 'q4_K', rows = 128, phase = 0 }
     local single = tensor.kernels.multiplies { parts = { part, part, part }, columns = 256, packed = false }
     local spec: tensor.HalvesSpec = {
@@ -1112,7 +1114,7 @@ suite.describe('@jess/tensor on a GPU', function()
   end)
 
   for _, columns in { 1, 3, 4, 63, 64, 100 } do
-    suite.it(`chains steps over {columns}`, function()
+    it(`chains steps over {columns}`, function()
       local chains: { { { number | string } } } = {
         { { 'add', 2 } },
         { { 'sub', 2 }, { 'mul', 3 }, { 'scale', 0.25 } },
@@ -1153,7 +1155,7 @@ suite.describe('@jess/tensor on a GPU', function()
       end
     end)
 
-    suite.it(`normalizes {columns}`, function()
+    it(`normalizes {columns}`, function()
       local input, weight, bias = random(columns * 2, 3), random(columns, 2), random(columns, 2)
       for _, center in { false, true } do
         -- A centered row adds by shuffling, where the device can.
@@ -1188,7 +1190,7 @@ suite.describe('@jess/tensor on a GPU', function()
     -- Halves beside the floats are what `halves` makes of them, a NaN of what is 65520 and up, and
     -- halves alone the same.
     if columns % 4 == 0 then
-      suite.it(`writes halves of {columns} beside its floats, or alone`, function()
+      it(`writes halves of {columns} beside its floats, or alone`, function()
         local input, weight = random(columns * 2, 3), random(columns, 2)
         local function halvesOf(kernel: tensor.Kernel, buffers: { [string]: tensor.Bindable }): (string, tensor.Tensor)
           local output, halves = held(nil, columns * 2), arena:tensor('u32', { columns })
@@ -1222,7 +1224,7 @@ suite.describe('@jess/tensor on a GPU', function()
       end)
     end
 
-    suite.it(`makes probabilities of {columns}`, function()
+    it(`makes probabilities of {columns}`, function()
       local input = random(columns * 2, 5)
       -- A row whose exponentials a float can't hold.
       for index = columns + 1, columns * 2 do
@@ -1242,7 +1244,7 @@ suite.describe('@jess/tensor on a GPU', function()
       end)
     end)
 
-    suite.it(`reduces rows of {columns}`, function()
+    it(`reduces rows of {columns}`, function()
       -- The third row has a NaN in its last column, which its largest is.
       local input = random(columns * 3, 4)
       input[columns * 3] = 0 / 0
@@ -1268,7 +1270,7 @@ suite.describe('@jess/tensor on a GPU', function()
   end
 
   for _, halves in { false, true } do
-    suite.it(`turns rows to their positions, {if halves then 'by halves' else 'by neighbors'}`, function()
+    it(`turns rows to their positions, {if halves then 'by halves' else 'by neighbors'}`, function()
       for _, dimensions in { 2, 6, 64 } do
         local heads, first, positions, base = 3, 5, 4, 10000
         local input = random(heads * dimensions * positions, 1)
@@ -1295,7 +1297,7 @@ suite.describe('@jess/tensor on a GPU', function()
   end
 
   for _, halves in { false, true } do
-    suite.it(`stores keys and values, turning the keys {if halves then 'by halves' else 'by neighbors'}`, function()
+    it(`stores keys and values, turning the keys {if halves then 'by halves' else 'by neighbors'}`, function()
       -- A cache of halves holds what `halves` would make of each number, two to a word.
       local function cache(rows: number, halfCache: boolean): tensor.Tensor
         if not halfCache then
@@ -1382,7 +1384,7 @@ suite.describe('@jess/tensor on a GPU', function()
     local dimensions, runs, halfCache = case[1] :: number, case[2] :: { number }, case[3] :: boolean
     local flashing = dimensions == 32
     local named = `{if flashing then ', in one pass' else ''}{if halfCache then ', of halves' else ''}`
-    suite.it(`attends over a cache it fills, one position or many at a time{named}`, function()
+    it(`attends over a cache it fills, one position or many at a time{named}`, function()
       local heads, sharing, capacity = 4, 2, 70
       local shape: tensor.Attention =
         { heads = heads, sharing = sharing, dimensions = dimensions, capacity = capacity, halfCache = halfCache }
@@ -1491,7 +1493,7 @@ suite.describe('@jess/tensor on a GPU', function()
     return found
   end
 
-  suite.it('finds the largest, in order, the first of equals first', function()
+  it('finds the largest, in order, the first of equals first', function()
     -- 5000 of 300 merges twice: three lists at once of five, then the two that makes.
     for _, case in { { 1, 1 }, { 7, 3 }, { 512, 8 }, { 1025, 4 }, { 3000, 40 }, { 3, 8 }, { 5000, 300 } } do
       local total, count = case[1], case[2]
@@ -1520,14 +1522,14 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('finds the largest of any total and count by one program of each kernel', function()
+  it('finds the largest of any total and count by one program of each kernel', function()
     local chunks = engine:pipeline(tensor.kernels.topChunks { total = 1, count = 1 })
     expect(engine:pipeline(tensor.kernels.topChunks { total = 4100, count = 512 })).toBe(chunks)
     local merge = engine:pipeline(tensor.kernels.topMerge { lists = 1, count = 1 })
     expect(engine:pipeline(tensor.kernels.topMerge { lists = 9, count = 64 })).toBe(merge)
   end)
 
-  suite.it('gives the pipeline a script kept, however many kernels came since', function()
+  it('gives the pipeline a script kept, however many kernels came since', function()
     local function lookup(columns: number): tensor.Kernel
       return tensor.kernels.lookup { format = 'f32', rows = 1, columns = columns, packed = false }
     end
@@ -1549,7 +1551,7 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(engine:pipeline(lookup(4))).toBe(kept)
   end)
 
-  suite.it('takes -0 and +0 for equals, and gives back +0 for both', function()
+  it('takes -0 and +0 for equals, and gives back +0 for both', function()
     local input = exactly { -0.0, 0, -1, -0.0, 0 }
     local best = top(input, 5)
     local bytes = best.buffer:read(best.offset, 5 * 8)
@@ -1561,7 +1563,7 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(buffer.readf32(bytes, 4 * 8 + 4)).toBe(-1)
   end)
 
-  suite.it('finds NaNs first, infinities in their order, and nothing where there is no more', function()
+  it('finds NaNs first, infinities in their order, and nothing where there is no more', function()
     local least = -3.4e38
     local kinds = { 0 / 0, math.huge, -math.huge, least }
     -- What is under the least there is room to find isn't there; what is no number comes first, so
@@ -1604,7 +1606,7 @@ suite.describe('@jess/tensor on a GPU', function()
     end
   end)
 
-  suite.it('makes nothing the second time a kernel runs', function()
+  it('makes nothing the second time a kernel runs', function()
     local bytes = weights('q4_K', 1024, 0)
     local kernel = tensor.kernels.multiply {
       packed = device.packedHalves,
@@ -1641,14 +1643,14 @@ suite.describe('@jess/tensor on a GPU', function()
     expect(read(output, 4)).toEqual(first)
   end)
 
-  suite.it('runs nothing over no positions', function()
+  it('runs nothing over no positions', function()
     local output = held({ 5, 6, 7, 8 })
     local kernel = tensor.kernels.chain({ columns = 4, inputs = 1, steps = { { 'scale', 2 } } })
     engine:bind(kernel, { input1 = held { 1, 2, 3, 4 }, output = output }):run(0)
     expect(read(output, 4)).toEqual { 5, 6, 7, 8 }
   end)
 
-  suite.it('refuses shapes that hold nothing and weights that end inside a block', function()
+  it('refuses shapes that hold nothing and weights that end inside a block', function()
     expect(function()
       tensor.kernels.multiply({ packed = false, format = 'f32', rows = 0, columns = 4 })
     end).toThrow('multiply\'s rows is a whole number of at least 1, not 0')
