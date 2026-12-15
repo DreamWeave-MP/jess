@@ -1,0 +1,66 @@
+--!strict
+-- Run from the checkout root with jess run --trusted tools/dev/gate.jsl [--verified].
+local fs = require '@dream/fs'
+local process = require '@dream/process'
+
+if #arg > 1 or (arg[1] and arg[1] ~= '--verified') then
+  error('usage: jess run --trusted tools/dev/gate.jsl [--verified]', 0)
+end
+
+local Mode = if arg[1] then 'verified' else 'fast'
+local Home = assert(process.env 'HOME')
+local Lock = fs.join(Home, '.cache', 'agents-cargo.lock')
+
+for _, directory in { fs.join(Home, '.cache'), 'target/gate' } do
+  local created, message = fs.mkdir(directory, { recursive = true })
+  assert(created, message)
+end
+
+-- Read the peak inside the scope. Its cgroup goes away when the last process leaves.
+local Run = [=[
+set -e
+mode=$1 kind=$2 log=$3
+shift 3
+unset L3I_CHECK_ONLY
+if [[ $mode == fast ]]; then
+  source tools/dev/no-lto.sh
+  export CARGO_BUILD_JOBS=8
+else
+  unset RUSTFLAGS RUSTDOCFLAGS L3I_UNVERIFIED_TOOLCHAIN
+  export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2
+fi
+if [[ $kind == check ]]; then
+  export L3I_CHECK_ONLY=1 CARGO_TARGET_DIR="$PWD/target/check-$mode"
+fi
+if [[ $kind == builtin ]]; then set -- "$CARGO_TARGET_DIR/debug/jess" "$@"; fi
+status=0
+SECONDS=0
+"$@" > "$log" 2>&1 || status=$?
+peak=$(cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak")
+printf '%s  %ss  %s MiB peak\n' "$log" "$SECONDS" "$((peak / 1048576))"
+if ((status)); then tail -80 "$log" >&2; fi
+exit "$status"
+]=]
+
+local function step(name: string, kind: string, command: { string })
+  local arguments = {
+    Lock, 'systemd-run', '--user', '--scope', '--quiet', '--expand-environment=no',
+    '-p', 'MemoryMax=7G', '-p', 'MemorySwapMax=2G', '--', 'nice', '-n', '19',
+    'bash', '-c', Run, 'gate', Mode, kind, `target/gate/{name}.log`,
+  }
+  table.move(command, 1, #command, #arguments + 1, arguments)
+  local result, message = process.run('flock', arguments)
+  if not result or not result.success then error(message or `{name} failed`, 0) end
+end
+
+step('format', 'format', { 'cargo', 'fmt', '--all', '--check' })
+step('clippy-all', 'check', {
+  'cargo', 'clippy', '--workspace', '--all-targets', '--all-features', '--', '-W', 'clippy::pedantic', '-D', 'warnings',
+})
+step('clippy', 'check', { 'cargo', 'clippy', '--workspace', '--', '-W', 'clippy::pedantic', '-D', 'warnings' })
+step('msrv', 'check', {
+  'env', 'L3I_UNVERIFIED_TOOLCHAIN=1', 'cargo', '+1.95', 'check', '--workspace', '--all-features', '--all-targets',
+})
+step('docs', 'check', { 'env', 'RUSTDOCFLAGS=-D warnings', 'cargo', 'doc', '--workspace', '--all-features', '--no-deps' })
+step('test', 'test', { 'cargo', 'test', '--workspace', '--all-features' })
+step('builtin', 'builtin', { 'package', 'test', 'jpk/builtin' })

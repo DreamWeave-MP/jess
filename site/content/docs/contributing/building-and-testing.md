@@ -32,6 +32,32 @@ The verified build wants two jobs at most: more parallel LTO links than that tak
 
 **A no-LTO build is never measured.** Luau runs without cross-language inlining in it, so it is slower than what ships, by an amount that varies with the workload. `jess --version` says `unverified toolchain, no cross-language LTO: not for measuring`, `jess.bench.verified` is `false`, and the [bench harness](@/docs/contributing/benchmarks.md) refuses to run. A measurement comes from a release build with the verified toolchain: a shell without `tools/dev/no-lto.sh`, and `cargo build --release`.
 
+On a development build the next process reads built-in scripts from the checkout that built
+the binary. Edit a file under `jpk/builtin` or `src/lua/stdlib` and run the binary again.
+The process caches the first read of each file. A missing source falls back to the embedded
+copy. Release builds always use the embedded copy.
+
+## Run the gates locally
+
+From the checkout root on Linux, with Jess on your path, a systemd user session, cgroup v2
+and `flock`, run either command in a fresh shell.
+
+```sh
+jess run --trusted tools/dev/gate.jsl
+jess run --trusted tools/dev/gate.jsl --verified
+```
+
+The first uses the development toolchain. The second keeps cross-language LTO for tests.
+Both run formatting, both Clippy configurations, Rust 1.95, rustdoc, the workspace tests
+and the built-in package tests. Each step takes the shared Cargo lock, runs with a 7 GiB
+memory limit and 2 GiB of swap, and prints elapsed seconds and peak cgroup memory including
+the page cache. Logs stay under `target/gate`. The first failure prints the end of its log
+and stops the run.
+
+Clippy, the minimum Rust check and rustdoc use `L3I_CHECK_ONLY=1`. This skips compiling Luau
+and leaves nothing a binary can link. Keep those builds separate from tests, as the gate does
+with `target/check-fast` and `target/check-verified`, or Cargo rebuilds L3i every time you switch.
+
 ## Features
 
 A default build is what a release ships: everything a desktop application needs. Each piece loads its platform's API when it runs, not when it links, so the same binary starts on a machine with no GPU, no display, and no sound, and says what it can't do when a script asks for it.
@@ -54,6 +80,7 @@ Every push and pull request goes through [StroggForge](https://github.com/DreamW
 | --- | --- |
 | Format | `cargo fmt --all --check` |
 | Clippy | `cargo clippy --workspace --all-targets --all-features -- -W clippy::pedantic -D warnings` |
+| Clippy with default features | `cargo clippy --workspace -- -W clippy::pedantic -D warnings` |
 | Tests | `cargo test --workspace --all-features` |
 | MSRV | `L3I_UNVERIFIED_TOOLCHAIN=1 cargo +1.95 check --workspace --all-features --all-targets` |
 | Docs | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps` |
@@ -88,7 +115,16 @@ The `cargo hack` run checks every feature combination. CI doesn't, so it's on yo
 
 ## The test suite
 
-Integration tests are one `[[test]]` binary, `integration` (`autotests = false`), because every test binary is another whole-program link of jess and l3i, and under the verified toolchain that link is most of the build. `tests/main.rs` declares one module per area, and each area declares one module per file. A new test file goes into the area that owns it, never beside the binary as a binary of its own.
+Cargo links the application and one test binary, `integration`. Rustdoc runs the examples
+separately, including the ones that must fail to compile. The test crate (`tests/main.rs`)
+loads the library and program module trees under `unit` and `program`, so Rust discovers
+private tests at their definitions. A test edit leaves the production library and executable
+alone. CLI tests can still launch the executable through `CARGO_BIN_EXE_jess`.
+
+Put tests of public behavior under `tests/<area>/` and declare each new file in that area's
+`mod.rs`. Keep private tests beside the implementation. Inside the harness, `jess::` names
+the same modules the private tests exercise. Use a doctest to prove what another crate can
+access through the public API.
 
 | Module | Under | Covers |
 | --- | --- | --- |
@@ -101,7 +137,7 @@ Integration tests are one `[[test]]` binary, `integration` (`autotests = false`)
 | `gpu` | `tests/gpu/` | The GPU, behind the `gpu` feature, on whatever adapter the machine has: resources read back as written, and passes drawn and read back pixel by pixel |
 | `lua` | `tests/lua/` | Everything Luau sees: `audio_codecs`, `audio_device`, `audio_extension`, `contracts`, `gpu`, `kernel`, `lua_api`, `luau_style`, `network_capability`, `package` (with `application` and `workspace` under it), `script_support`, `shader`, and `stdlib` |
 
-A filter is a prefix of a test's path. Prefer the smallest one that proves a change, then widen:
+A filter matches anywhere in a test's path. Prefer the smallest one that proves a change, then widen:
 
 ```sh
 cargo test --test integration lua::package::      # packages, resolution, targets, workspaces, applications
