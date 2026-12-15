@@ -93,10 +93,11 @@ pub(super) fn script_module(runtime: &Runtime, jess: &Rc<Jess>, sandbox: Rc<Scri
     let pool = sandbox.clone();
     let load = runtime.bind_function("jess.script.load", move |call: &Call<'_>, name: super::Text| {
         // The public load function is one frame above this private binding.
+        let caller = import_origin(call, 2)?;
         let module = if is_relative(&name.0) {
-            resolve_relative(call, &host, &name.0, 2)?
+            resolve_relative(call, &host, &name.0, &caller)?
         } else {
-            check_declared(call, &host, &name.0, 2)?;
+            check_declared(&host, &name.0, || Ok(caller))?;
             package_export(call, &host, &name.0)?.ok_or_else(|| error(format!("no script export: {}", name.0)))?
         };
         module.compile(call, &pool).map(Owned)
@@ -169,7 +170,7 @@ pub(super) fn require(
     let relative = is_relative(name);
     // Before the cache: a module one package loaded is no more another's to require for that.
     if !relative {
-        check_declared(call, jess, name, caller_level)?;
+        check_declared(jess, name, || import_origin(call, caller_level))?;
     }
     let cached = call.with_frame(|frame| {
         let loaded = jess.loaded.push_to(frame)?;
@@ -185,15 +186,7 @@ pub(super) fn require(
     }
     // A package export comes before Luau's own `@` modules; resolution already refused any
     // export a host module has.
-    let mut export = if relative { None } else { package_export(call, jess, name)? };
-    // The built-in package's exports resolve in every runtime; a copy of it activated from disk
-    // is byte for byte the same package, and was found first.
-    if export.is_none() && !relative && name.starts_with("@jess/") {
-        let manifest = crate::lua::builtin::manifest(call, jess)?;
-        if let Some(path) = manifest.export(name) {
-            export = manifest.module(path).map(Module::from);
-        }
-    }
+    let export = if relative { None } else { package_export(call, jess, name)? };
     // `@jess/` is jess's own namespace: its built-in modules, its members, and the exports of its
     // built-in package, never a file.
     if export.is_none() && name.starts_with("@jess/") && !crate::lua::stdlib::contains(name) {
@@ -229,7 +222,7 @@ pub(super) fn require(
     let module = if let Some(module) = export {
         module
     } else if relative {
-        resolve_relative(call, jess, name, caller_level)?
+        resolve_relative(call, jess, name, &import_origin(call, caller_level)?)?
     } else {
         return Err(error(format!("module not found: {name}")));
     };
@@ -283,7 +276,7 @@ pub fn freeze_export(key: &str, value: l3i::stack::ValueView<'_>) -> l3i::Result
 /// declaring that package as a dependency. A script that belongs to no package holds the whole
 /// plan's namespace: it is the host's, and the host chose the plan. A worker's source has
 /// the spawning package's dependencies even though it is an anonymous chunk.
-fn check_declared(call: &Call<'_>, jess: &Jess, name: &str, caller_level: i32) -> l3i::Result<()> {
+fn check_declared(jess: &Jess, name: &str, origin_of_call: impl FnOnce() -> l3i::Result<String>) -> l3i::Result<()> {
     let mounted = jess.packages.borrow();
     let Some(mounted) = mounted.as_ref() else {
         return Ok(());
@@ -291,14 +284,7 @@ fn check_declared(call: &Call<'_>, jess: &Jess, name: &str, caller_level: i32) -
     let Some((owner, _)) = mounted.export(name) else {
         return Ok(());
     };
-    // The nearest Luau function is the one requiring, whatever it called `require` through.
-    let caller = (caller_level..)
-        .map_while(|level| call.call_site(level))
-        .find(|site| site.source != "[C]")
-        .map(|site| format!("@{}", site.source));
-    let Some(caller) = caller else {
-        return Ok(());
-    };
+    let caller = origin_of_call()?;
     let origin = jess.worker_origin.borrow();
     let Some((index, _)) = mounted
         .owner(&caller)
@@ -341,9 +327,19 @@ fn is_relative(name: &str) -> bool {
     name.starts_with("./") || name.starts_with("../") || name.starts_with("@self/")
 }
 
-fn resolve_relative(call: &Call<'_>, jess: &Jess, name: &str, level: i32) -> l3i::Result<Module> {
-    let caller = chunk_at(call, level);
-    package_relative(call, jess, name, caller.as_deref())?.map_or_else(|| find_relative(name, caller.as_deref()), Ok)
+/// Skip native frames such as pcall. A detached resolver or a source string
+/// has no package origin and must never inherit the host's whole namespace.
+fn import_origin(call: &Call<'_>, level: i32) -> l3i::Result<String> {
+    (level..)
+        .map_while(|depth| call.call_site(depth))
+        .find(|site| site.source != "[C]")
+        .filter(|site| !site.source.starts_with(l3i::sandbox::script::SOURCE_PREFIX))
+        .map(|site| format!("@{}", site.source))
+        .ok_or_else(|| error("module resolution needs a script origin"))
+}
+
+fn resolve_relative(call: &Call<'_>, jess: &Jess, name: &str, caller: &str) -> l3i::Result<Module> {
+    package_relative(call, jess, name, Some(caller))?.map_or_else(|| find_relative(name, Some(caller)), Ok)
 }
 
 impl Module {
@@ -371,8 +367,17 @@ impl From<crate::lua::package::PackageModule> for Module {
     }
 }
 
-/// The module a mounted package exports as `name`, if one does.
+/// A mounted copy takes precedence over the identical embedded package.
 fn package_export(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<Option<Module>> {
+    let mounted = mounted_export(call, jess, name)?;
+    if mounted.is_some() || !name.starts_with("@jess/") {
+        return Ok(mounted);
+    }
+    let manifest = crate::lua::builtin::manifest(call, jess)?;
+    Ok(manifest.export(name).and_then(|path| manifest.module(path)).map(Module::from))
+}
+
+fn mounted_export(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<Option<Module>> {
     let mounted = jess.packages.borrow();
     let Some(mounted) = mounted.as_ref() else {
         return Ok(None);

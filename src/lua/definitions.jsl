@@ -2396,6 +2396,8 @@ the current VM. This works under `jess run`, in command targets and inside appli
 Resolve a file relative to the caller or a package export the caller can require. The template
 holds the compiled entry. Loading it runs no application code. In a package, relative paths stay
 inside that package on disk and in a JPK. Named exports still need a declared dependency.
+The loader needs a script caller. A detached loader or a chunk compiled from a source string
+has no package origin. Pass dependencies to such a chunk explicitly.
 
 Save this as `counter.jsl`.
 

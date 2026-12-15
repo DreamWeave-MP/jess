@@ -38,6 +38,14 @@ fn script_templates_respect_package_scope_in_source_and_packed_form() {
             step = function() return nextValue(), require('@app/self') end,
             illegal = function() return require('@private') end,
             loadIllegal = function() return require('@jess/script').load('@private') end,
+            detached = function()
+                return coroutine.resume(coroutine.create(require('@jess/script').load), '@private')
+            end,
+            dynamic = function()
+                local sandbox = require('@dream/sandbox')
+                local chunk = sandbox.compile('anonymous', [[local load = ... return load('@private')]])
+                return sandbox.create():run(chunk, require('@jess/script').load)
+            end,
             escape = function() return require('../../outside') end,
         }
     ",
@@ -51,7 +59,8 @@ fn script_templates_respect_package_scope_in_source_and_packed_form() {
     );
     package::pack(&common::runtime(), &text(&source), &text(&packed)).unwrap();
     for provider in [&source, &packed] {
-        let runtime = common::runtime();
+        let runtime =
+            jess::lua::runtime_with_capabilities(jess::lua::Options::default(), &["script.compile".to_owned()]).unwrap();
         package::activate(
             &runtime,
             &[text(provider), text(&private)],
@@ -71,6 +80,10 @@ fn script_templates_respect_package_scope_in_source_and_packed_form() {
             assert(count == 1 and id == 'one')
             assert(first:call('step') == 2)
             assert(second:call('step') == 1)
+            local ok, problem = first:call('detached')
+            assert(not ok and string.find(problem, 'script origin', 1, true), tostring(problem))
+            local allowed, reason = pcall(first.call, first, 'dynamic')
+            assert(not allowed and string.find(reason, 'script origin', 1, true), tostring(reason))
             for _, method in { 'illegal', 'loadIllegal', 'escape' } do
                 local ok, message = pcall(first.call, first, method)
                 local expected = if method == 'escape' then 'leaves the package root' else 'declare'

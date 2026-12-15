@@ -238,7 +238,9 @@ fn script_instances_keep_private_relative_imports_and_share_named_exports() {
         local script = require('@jess/script')
         local sandbox = require('@dream/sandbox')
         assert(not pcall(sandbox.compile, 'denied', 'return 1'))
-        local template = script.load('./behaviour')
+        assert(script.load('@jess/json'))
+        local ok, template = pcall(script.load, './behaviour')
+        assert(ok, tostring(template))
         local modules = { ['@app/self'] = 'first' }
         local first = template:instantiate({ modules = modules }, 10)
         modules['@app/self'] = 'second'
