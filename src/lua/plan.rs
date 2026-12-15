@@ -104,6 +104,11 @@ fn builder(capabilities: &[String], profiling: bool) -> RuntimePlanBuilder {
     }
     RuntimePlan::builder()
         .policy(policy)
+        .extension(
+            l3i::sandbox::script::SandboxExtension::default().with_compile_check(|| {
+                crate::lua::guard_granted(true, "@dream/sandbox.compile", l3i::sandbox::script::COMPILE)
+            }),
+        )
         .extension(l3i::audio::AudioExtension)
         .extension(l3i::bytes::BytesExtension)
         .extension(l3i::compute::script::ComputeExtension::default())
@@ -123,7 +128,7 @@ fn builder(capabilities: &[String], profiling: bool) -> RuntimePlanBuilder {
 
 /// The members of `@jess`, installed per runtime. Each table among them is also the module
 /// `@jess/<name>` (`require("@jess/shader")`).
-pub(crate) const MEMBERS: [&str; 17] = [
+pub(crate) const MEMBERS: [&str; 18] = [
     "version",
     "null",
     "granted",
@@ -132,6 +137,7 @@ pub(crate) const MEMBERS: [&str; 17] = [
     "context",
     "timer",
     "worker",
+    "script",
     "sharedBuffer",
     "events",
     "interfaces",
@@ -162,6 +168,7 @@ impl Extension for JessExtension {
     fn describe(&self, d: &mut ExtensionDescriptor) -> l3i::Result<()> {
         // `jess.context`, `jess.worker`, and `jess.events` are the runtime's `@jess/` modules.
         d.requires(crate::runtime::luau::EXTENSION_ID);
+        d.requires(l3i::sandbox::script::EXTENSION_ID);
         crate::lua::shader::describe(d);
         crate::lua::input::describe(d);
         crate::lua::audio::describe(d);
@@ -241,7 +248,12 @@ impl Extension for JessExtension {
         let modules = cx
             .state_of::<crate::runtime::luau::Modules>(crate::runtime::luau::EXTENSION_ID)?
             .ok_or_else(|| l3i::Error::logic("jess.runtime installed no modules"))?;
+        let sandbox = cx
+            .state_of::<l3i::sandbox::script::ScriptSandbox>(l3i::sandbox::script::EXTENSION_ID)?
+            .ok_or_else(|| l3i::Error::logic("missing script sandbox"))?;
+        let script = super::require::script_module(runtime, &jess, sandbox)?;
         let module = cx.module(MODULE)?;
+        module.set("script", &script)?;
         module.set("context", &modules.context)?;
         module.set("timer", &modules.timer)?;
         module.set("worker", &modules.worker)?;

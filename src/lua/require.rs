@@ -1,6 +1,10 @@
 //! Generic module loading: native modules, package exports, and caller-relative files.
 
 use std::path::PathBuf;
+use std::rc::Rc;
+
+use l3i::sandbox::script::{ScriptSandbox, ScriptTemplate};
+use l3i::userdata::Owned;
 
 use l3i::Runtime;
 use l3i::bind::{Call, StackResults};
@@ -67,19 +71,77 @@ pub(super) fn script_require(runtime: &Runtime, env: &Table) -> l3i::Result<Func
     let resolve = runtime.bind_function(
         "jess.resolve",
         move |call: &Call<'_>, globals: Table, loaded: Table, name: super::Text| {
-            require(call, &jess, &name.0, Some(&Invocation { globals, loaded }))
+            require(
+                call,
+                &jess,
+                &name.0,
+                Some(&Invocation {
+                    globals,
+                    loaded,
+                    sandbox: None,
+                }),
+            )
         },
     )?;
     factory.invoke(&runtime.stack(), (&resolve, env))
 }
 
-pub(super) struct Invocation {
-    globals: Table,
-    loaded: Table,
+/// The public facade and handler lifetimes live in JSL. Only this host seam can
+/// turn a resolved file into a template with that package's chunk identity.
+pub(super) fn script_module(runtime: &Runtime, jess: &Rc<Jess>, sandbox: Rc<ScriptSandbox>) -> l3i::Result<Table> {
+    let host = jess.clone();
+    let pool = sandbox.clone();
+    let load = runtime.bind_function("jess.script.load", move |call: &Call<'_>, name: super::Text| {
+        // The public load function is one frame above this private binding.
+        let module = if is_relative(&name.0) {
+            resolve_relative(call, &host, &name.0, 2)?
+        } else {
+            check_declared(call, &host, &name.0, 2)?;
+            package_export(call, &host, &name.0)?.ok_or_else(|| error(format!("no script export: {}", name.0)))?
+        };
+        module.compile(call, &pool).map(Owned)
+    })?;
+    let pool = sandbox.clone();
+    let create = runtime.bind_function("jess.script.create", move |call: &Call<'_>, name: super::Text| {
+        let instance = pool.create_in(call, &name.0)?;
+        Ok((instance.env, instance.loaded))
+    })?;
+    let pool = sandbox.clone();
+    let bind = runtime.bind_function(
+        "jess.script.bind",
+        move |call: &Call<'_>, template: &ScriptTemplate, env: Table| pool.instantiate_in(call, template, &env),
+    )?;
+    let host = jess.clone();
+    let resolve = runtime.bind_function(
+        "jess.script.resolve",
+        move |call: &Call<'_>, globals: Table, loaded: Table, name: super::Text| {
+            require(
+                call,
+                &host,
+                &name.0,
+                Some(&Invocation {
+                    globals,
+                    loaded,
+                    sandbox: Some(&sandbox),
+                }),
+            )
+        },
+    )?;
+    super::stdlib::script(runtime, (&load, &create, &bind, &resolve))
 }
 
-impl Invocation {
+pub(super) struct Invocation<'a> {
+    globals: Table,
+    loaded: Table,
+    sandbox: Option<&'a ScriptSandbox>,
+}
+
+impl Invocation<'_> {
     fn load(&self, scope: &impl Scope, jess: &Jess, module: &Module) -> l3i::Result<Function> {
+        if let Some(sandbox) = self.sandbox {
+            let template = module.compile(scope, sandbox)?;
+            return sandbox.instantiate_in(scope, &template, &self.globals);
+        }
         jess.module_loader.with_stack(scope, |stack| {
             stack.with_frame(|frame| {
                 // Restore the idle thread before running any module, even on a
@@ -100,11 +162,11 @@ pub(super) fn require(
     call: &Call<'_>,
     jess: &Jess,
     name: &str,
-    invocation: Option<&Invocation>,
+    invocation: Option<&Invocation<'_>>,
 ) -> l3i::Result<StackResults> {
     // The script wrapper contributes one Lua frame and two private arguments.
     let caller_level = if invocation.is_some() { 2 } else { 1 };
-    let relative = name.starts_with("./") || name.starts_with("../") || name.starts_with("@self/");
+    let relative = is_relative(name);
     // Before the cache: a module one package loaded is no more another's to require for that.
     if !relative {
         check_declared(call, jess, name, caller_level)?;
@@ -167,21 +229,18 @@ pub(super) fn require(
     let module = if let Some(module) = export {
         module
     } else if relative {
-        let caller = chunk_at(call, caller_level);
-        match package_relative(call, jess, name, caller.as_deref())? {
-            Some(module) => module,
-            None => find_relative(name, caller.as_deref())?,
-        }
+        resolve_relative(call, jess, name, caller_level)?
     } else {
         return Err(error(format!("module not found: {name}")));
     };
-    // Package modules share their identity with activation and named exports.
-    let loose = invocation.filter(|_| !module.key.starts_with('\0'));
+    // Named exports keep their activation identity. A sandbox owns its whole
+    // relative import graph, including private helpers inside a package.
+    let private = invocation.filter(|script| relative && (script.sandbox.is_some() || !module.key.starts_with('\0')));
     let value = call.with_frame(|frame| {
-        let loaded = loose.map_or(&jess.loaded, |script| &script.loaded).push_to(frame)?;
+        let loaded = private.map_or(&jess.loaded, |script| &script.loaded).push_to(frame)?;
         let cached = loaded.raw_get(frame, &module.key)?;
         let value = if cached.is_nil() {
-            let chunk = if let Some(script) = loose {
+            let chunk = if let Some(script) = private {
                 script.load(frame, jess, &module)?
             } else {
                 jess.load_as(frame, &module.key, &module.chunk, &module.source)?
@@ -278,7 +337,21 @@ pub struct Module {
     pub source: Vec<u8>,
 }
 
+fn is_relative(name: &str) -> bool {
+    name.starts_with("./") || name.starts_with("../") || name.starts_with("@self/")
+}
+
+fn resolve_relative(call: &Call<'_>, jess: &Jess, name: &str, level: i32) -> l3i::Result<Module> {
+    let caller = chunk_at(call, level);
+    package_relative(call, jess, name, caller.as_deref())?.map_or_else(|| find_relative(name, caller.as_deref()), Ok)
+}
+
 impl Module {
+    fn compile(&self, scope: &impl Scope, pool: &ScriptSandbox) -> l3i::Result<ScriptTemplate> {
+        let source = std::str::from_utf8(&self.source).map_err(|_| error(format!("{}: invalid UTF-8", self.chunk)))?;
+        pool.compile_in(scope, &self.chunk, super::scripts::strip_shebang(source))
+    }
+
     fn new(chunk: String, source: Vec<u8>) -> Self {
         Self {
             key: chunk.clone(),

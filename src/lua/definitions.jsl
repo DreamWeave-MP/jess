@@ -62,6 +62,20 @@ export type WorkerOptions = {
 --- waits for it to end.
 export type Worker = jess_runtime_Worker
 
+--- Dependencies copied by name into a fresh script environment. Values keep their identity.
+export type ScriptOptions = { name: string?, modules: { [string]: unknown }? }
+
+--- A handler table in its own sealed environment. Close releases the table.
+export type ScriptInstance = {
+  read call: (self: ScriptInstance, name: string, ...unknown) -> ...unknown,
+  read close: (self: ScriptInstance) -> (),
+}
+
+--- A resolved script that can be instantiated repeatedly in this runtime.
+export type ScriptTemplate = {
+  read instantiate: (self: ScriptTemplate, options: ScriptOptions?, ...unknown) -> ScriptInstance,
+}
+
 --- A timer `jess.timer` scheduled: `cancel` stops it, `active` says whether it can still fire.
 export type Timer = jess_runtime_Timer
 
@@ -1817,6 +1831,12 @@ declare jess: {
     now: () -> number,
   },
 
+  --- Script instances (`@jess/script`) run on the caller in the same VM.
+  script: {
+    --- Resolve a relative script or a declared package export and compile its template.
+    load: (path: string) -> ScriptTemplate,
+  },
+
   --- Workers (`@jess/worker`): isolated Luau states beside the domain, talking in messages.
   worker: {
     --- Spawns a worker from its module source, a chunk returning the message handler; needs the
@@ -2360,6 +2380,68 @@ if achievements then achievements.unlock('first-death') end
 ```
 
 Related: [Applications](@/docs/scripting/applications.md#overrides), [jess.events](@/docs/api/events.md).
+
+]========]
+
+--[========[
+@api-document script jess.script
+
+Also `require('@jess/script')`. Load one script and make several independent instances in
+the current VM. This works under `jess run`, in command targets and inside applications.
+
+## jess.script.load
+
+{{ api_symbol(value="jess.script.load") }}
+
+Resolve a file relative to the caller or a package export the caller can require. The template
+holds the compiled entry. Loading it runs no application code. In a package, relative paths stay
+inside that package on disk and in a JPK. Named exports still need a declared dependency.
+
+Save this as `counter.jsl`.
+
+```luau
+--!strict
+local count = 0
+
+return {
+  increment = function(amount: number): number
+    count += amount
+    return count
+  end,
+}
+```
+
+Run this script beside it.
+
+```luau
+--!strict
+local script = require('@jess/script')
+local counter = script.load('./counter')
+local first = counter:instantiate({ name = 'first' })
+local second = counter:instantiate({ name = 'second' })
+
+assert(first:call('increment', 2) == 2)
+assert(second:call('increment', 3) == 3)
+assert(first:call('increment', 4) == 6)
+first:close()
+second:close()
+```
+
+- `template:instantiate(options?, ...)` runs the entry with the arguments after the options.
+  It must return a table of handlers. Each instance has its own sealed globals and relative
+  module cache. A named package export keeps its ordinary runtime identity.
+- `options.name` prefixes printed output. `options.modules` supplies dependencies by exact
+  require name. For example, `{ modules = { ['@app/self'] = entity } }` lets the script
+  read `require('@app/self')`. The mapping is copied. Values such as tables and handles
+  keep their identity and can carry authority.
+- `instance:call(name, ...)` calls the named function with those arguments and returns all
+  its results. A missing handler raises an error. The host passes no implicit receiver.
+- `instance:close()` drops the handler table and rejects future calls through that instance.
+  Callbacks already handed out keep their environments. Closing an instance does not revoke them.
+
+The caller supplies the execution budget and capabilities. The VM and its collector are shared.
+For parallel execution in another VM see [workers](@/docs/api/worker.md). For compiling source
+strings see [the sandbox extension](@/docs/api/l3i.md).
 
 ]========]
 
@@ -4844,6 +4926,7 @@ error: dream.process.env: needs the 'process.environment' capability, which this
 | --- | --- | --- |
 | [`@dream/audio`](https://DreamWeave-MP.github.io/l3i/docs/builtin-extensions/#dream-audio) | Decoders for MP3, Ogg Vorbis and Ogg Opus into float frames; what [`@jess/audio`](@/docs/api/audio.md) loads and streams compressed files with | none |
 | [`@dream/bytes`](https://DreamWeave-MP.github.io/l3i/docs/builtin-extensions/#dream-bytes) | Buffer search and slicing, digests, secure random bytes, HMAC, RSA and ECDSA signatures, Deflate, Zstandard and LZMA, text encodings, varints, and [regular expressions](@/docs/api/regex.md) as `bytes.regex` | none |
+| [`@dream/sandbox`](https://DreamWeave-MP.github.io/l3i/docs/builtin-extensions/#dream-sandbox) | Compile source and run templates in separate environments in this VM | `script.compile` for compilation |
 | [`@dream/compute`](https://DreamWeave-MP.github.io/l3i/docs/builtin-extensions/#dream-compute) | Compile f32 expressions and run them on buffers or immutable tensors on the CPU | none |
 | [`@dream/crypto`](https://DreamWeave-MP.github.io/l3i/docs/builtin-extensions/#dream-crypto) | Authenticated encryption, signatures, key agreement, key derivation and password hashing | none |
 | [`@dream/data`](https://DreamWeave-MP.github.io/l3i/docs/builtin-extensions/#dream-data) | Whole-buffer arithmetic: sums, extrema, sorting, gathering, scattering, and partitioning over typed buffers | none |

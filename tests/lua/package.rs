@@ -21,6 +21,66 @@ fn write(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
+#[test]
+fn script_templates_respect_package_scope_in_source_and_packed_form() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("behaviour");
+    let packed = temp.path().join("behaviour.jpk");
+    let private = temp.path().join("private");
+    library(&private, "private", "", "return { value = 42 }");
+    library(
+        &source,
+        "behaviour",
+        "",
+        r"
+        local nextValue = require('@self/counter')
+        return {
+            step = function() return nextValue(), require('@app/self') end,
+            illegal = function() return require('@private') end,
+            loadIllegal = function() return require('@jess/script').load('@private') end,
+            escape = function() return require('../../outside') end,
+        }
+    ",
+    );
+    write(
+        &source,
+        &[(
+            "src/counter.jsl",
+            "local count = 0 return function() count += 1 return count end",
+        )],
+    );
+    package::pack(&common::runtime(), &text(&source), &text(&packed)).unwrap();
+    for provider in [&source, &packed] {
+        let runtime = common::runtime();
+        package::activate(
+            &runtime,
+            &[text(provider), text(&private)],
+            &strings(&["example.behaviour", "example.private"]),
+            None,
+        )
+        .unwrap();
+        common::run(
+            &runtime,
+            r"
+            local script = require('@jess/script')
+            assert(require('@private').value == 42)
+            local template = script.load('@behaviour')
+            local first = template:instantiate({ modules = { ['@app/self'] = 'one' } })
+            local second = template:instantiate({ modules = { ['@app/self'] = 'two' } })
+            local count, id = first:call('step')
+            assert(count == 1 and id == 'one')
+            assert(first:call('step') == 2)
+            assert(second:call('step') == 1)
+            for _, method in { 'illegal', 'loadIllegal', 'escape' } do
+                local ok, message = pcall(first.call, first, method)
+                local expected = if method == 'escape' then 'leaves the package root' else 'declare'
+                assert(not ok and string.find(message, expected, 1, true), tostring(message))
+            end
+        ",
+        );
+    }
+}
+
 /// A package with two layers, a relative module, an `@self` module, and a module that reaches
 /// for a file outside its package.
 fn alpha(root: &Path) {

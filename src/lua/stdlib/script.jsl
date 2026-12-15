@@ -1,0 +1,63 @@
+--!strict
+-- @jess/script owns the lifetime of a handler table. A callback handed to another
+-- module is an ordinary closure and keeps its own environment alive.
+
+type Modules = { [string]: unknown }
+type Options = { name: string?, modules: Modules? }
+type Handler = (...unknown) -> ...unknown
+type Instance = {
+  read call: (Instance, string, ...unknown) -> ...unknown,
+  read close: (Instance) -> (),
+}
+type Template = {
+  read instantiate: (Template, Options?, ...unknown) -> Instance,
+}
+
+local function instanceFor(value: unknown): Instance
+  assert(type(value) == 'table', 'script must return a handler table')
+  local handlers: Modules? = value :: Modules
+
+  local function call(_self: Instance, name: string, ...: unknown): ...unknown
+    local current = assert(handlers, 'script instance is closed')
+    local handler = current[name]
+    assert(type(handler) == 'function', `missing script handler: {name}`)
+
+    return (handler :: Handler)(...)
+  end
+
+  local function close(_self: Instance)
+    handlers = nil
+  end
+
+  return table.freeze({ call = call, close = close })
+end
+
+return function(
+  compile: (string) -> unknown,
+  create: (string) -> (Modules, Modules),
+  bind: (unknown, Modules) -> (...unknown) -> unknown,
+  resolve: (Modules, Modules, string) -> unknown
+)
+  local function load(path: string): Template
+    local template = compile(path)
+
+    local function instantiate(_self: Template, options: Options?, ...: unknown): Instance
+      local globals, loaded = create(if options and options.name then options.name else path)
+      local injected: Modules = if options and options.modules then table.clone(options.modules) else {}
+
+      globals.require = function(name: string): unknown
+        local supplied = rawget(injected, name)
+        if supplied ~= nil then return supplied end
+
+        return resolve(globals, loaded, name)
+      end
+
+      local chunk = bind(template, globals)
+      return instanceFor(chunk(...))
+    end
+
+    return table.freeze({ instantiate = instantiate })
+  end
+
+  return table.freeze({ load = load })
+end
