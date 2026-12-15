@@ -327,6 +327,7 @@ fn read_at(frame: &Frame<'_>, view: ValueView<'_>, depth: usize, budget: &mut Bu
         Type::Function => Err(unsupported("a function")),
         Type::Thread => Err(unsupported("a thread")),
         Type::LightUserdata => Err(unsupported("a light userdata")),
+        _ => Err(unsupported(format!("a {}", l3i::diagnostics::object_type_name(view)))),
     }
 }
 

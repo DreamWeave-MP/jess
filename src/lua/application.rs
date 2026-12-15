@@ -653,23 +653,21 @@ impl Setup {
     /// ignored.
     fn run_entry(&self, runtime: &Runtime) -> l3i::Result<()> {
         let jess = state(runtime)?;
-        let (chunk, function) = {
+        let module = {
             let mounted = jess.packages.borrow();
             let mounted = mounted.as_ref().ok_or_else(|| error("the application mounted no plan"))?;
             let index = mounted
                 .index_of(&self.package)
                 .ok_or_else(|| error(format!("{} activated without itself", self.package)))?;
             let stack = runtime.stack();
-            let module = mounted.load(&stack, index, &self.entry)?.ok_or_else(|| {
+            mounted.load(&stack, index, &self.entry)?.ok_or_else(|| {
                 error(format!(
                     "target {}: {} doesn't hold '{}'",
                     self.target, self.package, self.entry
                 ))
-            })?;
-            let function = jess.load_as(&stack, &module.key, &module.chunk, &module.source)?;
-            (module.chunk, function)
+            })?
         };
-        crate::lua::scripts::run_loaded(runtime, chunk.trim_start_matches('@'), &function, &self.args)?;
+        crate::lua::scripts::run_entry(runtime, &module, &self.args)?;
         Ok(())
     }
 }

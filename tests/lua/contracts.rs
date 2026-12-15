@@ -31,7 +31,7 @@ fn only_generic_members_are_installed() {
             next = true, os = true, pairs = true, pcall = true, print = true, rawequal = true, rawget = true,
             rawlen = true, rawset = true, require = true, select = true, setmetatable = true, string = true,
             table = true, tonumber = true, tostring = true, type = true, typeof = true, unpack = true,
-            utf8 = true, vector = true, xpcall = true, debug = true, getfenv = true, setfenv = true, integer = true,
+            utf8 = true, vector = true, xpcall = true, debug = true, getfenv = true, integer = true,
             __l3i_data = true,
             jess = true, arg = true,
         }
@@ -225,4 +225,19 @@ fn generic_contract_fixtures_keep_their_answers() {
             "{fixture}"
         );
     }
+}
+
+#[test]
+fn crypto_authenticates_the_message_and_its_context() {
+    common::run(
+        &common::runtime(),
+        r"
+        local crypto = require '@dream/crypto'
+        local key = crypto.generateKey('aes-256-gcm')
+        local sealed = key:seal('contents', 'slot')
+        assert(buffer.tostring(assert(key:open(sealed, 'slot'))) == 'contents')
+        assert(key:open(sealed, 'another slot') == nil)
+        key:destroy()
+        ",
+    );
 }

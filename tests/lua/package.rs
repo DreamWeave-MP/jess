@@ -1343,13 +1343,19 @@ fn a_command_target_runs_with_what_it_declares() {
                 "jess.toml",
                 "manifest_version = 1\n[package]\nid = \"org.example.tool\"\nversion = \"1.0.0\"\njess_api = \"1\"\n\
                  default_target = \"report\"\ninclude = [\"src\"]\n[dependencies]\n\"org.example.base\" = \"1\"\n\
+                 [modules]\n\"@tool/early\" = \"src/early.jsl\"\n\"@tool/init\" = \"src/init.jsl\"\n\
+                 [[layer]]\nid = \"example.tool\"\nexports = [\"@tool/early\"]\n\
+                 [[layer.entrypoint]]\nmodule = \"@tool/init\"\n\
                  [targets.report]\nkind = \"command\"\nentry = \"src/report.jsl\"\ncapabilities = [\"filesystem.read\"]\n\
                  [targets.quiet]\nkind = \"command\"\nentry = \"src/quiet.jsl\"\n\
                  [targets.editor]\nkind = \"application\"\nentry = \"src/quiet.jsl\"\n",
             ),
+            ("src/early.jsl", "return { first = function() return _G.arg[1] end }"),
+            ("src/init.jsl", "require('@tool/early')\nreturn {}"),
             (
                 "src/report.jsl",
                 "local fs = require '@dream/fs'\nlocal first, second = ...\n\
+                 assert(require('@tool/early').first() == first)\n\
                  assert(first == arg[1] and second == arg[2] and #arg == 2)\n\
                  assert(require('./shared') == 'shared', 'an entry is its package\\'s module')\n\
                  assert(fs.readFileString(first), 'the target was granted what it declares')\n\
@@ -1683,7 +1689,7 @@ exports = ["@theme"]
     );
     let dependency = root.join("alpha");
     alpha(&dependency);
-    let check = "local theme = require('@theme')\n\
+    let check = "return function(expectedDigest)\nlocal theme = require('@theme')\n\
                  assert(theme.files[1] == 'jess.toml', theme.files[1])\n\
                  assert(table.find(theme.files, 'templates/base.html'), 'the template is in the payload')\n\
                  assert(buffer.tostring(theme.read('templates/base.html')) == '<html>{{ body }}</html>\\n')\n\
@@ -1698,7 +1704,7 @@ exports = ["@theme"]
                  local ok, message = pcall(function() return jess.payload() end)\n\
                  assert(not ok and string.find(message, 'not a package', 1, true), message)\n\
                  local direct, reason = pcall(jess.payload)\n\
-                 assert(not direct and string.find(reason, 'through no module', 1, true), reason)";
+                 assert(not direct and string.find(reason, 'through no module', 1, true), reason)\nend";
     let runtime = common::runtime();
     let plan = package::activate_with(
         &runtime,
@@ -1713,8 +1719,11 @@ exports = ["@theme"]
         .iter()
         .find(|package| package.id == "org.example.theme")
         .unwrap();
-    common::set_global(&runtime, "expectedDigest", &identity.digest);
-    common::run(&runtime, check);
+    runtime
+        .load_function(check)
+        .unwrap()
+        .invoke::<(), _>(&runtime.stack(), (identity.digest.as_str(),))
+        .unwrap();
 
     let packed = root.join("theme.jpk");
     package::pack(&common::runtime(), &text(root), &text(&packed)).unwrap();
@@ -1727,8 +1736,11 @@ exports = ["@theme"]
         &package::Search::default(),
     )
     .unwrap_or_else(|error| panic!("{error}"));
-    common::set_global(&runtime, "expectedDigest", &identity.digest);
-    common::run(&runtime, check);
+    runtime
+        .load_function(check)
+        .unwrap()
+        .invoke::<(), _>(&runtime.stack(), (identity.digest.as_str(),))
+        .unwrap();
 
     let script = common::runtime();
     let refused = script.eval::<()>("jess.payload()").unwrap_err().to_string();
@@ -1810,18 +1822,25 @@ fn a_source_packs_at_another_version_as_a_development_build() {
 
     // The same from a script, through the options table, and the same digest: a development build
     // is a function of the source and the version.
-    common::set_global(&runtime, "source", text(&source).as_str());
-    common::set_global(&runtime, "output", text(&temp.path().join("again.jpk")).as_str());
-    common::set_global(&runtime, "digest", developed.digest.as_str());
-    common::run(
-        &runtime,
-        "local package = require '@jess/package'\n\
+    runtime
+        .load_function(
+            "return function(source, output, digest)\nlocal package = require '@jess/package'\n\
          local packed = package.pack(source, output, { version = '1.2.4-dev.7' })\n\
          assert(packed.version == '1.2.4-dev.7' and packed.digest == digest, packed.digest)\n\
          assert(package.open(output).manifest.version == '1.2.4-dev.7')\n\
          local ok, problem = pcall(package.pack, source, output, { version = '1.2' })\n\
-         assert(not ok and string.find(tostring(problem), 'is not a version', 1, true), tostring(problem))",
-    );
+         assert(not ok and string.find(tostring(problem), 'is not a version', 1, true), tostring(problem))\nend",
+        )
+        .unwrap()
+        .invoke::<(), _>(
+            &runtime.stack(),
+            (
+                text(&source).as_str(),
+                text(&temp.path().join("again.jpk")).as_str(),
+                developed.digest.as_str(),
+            ),
+        )
+        .unwrap();
 
     // A manifest whose version isn't on a `version = "..."` line of [package] can't be revised.
     let odd = temp.path().join("odd");

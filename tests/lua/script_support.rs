@@ -10,6 +10,80 @@ fn lua() -> Runtime {
 }
 
 #[test]
+fn package_exports_survive_while_loose_module_caches_are_collectible() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("entry.jsl");
+    std::fs::write(root.path().join("reader.jsl"), "return { read = function() return arg end }").unwrap();
+    std::fs::write(
+        &script,
+        r"
+        return require('@jess/json'), require('./reader')
+        ",
+    )
+    .unwrap();
+    let runtime = lua();
+    let run = || jess::lua::scripts::run_file(&runtime, &script, &[]).unwrap();
+    let first = run();
+    let second = run();
+    assert_eq!(first[0], second[0]);
+    assert_ne!(first[1], second[1]);
+    let released = runtime
+        .load_function(
+            r"
+            return function(value)
+                local weak = setmetatable({ value }, { __mode = 'v' })
+                return function() return weak[1] == nil end
+            end
+            ",
+        )
+        .unwrap();
+    let probe: l3i::value::Function = released.invoke(&runtime.stack(), (&first[1],)).unwrap();
+    assert!(!probe.invoke::<bool, _>(&runtime.stack(), ()).unwrap());
+    drop(first);
+    runtime.collect_garbage();
+    runtime.collect_garbage();
+    assert!(probe.invoke::<bool, _>(&runtime.stack(), ()).unwrap());
+}
+
+#[test]
+fn relative_modules_are_cached_for_one_script_invocation() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("entry.jsl");
+    std::fs::write(root.path().join("reader.jsl"), "return function() return arg[1] end").unwrap();
+    std::fs::write(
+        &script,
+        "local read = require('./reader')\nassert(read == require('./reader'))\nassert(read() == ...)",
+    )
+    .unwrap();
+    let runtime = lua();
+    for expected in ["first", "second"] {
+        jess::lua::scripts::run_file(&runtime, &script, &[expected.to_owned()]).unwrap();
+    }
+}
+
+#[test]
+fn deferred_imports_keep_the_invocation_that_created_the_callback() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("entry.jsl");
+    std::fs::write(root.path().join("reader.jsl"), "return arg[1]").unwrap();
+    std::fs::write(
+        root.path().join("lazy.jsl"),
+        "return function() return require('./reader') end",
+    )
+    .unwrap();
+    std::fs::write(&script, "return require('./lazy')").unwrap();
+    let runtime = lua();
+    let run = |argument: &str| {
+        let values = jess::lua::scripts::run_file(&runtime, &script, &[argument.to_owned()]).unwrap();
+        l3i::value::Function::from_value(values[0].clone()).unwrap()
+    };
+    let first = run("first");
+    let second = run("second");
+    assert_eq!(first.invoke::<String, _>(&runtime.stack(), ()).unwrap(), "first");
+    assert_eq!(second.invoke::<String, _>(&runtime.stack(), ()).unwrap(), "second");
+}
+
+#[test]
 fn toml_decodes_with_its_layout_through_the_one_codec() {
     run(
         &lua(),
@@ -60,4 +134,76 @@ fn a_file_run_again_after_an_edit_runs_the_edit() {
     let two = run_text("return 2");
     assert!((two - 2.0).abs() < f64::EPSILON, "{two}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn each_script_gets_its_own_argument_table() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first.jsl");
+    let second = root.path().join("second.jsl");
+    std::fs::write(
+        &first,
+        r"
+        assert(arg == _G.arg and arg[1] == ...)
+        assert(table.isfrozen(_G) and coroutine.running() == nil)
+        setmetatable(arg, { __index = { marker = true } })
+        table.freeze(arg)
+        return function() return arg[0], arg[1], arg.marker end
+        ",
+    )
+    .unwrap();
+    std::fs::write(
+        &second,
+        r"
+        assert(arg == _G.arg and arg[1] == ... and arg[1] == 'second')
+        assert(getmetatable(arg) == nil and not table.isfrozen(arg))
+        assert(require('./reader') == 'second')
+        arg[1] = 'changed'
+        ",
+    )
+    .unwrap();
+    std::fs::write(root.path().join("reader.jsl"), "return arg[1]").unwrap();
+    let runtime = lua();
+    let values = jess::lua::scripts::run_file(&runtime, &first, &["first".to_owned()]).unwrap();
+    let retained = l3i::value::Function::from_value(values[0].clone()).unwrap();
+    jess::lua::scripts::run_file(&runtime, &second, &["second".to_owned()]).unwrap();
+    let (name, value, marker): (String, String, bool) = retained.invoke(&runtime.stack(), ()).unwrap();
+    assert_eq!(std::path::Path::new(&name), first);
+    assert_eq!(value, "first");
+    assert!(marker);
+}
+
+#[test]
+fn a_suite_can_first_require_a_module_from_a_callback() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("suite.jsl");
+    std::fs::write(root.path().join("reader.jsl"), "return arg[0]").unwrap();
+    std::fs::write(
+        &script,
+        r"
+        local suite = require('@jess/test').new()
+        suite.it('inherits the entry environment', function()
+          assert(coroutine.running() == nil)
+          assert(require('./reader') == arg[0])
+        end)
+        return suite
+    ",
+    )
+    .unwrap();
+    let run = jess::lua::testing::run_in(&lua(), &[script]).unwrap();
+    assert_eq!((run.passed, run.failed), (1, 0), "{run:?}");
+}
+
+#[test]
+fn a_failed_load_does_not_publish_arguments_to_preloaded_modules() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("entry.jsl");
+    let runtime = lua();
+    let reader = runtime.load_function("return function() return _G.arg[1] end").unwrap();
+    std::fs::write(&script, "local =").unwrap();
+    assert!(jess::lua::scripts::run_file(&runtime, &script, &["failed".to_owned()]).is_err());
+    assert!(reader.invoke::<Option<String>, _>(&runtime.stack(), ()).unwrap().is_none());
+    std::fs::write(&script, "assert(arg[1] == ...)").unwrap();
+    jess::lua::scripts::run_file(&runtime, &script, &["retry".to_owned()]).unwrap();
+    assert_eq!(reader.invoke::<String, _>(&runtime.stack(), ()).unwrap(), "retry");
 }

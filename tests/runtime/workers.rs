@@ -13,9 +13,10 @@ use super::support::{self, Rendezvous};
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(20));
 
-/// A worker that answers `get` with its global `value` and sets it on anything else.
+/// A worker that answers `get` with its captured `value` and sets it on anything else.
 const REGISTER: &str = r"
 local scratch = require('@test/scratch')
+local value
 
 return function(message)
   if message == 'get' then
@@ -28,6 +29,15 @@ return function(message)
 end
 ";
 
+fn assert_buffer_call_fails(domain: &jess::runtime::ScriptDomain, call: &str) {
+    let script = format!(
+        "local scratch = require('@test/scratch')\n\
+         local payload, builder, view, target = scratch.payload, scratch.builder, scratch.view, scratch.target\n\
+         return not pcall(function() {call} end)"
+    );
+    assert!(support::eval::<bool>(domain, &script), "{call} must raise");
+}
+
 #[test]
 fn immutable_buffers_cross_persistent_workers() {
     let harness = support::domain("shared buffers", &[]);
@@ -37,10 +47,12 @@ fn immutable_buffers_cross_persistent_workers() {
             runtime.exec(
                 r"
 local shared = require('@jess/sharedBuffer')
-builder = shared.create(16)
+local builder = shared.create(16)
 builder:writeu32(0, 3735928559)
 builder:writef64(8, 42.5)
-payload = builder:seal()
+local payload = builder:seal()
+local scratch = require('@test/scratch')
+scratch.payload, scratch.builder = payload, builder
 assert(payload:readu32(0) == 3735928559)
 ",
             )?;
@@ -62,15 +74,11 @@ assert(payload:readu32(0) == 3735928559)
         "require('@jess/sharedBuffer').create(16):writeu32(0, 1.5)",
         "require('@jess/sharedBuffer').create(16):write(0.5, buffer.create(1))",
     ] {
-        let failed = domain
-            .with_runtime(|runtime| Ok::<_, l3i::Error>(runtime.exec(call).is_err()))
-            .unwrap()
-            .unwrap();
-        assert!(failed, "{call} must raise");
+        assert_buffer_call_fails(domain, call);
     }
     let message = domain
         .with_runtime(|runtime| {
-            let value = runtime.global("payload")?;
+            let value = runtime.eval::<l3i::value::Value>("return require('@test/scratch').payload")?;
             runtime.stack().with_frame(|frame| {
                 value.with_value(frame, |frame, view| Ok(Message::read(frame, view, "payload").unwrap()))
             })
@@ -119,9 +127,12 @@ local builder = shared.create(32)
 for index = 0, 3 do
   builder:writef64(index * 8, index + 0.5)
 end
-payload = builder:seal()
-view = payload:slice(8, 16)
-target = buffer.create(24)
+local payload = builder:seal()
+local scratch = require('@test/scratch')
+scratch.payload, scratch.builder = payload, builder
+local view = payload:slice(8, 16)
+local target = buffer.create(24)
+scratch.view, scratch.target = view, target
 for index = 0, 23 do
   buffer.writeu8(target, index, 255)
 end
@@ -165,15 +176,11 @@ payload:copyInto(target, 0, 32, 0)
         "payload:copyInto(target, 0, 2147483647, 8)",
         "payload:copyInto(target, 0, 0, 2147483647)",
     ] {
-        let failed = domain
-            .with_runtime(|runtime| Ok::<_, l3i::Error>(runtime.exec(call).is_err()))
-            .unwrap()
-            .unwrap();
-        assert!(failed, "{call} must raise");
+        assert_buffer_call_fails(domain, call);
     }
     domain
         .with_runtime(|runtime| {
-            runtime.exec("assert(buffer.readf64(target, 0) == 1.5 and buffer.readf64(target, 8) == 2.5)")?;
+            runtime.exec("local target = require('@test/scratch').target assert(buffer.readf64(target, 0) == 1.5 and buffer.readf64(target, 8) == 2.5)")?;
             Ok::<(), l3i::Error>(())
         })
         .unwrap()
@@ -185,7 +192,10 @@ fn workers_share_nothing_with_each_other_or_their_domain() {
     let harness = support::domain("isolated", &[]);
     let domain = &harness.domain;
     domain
-        .with_runtime(|runtime| runtime.exec("value = 'domain' require('@test/scratch').tag = 'domain'"))
+        .with_runtime(|runtime| {
+            runtime.set_global("value", &"domain")?;
+            runtime.exec("require('@test/scratch').tag = 'domain'")
+        })
         .unwrap()
         .unwrap();
     let one = domain.spawn_worker(WorkerSpec::new("one", REGISTER)).unwrap();
@@ -200,7 +210,7 @@ fn workers_share_nothing_with_each_other_or_their_domain() {
         assert_eq!(
             reply.get("value"),
             (expected != Message::Nil).then_some(&expected),
-            "globals are per worker"
+            "captured values are per worker"
         );
         assert_eq!(
             reply.get("scratch"),
@@ -514,7 +524,7 @@ fn a_runtime_lives_and_dies_on_one_thread_and_each_thread_can_have_its_own() {
     // A plan made on one thread builds any number of runtimes there.
     let plan = support::plan().unwrap();
     let (one, two) = (Runtime::from_plan(&plan).unwrap(), Runtime::from_plan(&plan).unwrap());
-    one.exec("shared = true").unwrap();
+    one.set_global("shared", &true).unwrap();
     assert!(two.eval::<bool>("return shared == nil").unwrap());
 }
 

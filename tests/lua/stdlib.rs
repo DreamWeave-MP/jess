@@ -6,7 +6,6 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use jess::lua::l3i::Runtime;
-use jess::lua::l3i::value::Table;
 
 use super::common;
 
@@ -65,19 +64,15 @@ fn no_file_or_package_module_shadows_the_namespace() {
     std::fs::write(package.join("jess/log.jsl"), "return { impostor = true }").unwrap();
     std::fs::write(
         package.join("init.jsl"),
-        "local log = require('@jess/log')\nlocal own = require('@self/jess/log')\nreturn { log = log, own = own }",
+        "local log = require('@jess/log')\nlocal own = require('@self/jess/log')\nassert(log == require('@jess/log') and log.impostor == nil and own.impostor == true)",
     )
     .unwrap();
     let runtime = common::runtime();
-    let returned = jess::lua::scripts::run_file(&runtime, &package.join("init.jsl"), &[]).unwrap();
-    common::set_global(&runtime, "package", &Table::from_value(returned[0].clone()).unwrap());
+    jess::lua::scripts::run_file(&runtime, &package.join("init.jsl"), &[]).unwrap();
     common::run(
         &runtime,
         r"
         local expect = require('@jess/test').expect
-        expect(package.log).toBe(require('@jess/log'))
-        expect(package.log.impostor).toBeNil()
-        expect(package.own.impostor).toBe(true)
         expect(function() require('jess.log') end).toThrow('module not found')
         expect(require('@jess/log').impostor).toBeNil()
         expect(require('@jess/test').impostor).toBeNil()

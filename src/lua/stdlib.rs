@@ -676,16 +676,40 @@ fn install(cx: &mut InstallContext<'_>, built_in: &BuiltIn, dependencies: impl l
 
 /// What a built-in module's factory returns when it is handed `dependencies`.
 fn exports(runtime: &Runtime, built_in: &BuiltIn, dependencies: impl l3i::call::PushArgs) -> l3i::Result<Table> {
-    let bytecode = BYTECODE.with_borrow_mut(|cache| -> l3i::Result<Rc<Vec<u8>>> {
+    let bytecode = bytecode(runtime, built_in)?;
+    let loader = super::environment_loader(runtime, None)?;
+    let stack = runtime.stack();
+    let chunk = loader.with_stack(&stack, |scope| scope.load_bytecode(built_in.path, &bytecode))?;
+    let factory: Function = chunk.invoke(&stack, ())?;
+    factory.invoke(&stack, dependencies)
+}
+
+fn bytecode(runtime: &Runtime, built_in: &BuiltIn) -> l3i::Result<Rc<Vec<u8>>> {
+    BYTECODE.with_borrow_mut(|cache| {
         if let Some(bytecode) = cache.get(built_in.path) {
             return Ok(bytecode.clone());
         }
         let bytecode = Rc::new(l3i::source::compile(built_in.source, &runtime.compile_options())?);
         cache.insert(built_in.path, bytecode.clone());
         Ok(bytecode)
-    })?;
-    let stack = runtime.stack();
-    let chunk = stack.load_bytecode(built_in.path, &bytecode)?;
-    let factory: Function = chunk.invoke(&stack, ())?;
-    factory.invoke(&stack, dependencies)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_modules_reuse_bytecode_across_runtimes() {
+        BYTECODE.with_borrow_mut(HashMap::clear);
+        let plan = crate::lua::plan().unwrap();
+        let _first = Runtime::from_plan(&plan).unwrap();
+        let compiled = BYTECODE.with_borrow(Clone::clone);
+        let _second = Runtime::from_plan(&plan).unwrap();
+        BYTECODE.with_borrow(|cache| {
+            for module in BUILT_INS {
+                assert!(Rc::ptr_eq(&compiled[module.path], &cache[module.path]), "{}", module.path);
+            }
+        });
+    }
 }

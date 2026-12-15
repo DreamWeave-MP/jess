@@ -641,3 +641,50 @@ context.bind('main', {
     assert_eq!(host.collector().budget(), Duration::from_millis(4));
     host.stop().unwrap();
 }
+
+#[test]
+fn compute_runs_in_the_application_and_its_worker() {
+    const SOURCE: &str = r"
+local context = require '@jess/context'
+local worker = require '@jess/worker'
+local compute = require '@dream/compute'
+
+context.bind('main', {
+  startup = function()
+    local input = buffer.create(8)
+    buffer.writef32(input, 0, -3)
+    buffer.writef32(input, 4, 5)
+    local program = compute.slot(0, 1, 2):add(compute.constant(2)):compile()
+    local result = program:run(compute.f32(input, 1, 2)):read()
+    assert(buffer.readf32(result, 0) == -1 and buffer.readf32(result, 4) == 7)
+
+    local lane = worker.spawn {
+      name = 'compute',
+      source = [[
+        local compute = require '@dream/compute'
+        local program = compute.slot(0, 1, 2):add(compute.constant(3)):compile()
+        return function(input)
+          local output = buffer.create(8)
+          program:runInto(output, input)
+          return output
+        end
+      ]],
+    }
+
+    lane:send(result)
+    local output = lane:receive(20)
+    assert(buffer.readf32(output, 0) == 2 and buffer.readf32(output, 4) == 10)
+  end,
+})
+";
+    let factory: Arc<dyn RuntimeFactory> = Arc::new(|| jess::lua::runtime(Options::default()));
+    let grant = RootAuthority::new().grant(CapabilitySet::from_names([WORKER_SPAWN]).unwrap());
+    let host = Host::create(factory, HostSpec::new(DomainSpec::new("compute", grant))).unwrap();
+    host.domain()
+        .register_context(ContextSpec::new("main").schedule([Phase::Startup]))
+        .unwrap();
+    host.domain().load_source("@test/kernel/compute.jsl", SOURCE).unwrap();
+    let started = host.domain().start().unwrap();
+    assert!(started.failures.is_empty(), "{:?}", started.failures);
+    host.stop().unwrap();
+}

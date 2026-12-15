@@ -4,7 +4,6 @@
 //! finding fails the test. It is activated like any package, from the Package Source.
 
 use jess::lua::l3i::Runtime;
-use jess::lua::l3i::value::Table;
 use std::path::{Path, PathBuf};
 
 use super::common;
@@ -52,11 +51,15 @@ fn checker() -> Runtime {
         .unwrap_or_else(|error| panic!("{error}"));
     jess::lua::package::activate(&runtime, &[builtin().display().to_string()], &["jess.style".to_owned()], None)
         .unwrap_or_else(|error| panic!("{error}"));
-    let style: Table = runtime
-        .eval("return require '@jess/style'")
-        .unwrap_or_else(|error| panic!("{error}"));
-    common::set_global(&runtime, "style", &style);
     runtime
+}
+
+fn check(runtime: &Runtime, script: &str, source: &str, name: &str) -> String {
+    let script = format!("local style = require '@jess/style'\nreturn function(source, name)\n{script}\nend");
+    runtime
+        .load_function(&script)
+        .and_then(|chunk| chunk.invoke(&runtime.stack(), (source, name)))
+        .unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
 /// What a file is held to beyond the style every file follows, as a Luau options table.
@@ -79,13 +82,11 @@ fn options(path: &str) -> &'static str {
 /// Every finding in the file at `path`, relative to the repo, formatted.
 fn check_file(runtime: &Runtime, path: &str) -> Vec<String> {
     let full = repo_root().join(path).display().to_string();
-    common::set_global(runtime, "path", full.as_str());
-    common::set_global(runtime, "name", path);
     let script = format!(
-        "local lines = {{}}\nfor _, finding in style.checkFile(path, {}) do\n  table.insert(lines, style.format(finding, name))\nend\nreturn table.concat(lines, '\\n')",
+        "local lines = {{}}\nfor _, finding in style.checkFile(source, {}) do\n  table.insert(lines, style.format(finding, name))\nend\nreturn table.concat(lines, '\\n')",
         options(path)
     );
-    let found: String = runtime.eval(&script).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let found = check(runtime, &script, &full, path);
     found.lines().map(str::to_owned).collect()
 }
 
@@ -122,11 +123,12 @@ fn source_api_documentation_blocks_follow_the_style() {
             let Some((body, _)) = body.split_once("\n]========]") else {
                 continue;
             };
-            common::set_global(&runtime, "source", body);
-            common::set_global(&runtime, "name", path.as_str());
-            let found: String = runtime.eval(
+            let found = check(
+                &runtime,
                 "local lines = {}\nfor _, block in style.markdownBlocks(source) do\n  for _, finding in style.check(block.source, { fragment = true }) do\n    finding.line += block.line\n    table.insert(lines, style.format(finding, name))\n  end\nend\nreturn table.concat(lines, '\\n')",
-            ).unwrap_or_else(|error| panic!("{path}: {error}"));
+                body,
+                &path,
+            );
             findings.extend(found.lines().map(str::to_owned));
         }
     }
@@ -137,10 +139,12 @@ fn source_api_documentation_blocks_follow_the_style() {
 #[test]
 fn the_generated_definitions_follow_the_style() {
     let runtime = checker();
-    common::set_global(&runtime, "source", jess::lua::definitions().as_str());
-    let found: String = runtime
-        .eval("local lines = {}\nfor _, finding in style.check(source, { declarations = true }) do\n  table.insert(lines, style.format(finding, 'jess.d.jsl'))\nend\nreturn table.concat(lines, '\\n')")
-        .unwrap_or_else(|error| panic!("{error}"));
+    let found = check(
+        &runtime,
+        "local lines = {}\nfor _, finding in style.check(source, { declarations = true }) do\n  table.insert(lines, style.format(finding, 'jess.d.jsl'))\nend\nreturn table.concat(lines, '\\n')",
+        &jess::lua::definitions(),
+        "jess.d.jsl",
+    );
     assert!(found.is_empty(), "{found}");
 }
 

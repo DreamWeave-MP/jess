@@ -39,6 +39,8 @@ The script's arguments arrive two ways:
 - as `...`, the script's varargs: `local name, flag = ...`
 - in the global `arg` table: `arg[1]`, `arg[2]`, ..., with the script's own path in `arg[0]`
 
+Each run has its own `arg` table. Loose files loaded by relative `require` share that table and are cached for that run, even when a callback loads them later. Package exports stay shared across the VM. Pass arguments to an export explicitly when they vary between runs.
+
 ```luau
 --!strict
 -- args.jsl
@@ -211,7 +213,7 @@ false	not enough memory	62 MiB held
 
 Uncaught, it stops the run like any error, and jess says which limit it was, `error: Lua memory limit exceeded`, exiting `1`. The script can't raise its own ceiling: catching the error frees nothing it still holds, and the next allocation past the line fails the same way.
 
-The ceiling counts everything in the Luau heap, the 700 KiB or so jess's own setup of the VM takes included, so a ceiling below that fails before the script's first line. It doesn't count what native services hold outside the heap: [shared buffers](@/docs/contributing/script-domains.md#workers-cheap-parallel-luau) have budgets of their own. Without the flag there is no ceiling. [`jess test`](@/docs/cli/test.md), [`jess package run` and `jess package test`](@/docs/cli/package.md), and [`jess workspace run` and `jess workspace test`](@/docs/cli/workspace.md) take the same flag, and under an application every VM, each worker's included, has a ceiling of its own the same size.
+The ceiling counts everything in the Luau heap, the 700 KiB or so jess's own setup of the VM takes included, so a ceiling below that fails before the script's first line. It doesn't count what native services hold outside the heap: [shared buffers](@/docs/contributing/script-domains.md#workers-cheap-parallel-luau) have budgets of their own. Each runtime also has a separate 64 MiB budget for native `@dream/compute` tensors. Luau buffers passed to a program still count toward the heap. Without the flag there is no Luau heap ceiling. [`jess test`](@/docs/cli/test.md), [`jess package run` and `jess package test`](@/docs/cli/package.md), and [`jess workspace run` and `jess workspace test`](@/docs/cli/workspace.md) take the same flag, and under an application every VM, each worker's included, has a ceiling of its own the same size.
 
 ## Output
 

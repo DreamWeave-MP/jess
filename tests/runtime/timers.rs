@@ -285,8 +285,9 @@ fn nothing_outlives_its_generation_or_a_failed_load() {
             r"
         local context = require('@jess/context')
         local timer = require('@jess/timer')
-        handle = timer.after(1000, function() end)
-        late = timer.every(1, function() require('@test/journal').write('stale') end)
+        local scratch = require('@test/scratch')
+        scratch.handle = timer.after(1000, function() end)
+        scratch.late = timer.every(1, function() require('@test/journal').write('stale') end)
     ",
         )
         .unwrap();

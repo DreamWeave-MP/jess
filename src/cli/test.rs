@@ -15,7 +15,7 @@ pub struct TestArgs {
     /// folder stands for every *.test.jsl file in it and the folders below it.
     #[arg(required = true)]
     modules: Vec<PathBuf>,
-    /// Run every module in one VM, sharing the module cache, instead of a fresh VM each.
+    /// Run every module in one VM, sharing package exports and compiled bytecode.
     #[arg(long)]
     shared: bool,
     /// Explicitly grant an optional runtime capability to the modules (repeatable): what a suite

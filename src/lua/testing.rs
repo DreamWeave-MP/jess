@@ -82,8 +82,9 @@ pub struct TestRun {
 /// Runs the test modules at `paths`, each a Luau file returning a suite made with
 /// `@jess/test`, and reports every case.
 ///
-/// With `isolated`, each module runs in a fresh VM; otherwise they share one, and with it the
-/// module cache. Either way a module's error is reported, and the next module still runs.
+/// Isolated suites each get a fresh VM. Suites in one VM share package exports and compiled
+/// bytecode. Each suite caches its own loose imports. An error in one suite is reported and
+/// the next suite still runs.
 ///
 /// # Errors
 ///
@@ -152,14 +153,6 @@ pub fn run_in(runtime: &Runtime, paths: &[PathBuf]) -> l3i::Result<TestRun> {
         run_module(runtime, path, &mut run)?;
     }
     Ok(run)
-}
-
-/// Runs package tests with their host-owned scratch directory exposed as `scratchRoot`.
-pub(crate) fn run_in_with_scratch(runtime: &Runtime, paths: &[PathBuf], scratch: &Path) -> l3i::Result<TestRun> {
-    let globals = Table::from_value(runtime.global("_G")?)?;
-    let scratch = scratch.display().to_string();
-    l3i::readonly::set_read_only_field(runtime, &globals, "scratchRoot", &scratch)?;
-    run_in(runtime, paths)
 }
 
 /// Runs one module's suite in `runtime`, adding its report to `run`.

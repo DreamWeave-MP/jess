@@ -31,7 +31,7 @@ jess run --capability filesystem.read --capability filesystem.write --capability
 
 | Canary | Measures |
 | --- | --- |
-| `safeenv` | A `math` and `buffer` loop, against the same loop in an environment `setfenv` made unsafe. Fails unless it's at least 5 times faster. |
+| `safeenv` | A loop over `math` and `buffer` builtins in the sealed script environment. |
 | `math` | `math.*` in a tight loop. |
 | `buffer` | `buffer.*` reads and writes. |
 | `vector` | Native vectors packed into a buffer and read back. |
@@ -40,7 +40,7 @@ jess run --capability filesystem.read --capability filesystem.write --capability
 | `audio-render` | The same scene as `audio-churn`, timing only the renders: the engine apart from the script and the binding. |
 | `gpu` | A plan that culls half of 20 000 instances (times the scale) in a compute pass, compacting the rest through an atomic count, and draws them indirectly: 30 frames offscreen, timed until the GPU finishes them. Checks the count the GPU kept before and after. Skipped by a jess without a GPU. |
 
-`safeenv` is the one that can't pass by accident. Luau calls builtins on its fast path only in an environment marked safe; when jess once stopped marking it, every workload got an order of magnitude slower and nothing failed. The ratio doesn't depend on the machine. The others' times do, so a canary result is only ever compared with another from the same machine.
+L3i seals the environment on first load and has removed `setfenv`. The old unsafe comparison is gone. Compare canary times across builds on the same machine, with matching workload hashes.
 
 `bench.jsl list` names the canaries; `bench.jsl compare <baseline> <results>` puts two result files from the same machine side by side.
 

@@ -106,6 +106,8 @@ fn builder(capabilities: &[String], profiling: bool) -> RuntimePlanBuilder {
         .policy(policy)
         .extension(l3i::audio::AudioExtension)
         .extension(l3i::bytes::BytesExtension)
+        .extension(l3i::compute::script::ComputeExtension::default())
+        .extension(l3i::crypto::CryptoExtension::default())
         .extension(l3i::data::DataExtension)
         .extension(l3i::dns::DnsExtension::default())
         .extension(l3i::fs::FsExtension)
@@ -261,6 +263,8 @@ impl Jess {
         Ok(Self {
             module,
             compile_options: RefCell::new(None),
+            module_loader: runtime.new_thread()?,
+            script_started: std::cell::Cell::new(false),
             bytecode: RefCell::new(HashMap::new()),
             loaded,
             luau_require: RefCell::new(None),

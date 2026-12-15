@@ -6,7 +6,7 @@ use l3i::Runtime;
 use l3i::bind::{Call, StackResults};
 use l3i::debug::DebugScope;
 use l3i::stack::Scope;
-use l3i::value::{Function, Value};
+use l3i::value::{Function, Table, Value};
 
 use crate::lua::{Jess, error};
 
@@ -55,12 +55,59 @@ pub fn seed_require(runtime: &Runtime, jess: &Jess) -> l3i::Result<()> {
     Ok(())
 }
 
+/// Keep the cache and environment in Lua upvalues. Pinning either in the Rust
+/// closure would keep the entire invocation alive through its own require.
+pub(super) fn script_require(runtime: &Runtime, env: &Table) -> l3i::Result<Function> {
+    let jess = super::state(runtime)?;
+    let factory = jess.load(
+        &runtime.stack(),
+        "=jess.require",
+        b"local resolve, env = ...\nlocal loaded = {}\nreturn function(name) return resolve(env, loaded, name) end",
+    )?;
+    let resolve = runtime.bind_function(
+        "jess.resolve",
+        move |call: &Call<'_>, globals: Table, loaded: Table, name: super::Text| {
+            require(call, &jess, &name.0, Some(&Invocation { globals, loaded }))
+        },
+    )?;
+    factory.invoke(&runtime.stack(), (&resolve, env))
+}
+
+pub(super) struct Invocation {
+    globals: Table,
+    loaded: Table,
+}
+
+impl Invocation {
+    fn load(&self, scope: &impl Scope, jess: &Jess, module: &Module) -> l3i::Result<Function> {
+        jess.module_loader.with_stack(scope, |stack| {
+            stack.with_frame(|frame| {
+                // Restore the idle thread before running any module, even on a
+                // compilation error. Its registry pin must never root the script.
+                frame.push_value(frame.at(l3i::ffi::LUA_GLOBALSINDEX))?;
+                self.globals.push_to(frame)?;
+                super::replace_loader_globals(frame);
+                let chunk = jess.load_as(frame, &module.key, &module.chunk, &module.source);
+                super::replace_loader_globals(frame);
+                chunk
+            })
+        })
+    }
+}
+
 /// Resolves installed modules, package exports, and caller-relative files.
-pub fn require(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<StackResults> {
+pub(super) fn require(
+    call: &Call<'_>,
+    jess: &Jess,
+    name: &str,
+    invocation: Option<&Invocation>,
+) -> l3i::Result<StackResults> {
+    // The script wrapper contributes one Lua frame and two private arguments.
+    let caller_level = if invocation.is_some() { 2 } else { 1 };
     let relative = name.starts_with("./") || name.starts_with("../") || name.starts_with("@self/");
     // Before the cache: a module one package loaded is no more another's to require for that.
     if !relative {
-        check_declared(call, jess, name)?;
+        check_declared(call, jess, name, caller_level)?;
     }
     let cached = call.with_frame(|frame| {
         let loaded = jess.loaded.push_to(frame)?;
@@ -101,7 +148,7 @@ pub fn require(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<StackRes
             .ok_or_else(|| error("this runtime wasn't made by jess::lua::runtime"))?;
         // Luau's own require says "could not reset to requiring context" for a name nothing
         // registered, which says nothing of what is wrong: no package in this run exports it.
-        return match call.forward_to(&luau_require, 1) {
+        return match call.forward_to(&luau_require, if invocation.is_some() { 3 } else { 1 }) {
             Ok(_) => Ok(StackResults),
             // The failed call left its error on top of the stack.
             Err(l3i::Error::LuaErrorOnStack)
@@ -120,8 +167,7 @@ pub fn require(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<StackRes
     let module = if let Some(module) = export {
         module
     } else if relative {
-        // The caller is the function that called `require`, one level up.
-        let caller = caller_chunk(call);
+        let caller = chunk_at(call, caller_level);
         match package_relative(call, jess, name, caller.as_deref())? {
             Some(module) => module,
             None => find_relative(name, caller.as_deref())?,
@@ -129,11 +175,17 @@ pub fn require(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<StackRes
     } else {
         return Err(error(format!("module not found: {name}")));
     };
+    // Package modules share their identity with activation and named exports.
+    let loose = invocation.filter(|_| !module.key.starts_with('\0'));
     let value = call.with_frame(|frame| {
-        let loaded = jess.loaded.push_to(frame)?;
+        let loaded = loose.map_or(&jess.loaded, |script| &script.loaded).push_to(frame)?;
         let cached = loaded.raw_get(frame, &module.key)?;
         let value = if cached.is_nil() {
-            let chunk = jess.load_as(frame, &module.key, &module.chunk, &module.source)?;
+            let chunk = if let Some(script) = loose {
+                script.load(frame, jess, &module)?
+            } else {
+                jess.load_as(frame, &module.key, &module.chunk, &module.source)?
+            };
             let value = chunk
                 .invoke_with(frame, (name,), |_, value| Value::store(value))
                 .map_err(crate::lua::callback_error)?;
@@ -172,7 +224,7 @@ pub fn freeze_export(key: &str, value: l3i::stack::ValueView<'_>) -> l3i::Result
 /// declaring that package as a dependency. A script that belongs to no package holds the whole
 /// plan's namespace: it is the host's, and the host chose the plan. A worker's source has
 /// the spawning package's dependencies even though it is an anonymous chunk.
-fn check_declared(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<()> {
+fn check_declared(call: &Call<'_>, jess: &Jess, name: &str, caller_level: i32) -> l3i::Result<()> {
     let mounted = jess.packages.borrow();
     let Some(mounted) = mounted.as_ref() else {
         return Ok(());
@@ -181,7 +233,7 @@ fn check_declared(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<()> {
         return Ok(());
     };
     // The nearest Luau function is the one requiring, whatever it called `require` through.
-    let caller = (1..)
+    let caller = (caller_level..)
         .map_while(|level| call.call_site(level))
         .find(|site| site.source != "[C]")
         .map(|site| format!("@{}", site.source));
@@ -209,7 +261,11 @@ fn check_declared(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<()> {
 /// The chunk name of the function that called `require`, with its `@`: level 1 above the
 /// `require` C function.
 pub fn caller_chunk(call: &Call<'_>) -> Option<String> {
-    let site = call.call_site(1)?;
+    chunk_at(call, 1)
+}
+
+fn chunk_at(call: &Call<'_>, level: i32) -> Option<String> {
+    let site = call.call_site(level)?;
     (site.source != "[C]").then(|| format!("@{}", site.source))
 }
 
