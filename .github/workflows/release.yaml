@@ -22,11 +22,15 @@ jobs:
       contents: write
       pages: write
       id-token: write
-    uses: DreamWeave-MP/StroggForge/.github/workflows/rustGlobalBuild.yml@v73
+    uses: DreamWeave-MP/StroggForge/.github/workflows/rustGlobalBuild.yml@v75
     secrets: inherit
     with:
       binary_names: '["jess"]'
       binary_package: jess
+      # Only native Linux and Windows PR binaries. Tests and published artifacts keep LTO.
+      pull_request_lto: thin
+      trim_target_caches: true
+      cache_llvm: true
       include_files: "README.md,LICENSE-MIT,LICENSE-APACHE"
       publish_docs: false
       cargo_publish: true
@@ -51,6 +55,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: DreamWeave-MP/StroggForge/.github/workflows/publishJessImage.yml@v73
+    uses: DreamWeave-MP/StroggForge/.github/workflows/publishJessImage.yml@v75
     with:
       version: ${{ github.ref_name }}
