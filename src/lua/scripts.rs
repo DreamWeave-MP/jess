@@ -120,7 +120,9 @@ fn run_script(
     args: &[String],
 ) -> l3i::Result<Vec<Value>> {
     let jess = state(runtime)?;
-    let arg = if jess.script_loader.borrow().is_none() {
+    let arg = if jess.script_started.get() {
+        Table::new(&runtime.stack(), args.len(), 1)?
+    } else {
         // An entrypoint may already have taken ownership of the reserved table.
         // Never let it supply arguments or a metatable to the entry script.
         let stack = runtime.stack();
@@ -130,8 +132,6 @@ fn run_script(
             b"if table.isfrozen(arg) or getmetatable(arg) ~= nil or next(arg) ~= nil then return {} end return arg",
         )?;
         first.invoke::<Table, _>(&stack, ())?
-    } else {
-        Table::new(&runtime.stack(), args.len(), 1)?
     };
     let loader = super::environment_loader(runtime, Some(&arg))?;
     let stack = runtime.stack();
@@ -148,7 +148,7 @@ fn run_script(
         }
         Ok(())
     })?;
-    *jess.script_loader.borrow_mut() = Some(loader);
+    jess.script_started.set(true);
     let _scope = script_call(runtime);
     unpack
         .invoke_multi(&stack, (&function, &arg))

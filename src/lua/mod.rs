@@ -197,7 +197,7 @@ pub fn runtime_with_profile(options: Options, capabilities: &[String], profiling
     runtime.set_global("jess", &jess.module)?;
     require::seed_require(&runtime, &jess)?;
     let require = runtime.bind_function("jess.require", move |call: &Call<'_>, name: Text| {
-        require::require(call, &jess, &name.0)
+        require::require(call, &jess, &name.0, None)
     })?;
     runtime.set_global("require", &require)?;
     runtime.set_global("print", &print_function(&runtime)?)?;
@@ -237,11 +237,11 @@ pub(crate) struct Jess {
     /// once per runtime and again when the source changes. Luau resolves builtin imports against
     /// the loading environment's sealed globals up front.
     bytecode: RefCell<HashMap<String, Compiled>>,
-    /// The current entry's sealed globals for modules first required by it or its
-    /// callbacks. Only the loader uses this thread. Calls stay on their caller.
-    script_loader: RefCell<Option<l3i::thread::Thread>>,
-    /// `require`'s cache: the standard libraries and installed modules by name, and every module
-    /// loaded by its file.
+    /// The first successful entry load claims the argument table reserved at activation.
+    script_started: std::cell::Cell<bool>,
+    /// Idle thread for loading relative modules against their invocation's globals.
+    module_loader: l3i::thread::Thread,
+    /// Runtime-wide cache for installed modules, package exports and host loads.
     pub(crate) loaded: Table,
     /// Luau's own `require`, for the `@` module paths the plan registers.
     pub(crate) luau_require: RefCell<Option<Function>>,
@@ -495,27 +495,32 @@ pub(crate) fn stored(scope: &impl Scope, build: impl FnOnce(&Frame<'_>) -> l3i::
 fn environment_loader(runtime: &Runtime, arg: Option<&Table>) -> l3i::Result<l3i::thread::Thread> {
     let globals = Table::from_value(runtime.global("_G")?)?;
     let thread = runtime.new_thread()?;
-    let stack = runtime.stack();
-    let env = Table::from_value(stored(&stack, |frame| {
+    let env = Table::from_value(stored(&runtime.stack(), |frame| {
         globals.push_to(frame)?.clone_table(frame)?;
         Ok(())
     })?)?;
-    env.set(&stack, "_G", &env)?;
+    env.set(&runtime.stack(), "_G", &env)?;
     if let Some(arg) = arg {
-        env.set(&stack, "arg", arg)?;
+        env.set(&runtime.stack(), "arg", arg)?;
+        let require = require::script_require(runtime, &env)?;
+        env.set(&runtime.stack(), "require", &require)?;
     }
-    thread.with_stack(&stack, |loader| {
+    thread.with_stack(&runtime.stack(), |loader| {
         loader.with_frame(|frame| {
             env.push_to(frame)?;
-            // SAFETY: the idle, newly created thread has no loaded chunks. The
-            // top slot holds a table from this VM. Replacing this thread's
-            // globals pops that table and neither allocates nor runs Lua.
-            #[allow(ffi_unwind_calls)] // Replacing the globals of a fresh thread cannot raise.
-            unsafe {
-                l3i::ffi::lua_replace(Scope::state(frame), l3i::ffi::LUA_GLOBALSINDEX);
-            }
+            replace_loader_globals(frame);
             Ok(())
         })
     })?;
     Ok(thread)
+}
+
+/// Pop a table pushed by the host into the globals slot of an idle loader.
+fn replace_loader_globals(frame: &Frame<'_>) {
+    // SAFETY: both callers push a table from this VM on an idle thread.
+    // Replacing the thread globals neither allocates nor runs Lua.
+    #[allow(ffi_unwind_calls)]
+    unsafe {
+        l3i::ffi::lua_replace(Scope::state(frame), l3i::ffi::LUA_GLOBALSINDEX);
+    }
 }

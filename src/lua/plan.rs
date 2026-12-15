@@ -263,7 +263,8 @@ impl Jess {
         Ok(Self {
             module,
             compile_options: RefCell::new(None),
-            script_loader: RefCell::new(None),
+            module_loader: runtime.new_thread()?,
+            script_started: std::cell::Cell::new(false),
             bytecode: RefCell::new(HashMap::new()),
             loaded,
             luau_require: RefCell::new(None),
