@@ -133,7 +133,11 @@ pub fn require(call: &Call<'_>, jess: &Jess, name: &str) -> l3i::Result<StackRes
         let loaded = jess.loaded.push_to(frame)?;
         let cached = loaded.raw_get(frame, &module.key)?;
         let value = if cached.is_nil() {
-            let chunk = jess.load_as(frame, &module.key, &module.chunk, &module.source)?;
+            let chunk = if let Some(loader) = jess.script_loader.borrow().as_ref() {
+                loader.with_stack(frame, |scope| jess.load_as(scope, &module.key, &module.chunk, &module.source))?
+            } else {
+                jess.load_as(frame, &module.key, &module.chunk, &module.source)?
+            };
             let value = chunk
                 .invoke_with(frame, (name,), |_, value| Value::store(value))
                 .map_err(crate::lua::callback_error)?;

@@ -206,6 +206,12 @@ pub fn runtime_with_profile(options: Options, capabilities: &[String], profiling
     // and a full call, which is most of the time a numeric script spends. What jess replaces
     // (`print`, `require`) is replaced above, before any script loads.
     runtime.sandbox_globals()?;
+    // Package entrypoints can load exports before the first script runs. Those
+    // closures see the main globals, so reserve the first invocation's table
+    // before activation seals the bindings. No later invocation writes it.
+    let globals = Table::from_value(runtime.global("_G")?)?;
+    let arg = Table::new(&runtime.stack(), 0, 1)?;
+    l3i::readonly::set_read_only_field(&runtime, &globals, "arg", &arg)?;
     if profiling {
         runtime.set_sampled_context(Some(1));
     }
@@ -228,9 +234,12 @@ pub(crate) struct Jess {
     /// The plan's compile options, for the chunks jess loads; set with the runtime.
     compile_options: RefCell<Option<l3i::source::CompileOptions>>,
     /// Each chunk's bytecode by its key, with a hash of the source it was compiled from, compiled
-    /// once per runtime and again when the source changes. Chunks load on the thread that runs
-    /// them (`LoadScope`), so Luau resolves their builtin imports against the safe globals up front.
+    /// once per runtime and again when the source changes. Luau resolves builtin imports against
+    /// the loading environment's sealed globals up front.
     bytecode: RefCell<HashMap<String, Compiled>>,
+    /// The current entry's sealed globals for modules first required by it or its
+    /// callbacks. Only the loader uses this thread. Calls stay on their caller.
+    script_loader: RefCell<Option<l3i::thread::Thread>>,
     /// `require`'s cache: the standard libraries and installed modules by name, and every module
     /// loaded by its file.
     pub(crate) loaded: Table,
@@ -258,11 +267,9 @@ pub(crate) struct Jess {
 }
 
 impl Jess {
-    /// Loads the chunk `source`, named `name` (an `@path` for a file or package path), as a function to
-    /// call on `scope`'s thread: compiled the first time a runtime sees the name, loaded on the
-    /// scope's own thread so Luau resolves its builtin imports against the safe globals, and
-    /// compiled to machine code under the plan's native-code policy, whether the scope is the
-    /// runtime's stack or a bound function's `Call`.
+    /// Loads a named chunk against the supplied scope's globals. The runtime caches
+    /// bytecode and applies the plan's native-code policy on load. The resulting
+    /// function can run on any Lua thread in the same VM.
     pub(crate) fn load(&self, scope: &impl Scope, name: &str, source: &[u8]) -> l3i::Result<Function> {
         self.load_as(scope, name, name, source)
     }
@@ -485,11 +492,7 @@ pub(crate) fn stored(scope: &impl Scope, build: impl FnOnce(&Frame<'_>) -> l3i::
 /// Load cached bytecode against a private copy of the globals. L3i 4's
 /// `load_with_env` accepts only source. Like L3i's sandbox loader, give a new
 /// Lua thread its own globals before `LoadScope` seals them on the first load.
-fn with_environment<T>(
-    runtime: &Runtime,
-    arg: Option<&Table>,
-    body: impl FnOnce(&l3i::stack::Stack<'_>) -> l3i::Result<T>,
-) -> l3i::Result<T> {
+fn environment_loader(runtime: &Runtime, arg: Option<&Table>) -> l3i::Result<l3i::thread::Thread> {
     let globals = Table::from_value(runtime.global("_G")?)?;
     let thread = runtime.new_thread()?;
     let stack = runtime.stack();
@@ -512,7 +515,7 @@ fn with_environment<T>(
                 l3i::ffi::lua_replace(Scope::state(frame), l3i::ffi::LUA_GLOBALSINDEX);
             }
             Ok(())
-        })?;
-        body(loader)
-    })
+        })
+    })?;
+    Ok(thread)
 }

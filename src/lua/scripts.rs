@@ -120,8 +120,25 @@ fn run_script(
     args: &[String],
 ) -> l3i::Result<Vec<Value>> {
     let jess = state(runtime)?;
-    let arg = Table::new(&runtime.stack(), args.len(), 1)?;
-    runtime.stack().with_frame(|frame| {
+    let arg = if jess.script_loader.borrow().is_none() {
+        // An entrypoint may already have taken ownership of the reserved table.
+        // Never let it supply arguments or a metatable to the entry script.
+        let stack = runtime.stack();
+        let first = jess.load(
+            &stack,
+            "=jess.arguments",
+            b"if table.isfrozen(arg) or getmetatable(arg) ~= nil or next(arg) ~= nil then return {} end return arg",
+        )?;
+        first.invoke::<Table, _>(&stack, ())?
+    } else {
+        Table::new(&runtime.stack(), args.len(), 1)?
+    };
+    let loader = super::environment_loader(runtime, Some(&arg))?;
+    let stack = runtime.stack();
+    let function = loader.with_stack(&stack, |scope| jess.load_as(scope, key, chunk, source))?;
+    let unpack = jess.load(&stack, "=jess", b"local chunk, args = ...\nreturn chunk(table.unpack(args))")?;
+    // A compile error must leave the first table available for a retry.
+    stack.with_frame(|frame| {
         let table = arg.push_to(frame)?;
         frame.push_string(name)?;
         table.raw_set_index(frame, 0)?;
@@ -131,14 +148,11 @@ fn run_script(
         }
         Ok(())
     })?;
-    super::with_environment(runtime, Some(&arg), |stack| {
-        let function = jess.load_as(stack, key, chunk, source)?;
-        let unpack = jess.load(stack, "=jess", b"local chunk, args = ...\nreturn chunk(table.unpack(args))")?;
-        let _scope = script_call(runtime);
-        unpack
-            .invoke_multi(stack, (&function, &arg))
-            .map_err(crate::lua::callback_error)
-    })
+    *jess.script_loader.borrow_mut() = Some(loader);
+    let _scope = script_call(runtime);
+    unpack
+        .invoke_multi(&stack, (&function, &arg))
+        .map_err(crate::lua::callback_error)
 }
 
 /// Runs a file or requires a module and checks its first returned userdata value.

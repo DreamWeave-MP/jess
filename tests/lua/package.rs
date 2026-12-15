@@ -1343,13 +1343,19 @@ fn a_command_target_runs_with_what_it_declares() {
                 "jess.toml",
                 "manifest_version = 1\n[package]\nid = \"org.example.tool\"\nversion = \"1.0.0\"\njess_api = \"1\"\n\
                  default_target = \"report\"\ninclude = [\"src\"]\n[dependencies]\n\"org.example.base\" = \"1\"\n\
+                 [modules]\n\"@tool/early\" = \"src/early.jsl\"\n\"@tool/init\" = \"src/init.jsl\"\n\
+                 [[layer]]\nid = \"example.tool\"\nexports = [\"@tool/early\"]\n\
+                 [[layer.entrypoint]]\nmodule = \"@tool/init\"\n\
                  [targets.report]\nkind = \"command\"\nentry = \"src/report.jsl\"\ncapabilities = [\"filesystem.read\"]\n\
                  [targets.quiet]\nkind = \"command\"\nentry = \"src/quiet.jsl\"\n\
                  [targets.editor]\nkind = \"application\"\nentry = \"src/quiet.jsl\"\n",
             ),
+            ("src/early.jsl", "return { first = function() return _G.arg[1] end }"),
+            ("src/init.jsl", "require('@tool/early')\nreturn {}"),
             (
                 "src/report.jsl",
                 "local fs = require '@dream/fs'\nlocal first, second = ...\n\
+                 assert(require('@tool/early').first() == first)\n\
                  assert(first == arg[1] and second == arg[2] and #arg == 2)\n\
                  assert(require('./shared') == 'shared', 'an entry is its package\\'s module')\n\
                  assert(fs.readFileString(first), 'the target was granted what it declares')\n\

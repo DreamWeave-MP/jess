@@ -677,8 +677,9 @@ fn install(cx: &mut InstallContext<'_>, built_in: &BuiltIn, dependencies: impl l
 /// What a built-in module's factory returns when it is handed `dependencies`.
 fn exports(runtime: &Runtime, built_in: &BuiltIn, dependencies: impl l3i::call::PushArgs) -> l3i::Result<Table> {
     let bytecode = bytecode(runtime, built_in)?;
-    let chunk = super::with_environment(runtime, None, |loader| loader.load_bytecode(built_in.path, &bytecode))?;
+    let loader = super::environment_loader(runtime, None)?;
     let stack = runtime.stack();
+    let chunk = loader.with_stack(&stack, |scope| scope.load_bytecode(built_in.path, &bytecode))?;
     let factory: Function = chunk.invoke(&stack, ())?;
     factory.invoke(&stack, dependencies)
 }

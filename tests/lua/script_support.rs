@@ -71,7 +71,7 @@ fn each_script_gets_its_own_argument_table() {
         &first,
         r"
         assert(arg == _G.arg and arg[1] == ...)
-        assert(table.isfrozen(_G))
+        assert(table.isfrozen(_G) and coroutine.running() == nil)
         setmetatable(arg, { __index = { marker = true } })
         table.freeze(arg)
         return function() return arg[0], arg[1], arg.marker end
@@ -91,10 +91,45 @@ fn each_script_gets_its_own_argument_table() {
     std::fs::write(root.path().join("reader.jsl"), "return arg[1]").unwrap();
     let runtime = lua();
     let values = jess::lua::scripts::run_file(&runtime, &first, &["first".to_owned()]).unwrap();
-    let retained = jess::lua::l3i::value::Function::from_value(values[0].clone()).unwrap();
+    let retained = l3i::value::Function::from_value(values[0].clone()).unwrap();
     jess::lua::scripts::run_file(&runtime, &second, &["second".to_owned()]).unwrap();
     let (name, value, marker): (String, String, bool) = retained.invoke(&runtime.stack(), ()).unwrap();
     assert_eq!(std::path::Path::new(&name), first);
     assert_eq!(value, "first");
     assert!(marker);
+}
+
+#[test]
+fn a_suite_can_first_require_a_module_from_a_callback() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("suite.jsl");
+    std::fs::write(root.path().join("reader.jsl"), "return arg[0]").unwrap();
+    std::fs::write(
+        &script,
+        r"
+        local suite = require('@jess/test').new()
+        suite.it('inherits the entry environment', function()
+          assert(coroutine.running() == nil)
+          assert(require('./reader') == arg[0])
+        end)
+        return suite
+    ",
+    )
+    .unwrap();
+    let run = jess::lua::testing::run_in(&lua(), &[script]).unwrap();
+    assert_eq!((run.passed, run.failed), (1, 0), "{run:?}");
+}
+
+#[test]
+fn a_failed_load_does_not_publish_arguments_to_preloaded_modules() {
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("entry.jsl");
+    let runtime = lua();
+    let reader = runtime.load_function("return function() return _G.arg[1] end").unwrap();
+    std::fs::write(&script, "local =").unwrap();
+    assert!(jess::lua::scripts::run_file(&runtime, &script, &["failed".to_owned()]).is_err());
+    assert!(reader.invoke::<Option<String>, _>(&runtime.stack(), ()).unwrap().is_none());
+    std::fs::write(&script, "assert(arg[1] == ...)").unwrap();
+    jess::lua::scripts::run_file(&runtime, &script, &["retry".to_owned()]).unwrap();
+    assert_eq!(reader.invoke::<String, _>(&runtime.stack(), ()).unwrap(), "retry");
 }

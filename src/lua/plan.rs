@@ -263,6 +263,7 @@ impl Jess {
         Ok(Self {
             module,
             compile_options: RefCell::new(None),
+            script_loader: RefCell::new(None),
             bytecode: RefCell::new(HashMap::new()),
             loaded,
             luau_require: RefCell::new(None),

@@ -54,11 +54,9 @@ The entries below are the decisions behind what the fixtures and the neighbourin
 
 L3i seals every environment. The benchmark times the builtin loop across builds. The CLI test checks its sum independently of timing.
 
-### 9. Scripts load on the thread that runs them
+### 9. Script arguments belong to one invocation
 
-- **What:** jess compiles each chunk once per runtime, by chunk name, and loads the bytecode on the running thread through `LoadScope::load_bytecode`, so Luau pre-resolves builtin imports against the globals the script will see, and a module reached through `require` is compiled under the same native-code policy as the script that required it.
-- **Class:** implementation detail.
-- **Decision:** none visible to scripts.
+Jess caches compiled bytecode per runtime. A fresh Lua loader thread supplies sealed globals for each entry and its imports, including imports first requested by callbacks. The entry runs on the main Lua thread. Each call gets a fresh `arg`, so a previous script can keep or freeze its table without affecting the next call. The module cache remains shared within the runtime.
 
 ### 10. Native code is generated only for the chunks that ask for it
 
