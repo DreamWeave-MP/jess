@@ -39,6 +39,8 @@ The script's arguments arrive two ways:
 - as `...`, the script's varargs: `local name, flag = ...`
 - in the global `arg` table: `arg[1]`, `arg[2]`, ..., with the script's own path in `arg[0]`
 
+Each run has its own `arg` table. Loose files loaded by relative `require` share that table and are cached for that run, even when a callback loads them later. Package exports stay shared across the VM. Pass arguments to an export explicitly when they vary between runs.
+
 ```luau
 --!strict
 -- args.jsl

@@ -82,8 +82,9 @@ pub struct TestRun {
 /// Runs the test modules at `paths`, each a Luau file returning a suite made with
 /// `@jess/test`, and reports every case.
 ///
-/// With `isolated`, each module runs in a fresh VM; otherwise they share one, and with it the
-/// module cache. Either way a module's error is reported, and the next module still runs.
+/// Isolated suites each get a fresh VM. Suites in one VM share package exports and compiled
+/// bytecode. Each suite caches its own loose imports. An error in one suite is reported and
+/// the next suite still runs.
 ///
 /// # Errors
 ///
