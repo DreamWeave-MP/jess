@@ -91,10 +91,14 @@ naga = { version = "30.0.1", features = ["wgsl-in"] }
 serde-saphyr = "^2.0"
 toml = { version = "^1.1", features = ["preserve_order"] }
 
+[lib]
+test = false
+
 [[bin]]
 name = "jess"
 path = "src/main.rs"
 doc = false
+test = false
 
 [[test]]
 name = "integration"
@@ -202,12 +206,14 @@ separated_literal_suffix = "warn"
 # as_conversions = "warn"
 
 # Full debug info made target/ balloon past 40 GB. Line tables keep backtraces readable; dependencies
-# get none.
+# get none. L3i 4 already optimizes Luau's C++ in debug builds. Optimizing the Rust dependencies
+# too costs a longer cold build but pays back over the full suite. Jess itself stays at 0.
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 # Whole-program optimization: about 7% faster and 8% less CPU on the representative CLI workload, for a slower build.
 [profile.release]

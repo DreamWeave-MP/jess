@@ -9,7 +9,7 @@ use jess::lua::image::Image;
 use jess::lua::install::{self, InstallRequest, Prepared, Source};
 use serde::Serialize;
 
-use crate::output::{self, Format};
+use super::output::{self, Format};
 
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)] // Command-line switches, each independent of the others.
@@ -179,7 +179,7 @@ fn on_path(bin: &Path) -> bool {
 pub fn run(args: &InstallArgs, format: Format) -> Result<u8, String> {
     let root = root(args.root.as_deref())?;
     if args.list {
-        let lua = crate::run::lua_default()?;
+        let lua = super::run::lua_default()?;
         let listed = install::list(&lua, &root).map_err(|error| error.to_string())?;
         output::print(&listed, format)?;
         return Ok(0);
@@ -188,9 +188,9 @@ pub fn run(args: &InstallArgs, format: Format) -> Result<u8, String> {
     // Installing is the host acting, in a runtime that runs no package code; reaching publishers is
     // its own grant and never a package's, and only a package id needs one.
     let lua = if matches!(source, Source::Package { .. }) && !args.offline {
-        crate::run::lua(&["network.dns.resolve".to_owned(), "network.tcp.connect".to_owned()])?
+        super::run::lua(&["network.dns.resolve".to_owned(), "network.tcp.connect".to_owned()])?
     } else {
-        crate::run::lua_default()?
+        super::run::lua_default()?
     };
     let request = InstallRequest {
         root: root.clone(),
@@ -199,7 +199,7 @@ pub fn run(args: &InstallArgs, format: Format) -> Result<u8, String> {
         resolve: args.resolve,
         offline: args.offline,
         indexes: if args.index.is_empty() {
-            vec![crate::workspace::DEFAULT_INDEX.to_owned()]
+            vec![super::workspace::DEFAULT_INDEX.to_owned()]
         } else {
             args.index.clone()
         },
@@ -249,7 +249,7 @@ pub fn run(args: &InstallArgs, format: Format) -> Result<u8, String> {
 
 pub fn uninstall(args: &UninstallArgs, format: Format) -> Result<u8, String> {
     let root = root(args.root.as_deref())?;
-    let lua = crate::run::lua_default()?;
+    let lua = super::run::lua_default()?;
     let removed = install::uninstall(&lua, &root, &args.names).map_err(|error| error.to_string())?;
     output::print(&removed, format)?;
     for install in &removed {

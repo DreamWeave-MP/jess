@@ -1,0 +1,27 @@
+--!strict
+-- The Rust harness runs independent cases in separate processes. A direct jess test runs
+-- every case with exactly the same inputs, including on devices that support fewer cases.
+local process = require '@dream/process'
+
+type Register = (name: string, body: () -> ()) -> ()
+
+return function(register: Register): Register
+  local part, parts = 0, 1
+  if jess.granted 'process.environment' then
+    part = assert(tonumber(process.env 'JESS_TENSOR_PART' or '0'))
+    parts = assert(tonumber(process.env 'JESS_TENSOR_PARTS' or '1'))
+    assert(part >= 0 and part < parts and part % 1 == 0 and parts % 1 == 0)
+  end
+
+  local index = 0
+  return function(name: string, body: () -> ())
+    local position = index
+    index += 1
+    if position % parts ~= part then return end
+
+    register(name, function()
+      math.randomseed(20261202 + position)
+      body()
+    end)
+  end
+end

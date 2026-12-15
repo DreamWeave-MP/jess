@@ -98,19 +98,28 @@ function oracle.multiply(
   columns: number,
   input: { number }
 ): ({ number }, { number })
-  local output: { number }, sizes: { number } = {}, {}
-  for position = 0, #input // columns - 1 do
-    for row = 0, rows - 1 do
+  local positions = #input // columns
+  if positions == 0 then return {}, {} end
+
+  -- Every vector uses the same weights. Decode one row and keep the original summation
+  -- order for both the product and its rounding bound.
+  local output, sizes = table.create(positions * rows, 0), table.create(positions * rows, 0)
+  local weights, magnitudes = table.create(columns, 0), table.create(columns, 0)
+  for row = 0, rows - 1 do
+    for column = 1, columns do
+      weights[column], magnitudes[column] = oracle.element(format, bytes, offset, row * columns + column - 1)
+    end
+
+    for position = 0, positions - 1 do
       local sum, size = 0, 0
-      for column = 0, columns - 1 do
-        local weight, made = oracle.element(format, bytes, offset, row * columns + column)
-        local value = input[position * columns + column + 1]
-        sum += weight * value
-        size += made * math.abs(value)
+      for column = 1, columns do
+        local value = input[position * columns + column]
+        sum += weights[column] * value
+        size += magnitudes[column] * math.abs(value)
       end
 
-      table.insert(output, sum)
-      table.insert(sizes, size)
+      local index = position * rows + row + 1
+      output[index], sizes[index] = sum, size
     end
   end
 

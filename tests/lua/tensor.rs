@@ -12,14 +12,16 @@ use std::time::{Duration, Instant};
 const LONGEST: Duration = Duration::from_mins(20);
 
 /// Runs a suite of the package's that needs a GPU.
-fn suite(test: &str, name: &str) {
-    if crate::gpu::gpu(test).is_none() {
+fn suite(test: &str, name: &str, part: usize, parts: usize) {
+    if crate::integration::gpu::gpu(test).is_none() {
         return;
     }
     let said = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}.txt"));
     let out = File::create(&said).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_jess"))
-        .arg("test")
+        .args(["test", "--capability", "process.environment"])
+        .env("JESS_TENSOR_PART", part.to_string())
+        .env("JESS_TENSOR_PARTS", parts.to_string())
         .arg(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("jpk/builtin/tests/tensor")
@@ -65,17 +67,32 @@ fn suite(test: &str, name: &str) {
     );
 }
 
-#[test]
-fn every_kernel_matches_its_reference() {
-    suite("every_kernel_matches_its_reference", "gpu.jsl");
+// Derive the partition count from the registered tests so changing the count loses no cases.
+macro_rules! partitions {
+    ($file:literal, $($name:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                run_part(stringify!($name));
+            }
+        )+
+        fn run_part(name: &str) {
+            let parts = [$(stringify!($name)),+];
+            let index = parts.iter().position(|&part| part == name).unwrap();
+            super::suite(&format!("{}-{name}", $file), $file, index, parts.len());
+        }
+    };
+}
+
+mod every_kernel_matches_its_reference {
+    partitions!("gpu.jsl", first, second, third);
 }
 
 #[test]
 fn a_graph_matches_its_reference_at_every_position() {
-    suite("a_graph_matches_its_reference_at_every_position", "graph.jsl");
+    suite("a_graph_matches_its_reference_at_every_position", "graph.jsl", 0, 1);
 }
 
-#[test]
-fn a_devices_own_matrices_match_the_reference() {
-    suite("a_devices_own_matrices_match_the_reference", "matrices.jsl");
+mod a_devices_own_matrices_match_the_reference {
+    partitions!("matrices.jsl", first, second, third, fourth);
 }

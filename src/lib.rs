@@ -2,6 +2,10 @@
 //!
 //! Native mechanism lives here as modules; application and format policy belongs in Luau packages.
 
+#[cfg(test)]
+#[path = "../tests/allocations.rs"]
+pub mod allocations;
+
 pub mod audio;
 #[cfg(feature = "gpu")]
 pub mod gpu;

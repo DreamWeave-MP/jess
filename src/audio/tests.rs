@@ -1,60 +1,13 @@
 //! The engine against renders worked out by hand.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::sync::Arc;
 
+use crate::allocations::allocations;
 use crate::audio::processor::{Gain, Io, ParamInfo, Processor, Tail};
 use crate::audio::{
     AudioConfig, AudioError, BusSpec, Culled, Curve, Distance, Emitter, Glide, Listener, LoopRegion, Meter, NodeKey,
     OfflineContext, Pcm, PlaySpec, QUANTUM, Stream, Tap, VoiceParam, VoiceSend, VoiceState,
 };
-
-/// Counts allocations and frees on a thread while it is armed, so a test can prove the render
-/// path makes none. Every other allocation passes straight through to the system allocator.
-struct Counting;
-
-thread_local! {
-    static ARMED: Cell<bool> = const { Cell::new(false) };
-    static COUNTED: Cell<usize> = const { Cell::new(0) };
-}
-
-fn note() {
-    // `try_with` because the allocator also runs while thread-locals are being torn down.
-    let _ = ARMED.try_with(|armed| {
-        if armed.get() {
-            COUNTED.with(|counted| counted.set(counted.get() + 1));
-        }
-    });
-}
-
-// SAFETY: every call forwards to `System` with the caller's arguments; counting touches only
-// const-initialized thread-locals, which never allocate.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note();
-        // SAFETY: the caller's contract, passed on.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        note();
-        // SAFETY: the caller's contract, passed on.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-/// How many allocations and frees `work` made on this thread.
-fn allocations(work: impl FnOnce()) -> usize {
-    COUNTED.with(|counted| counted.set(0));
-    ARMED.with(|armed| armed.set(true));
-    work();
-    ARMED.with(|armed| armed.set(false));
-    COUNTED.with(Cell::get)
-}
 
 fn mono(config: AudioConfig) -> OfflineContext {
     OfflineContext::new(&AudioConfig { channels: 1, ..config }).unwrap()

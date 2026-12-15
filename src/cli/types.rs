@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use serde::Serialize;
 
-use crate::output::{self, Format};
+use super::output::{self, Format};
 
 #[derive(Debug, Args)]
 pub struct LuauTypesArgs {
