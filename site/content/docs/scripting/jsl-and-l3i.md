@@ -34,6 +34,16 @@ The first chunk loaded into an environment seals its globals, the Luau libraries
 - [L3i's `@dream/*` modules](@/docs/api/l3i.md) provide primitives such as filesystem, bytes, networking, and process access. Jess gates operations that require authority.
 - The [`jess` global](@/docs/api/jess.md), its `@jess/*` runtime modules, and the built-in package provide Jess's domains, application services, codecs, tools, and other APIs. Package exports add application-specific behavior on top.
 
+Use [`@jess/script`](@/docs/api/script.md) to instantiate a script from a file or package. Use
+`@dream/sandbox` for source strings. Grant `script.compile` to call `sandbox.compile(name, source)`.
+A template runs with `sandbox.create(options):run(template, ...)`. Supply modules by value in
+`options.modules` or factories in `options.factories`. Each factory receives `options.data` once
+per instance. The instance can require its base libraries and supplied modules. It shares the
+caller's VM and heap. Neither API makes injected code or handles safe to give to untrusted code.
+
+Both APIs use one pool per VM with up to 512 live templates and 64 MiB of native storage for
+retained source and bytecode outside the Luau heap. Each source can be up to 4 MiB.
+
 Use `require '@dream/compute'` for CPU array math. A slot describes the shape of an input. Combine slots and constants into an expression, compile it once, then run it on different buffers or immutable tensors. Workers get their own programs and budgets. Each runtime allows 64 MiB shared by native tensors, prepared weights, temporaries and scratch space, 4,096 expression nodes and 512 programs. Each call runs on the calling thread.
 
 Use `require '@dream/crypto'` for authenticated encryption, signatures, key agreement, HKDF and Argon2id passwords. Keys are handles. A runtime may hold 4,096 live keys. One password operation may use up to 256 MiB, or the runtime's [heap ceiling](@/docs/cli/run.md#a-heap-ceiling) if smaller.
