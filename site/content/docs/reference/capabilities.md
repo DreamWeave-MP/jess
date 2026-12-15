@@ -8,7 +8,7 @@ extra:
 
 Files, the environment, child processes, the network, input devices, the GPU, sound, and workers are named capabilities, checked at the native seam by the function that would do the thing. The invocation determines the initial grant: scripts and targets have different rules, described below. A function that needs a capability its caller doesn't hold raises, names itself, and names the capability.
 
-There are seventeen names. Jess knows all of them up front, so a misspelled grant is an error rather than a grant of nothing.
+Jess checks every capability name up front and rejects misspelled grants.
 
 ## The names
 
