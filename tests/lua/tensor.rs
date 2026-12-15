@@ -13,7 +13,7 @@ const LONGEST: Duration = Duration::from_mins(20);
 
 /// Runs a suite of the package's that needs a GPU.
 fn suite(test: &str, name: &str, part: usize, parts: usize) {
-    if crate::gpu::gpu(test).is_none() {
+    if crate::integration::gpu::gpu(test).is_none() {
         return;
     }
     let said = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}.txt"));

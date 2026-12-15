@@ -91,6 +91,9 @@ naga = { version = "30.0.1", features = ["wgsl-in"] }
 serde-saphyr = "^2.0"
 toml = { version = "^1.1", features = ["preserve_order"] }
 
+[lib]
+test = false
+
 [[bin]]
 name = "jess"
 path = "src/main.rs"

@@ -975,10 +975,11 @@ mod tests {
     /// The environment is read once a process, so this is run again in one of its own.
     #[test]
     fn a_device_the_environment_puts_on_opengl_keeps_the_gate() {
-        const NAME: &str = "gpu::tests::a_device_the_environment_puts_on_opengl_keeps_the_gate";
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::a_device_the_environment_puts_on_opengl_keeps_the_gate");
         if std::env::var("WGPU_BACKEND").as_deref() != Ok("gl") {
             let run = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
+                .args(["--exact", &name, "--nocapture"])
                 .env("WGPU_BACKEND", "gl")
                 .output()
                 .unwrap();

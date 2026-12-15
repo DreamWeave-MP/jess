@@ -40,8 +40,9 @@ fn harness(name: &str) -> support::Harness {
 /// Runs the test named `case` again in a child, with `input` on its stdin. The pipe stays open
 /// until the child ends when `input` says nothing, as an idle terminal would.
 fn in_child(case: &str, input: Option<&[u8]>) {
+    let (_, module) = module_path!().split_once("::").unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("runtime::stdin::{case}"), "--nocapture"])
+        .args(["--exact", &format!("{module}::{case}"), "--nocapture"])
         .env(CHILD, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
