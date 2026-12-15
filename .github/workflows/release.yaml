@@ -27,8 +27,6 @@ jobs:
     with:
       binary_names: '["jess"]'
       binary_package: jess
-      # One trial on this draft to compare the L3i 4 test build and run costs.
-      lto_tests: ${{ github.event_name == 'pull_request' && github.head_ref == 'perf/build-cost' && 'default-branch' || 'always' }}
       # Only native Linux and Windows PR binaries. Tests and published artifacts keep LTO.
       pull_request_lto: thin
       trim_target_caches: true
