@@ -89,14 +89,10 @@ fn default_sink(record: &LogRecord) {
 /// A member of a built-in module: its name, Luau type, and one-line doc.
 type Member = (&'static str, &'static str, &'static str);
 
-/// A standard library module's source file: its path from the repository root, and its embedded
-/// copy, as [`crate::lua::embedded::source`] takes them.
+/// A standard library module's file name and its embedded copy.
 macro_rules! stdlib {
     ($file:literal) => {
-        (
-            concat!("src/lua/stdlib/", $file),
-            include_str!(concat!("stdlib/", $file)),
-        )
+        ($file, include_str!(concat!("stdlib/", $file)))
     };
 }
 
@@ -712,7 +708,7 @@ fn bytecode(runtime: &Runtime, built_in: &BuiltIn) -> l3i::Result<Rc<Vec<u8>>> {
             return Ok(bytecode.clone());
         }
         let (file, embedded) = built_in.source;
-        let source = crate::lua::embedded::source(file, embedded);
+        let source = crate::lua::embedded::source("src/lua/stdlib", file, embedded);
         let bytecode = Rc::new(l3i::source::compile(source, &runtime.compile_options())?);
         cache.insert(built_in.path, bytecode.clone());
         Ok(bytecode)

@@ -904,7 +904,7 @@ pub(crate) fn bootstrap<T: serde::de::DeserializeOwned + Serialize>(
     let workspaces = crate::lua::stdlib::host_workspaces(runtime)?;
     let images = crate::lua::stdlib::host_images(runtime)?;
     let stack = runtime.stack();
-    let bootstrap = crate::lua::embedded::source("src/lua/stdlib/bootstrap.jsl", BOOTSTRAP);
+    let bootstrap = crate::lua::embedded::source("src/lua/stdlib", "bootstrap.jsl", BOOTSTRAP);
     let chunk = jess.load(&stack, BOOTSTRAP_CHUNK, bootstrap.as_bytes())?;
     let entries: Table = chunk.invoke(&stack, (&packages, &workspaces, &images))?;
     let function: Function = entries.get(&stack, entry)?;

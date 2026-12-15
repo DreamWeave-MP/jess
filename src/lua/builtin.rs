@@ -188,14 +188,14 @@ pub fn file(path: &str) -> Option<&'static str> {
     FILES
         .iter()
         .find(|(name, _)| *name == path)
-        .map(|(name, source)| crate::lua::embedded::source(&format!("jpk/builtin/{name}"), source))
+        .map(|(name, source)| crate::lua::embedded::source("jpk/builtin", name, source))
 }
 
 /// [`FILES`], each as [`file()`] reads it.
 pub fn files() -> impl Iterator<Item = (&'static str, &'static str)> {
     FILES
         .iter()
-        .map(|(name, source)| (*name, crate::lua::embedded::source(&format!("jpk/builtin/{name}"), source)))
+        .map(|(name, source)| (*name, crate::lua::embedded::source("jpk/builtin", name, source)))
 }
 
 /// The module at `path` as the bootstrap loads it, under [`BOOTSTRAP_PREFIX`].
