@@ -1398,9 +1398,9 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "l3i"
-version = "4.0.0"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89a3e259b8ed6e9db532ebf4f80fcac3b63bdacaa127f394ba98bcad5e5b4e03"
+checksum = "397b2d690ce9f6c752bf468d3782e462ff5322bbe9e8b87f1843c61363e3bfc2"
 dependencies = [
  "adler2",
  "argon2",
