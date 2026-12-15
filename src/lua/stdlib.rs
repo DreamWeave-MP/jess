@@ -46,17 +46,6 @@ pub struct LogRecord {
     pub source: Option<String>,
 }
 
-/// The script host's private factory shares the stdlib bytecode cache.
-pub(super) fn script(runtime: &Runtime, dependencies: impl l3i::call::PushArgs) -> l3i::Result<Table> {
-    const SCRIPT: BuiltIn = BuiltIn {
-        path: "@jess/script",
-        doc: "Reusable script instances.",
-        source: include_str!("stdlib/script.jsl"),
-        members: &[],
-    };
-    exports(runtime, &SCRIPT, dependencies)
-}
-
 type Sink = Rc<dyn Fn(&LogRecord)>;
 
 /// The runtime's sink, replaced by [`set_log_sink`].
@@ -109,6 +98,17 @@ macro_rules! stdlib {
             include_str!(concat!("stdlib/", $file)),
         )
     };
+}
+
+/// The script host's private factory shares the stdlib bytecode cache.
+pub(super) fn script(runtime: &Runtime, dependencies: impl l3i::call::PushArgs) -> l3i::Result<Table> {
+    const SCRIPT: BuiltIn = BuiltIn {
+        path: "@jess/script",
+        doc: "Reusable script instances.",
+        source: stdlib!("script.jsl"),
+        members: &[],
+    };
+    exports(runtime, &SCRIPT, dependencies)
 }
 
 /// A built-in module: its path, source file, and the members it exports.
