@@ -50,6 +50,7 @@ impl RunOptions {
     pub fn launch(&self) -> LaunchOptions {
         LaunchOptions {
             pace: self.pace,
+            reload: true,
             ..LaunchOptions::default()
         }
     }

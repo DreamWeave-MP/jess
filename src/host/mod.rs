@@ -301,6 +301,15 @@ impl Host {
     ///
     /// As [`ScriptDomain::restart`].
     pub fn restart(&mut self, load: impl FnOnce(&Runtime) -> l3i::Result<()>) -> Result<Generation, RuntimeError> {
+        self.restart_with(load, |_| Ok(()))
+    }
+
+    /// [`Host::restart`], with `restore` run between the new code's `load` handlers and its start.
+    pub(crate) fn restart_with(
+        &self,
+        load: impl FnOnce(&Runtime) -> l3i::Result<()>,
+        restore: impl FnOnce(&ScriptDomain) -> Result<(), RuntimeError>,
+    ) -> Result<Generation, RuntimeError> {
         if let Some(driver) = &self.input {
             driver.reset();
         }
@@ -308,13 +317,16 @@ impl Host {
         // still ask, and never by a restart the domain refuses.
         let exit = Arc::clone(&self.exit);
         let collector = Arc::clone(&self.collector);
-        self.domain.restart(move |runtime| {
-            exit.clear();
-            // A new runtime, whose heap the old pacing knew nothing of, and code that sets its own
-            // budget if it wants one.
-            collector.reset();
-            load(runtime)
-        })
+        self.domain.restart_with(
+            move |runtime| {
+                exit.clear();
+                // A new runtime, whose heap the old pacing knew nothing of, and code that sets its
+                // own budget if it wants one.
+                collector.reset();
+                load(runtime)
+            },
+            restore,
+        )
     }
 
     /// The collector the domain carries: the budget [`Host::collect`] spends, which the domain's

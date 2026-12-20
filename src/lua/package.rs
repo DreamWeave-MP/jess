@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 
 use l3i::Runtime;
@@ -65,6 +65,30 @@ pub(crate) struct ProviderRead {
     path: String,
     reply: SyncSender<Result<Option<Vec<u8>>, String>>,
 }
+
+impl ProviderRead {
+    /// Asks the thread behind `provider` for one payload file, and waits for it.
+    pub(crate) fn ask(provider: &Sender<ProviderRead>, package: usize, path: &str) -> l3i::Result<Option<Vec<u8>>> {
+        let (reply, response) = sync_channel(1);
+        provider
+            .send(ProviderRead {
+                package,
+                path: path.to_owned(),
+                reply,
+            })
+            .map_err(|_| error("worker package provider stopped"))?;
+        response
+            .recv()
+            .map_err(|_| error("worker package provider stopped"))?
+            .map_err(error)
+    }
+}
+
+/// Every module's source by its path, for each package of a mount in the mount's order.
+pub(crate) type Sources = Vec<HashMap<String, Vec<u8>>>;
+
+/// Reads one payload file of a mount: the package's place in it, and the path.
+pub(crate) type ReadPayload = Rc<dyn Fn(usize, &str) -> l3i::Result<Option<Vec<u8>>>>;
 
 struct MountedPackage {
     id: String,
@@ -121,15 +145,35 @@ impl Mounted {
             .find_map(|(index, package)| chunk.strip_prefix(package.prefix.as_str()).map(|path| (index, path)))
     }
 
-    /// Reads `path` from package `index`, as its provider has it.
-    pub(crate) fn load(&self, scope: &impl Scope, index: usize, path: &str) -> l3i::Result<Option<PackageModule>> {
-        let package = &self.packages[index];
-        let source = package.read.invoke_with(scope, (path,), |_, value| {
+    /// The bytes of `path` in package `index`, as its provider has them.
+    pub(crate) fn read(&self, scope: &impl Scope, index: usize, path: &str) -> l3i::Result<Option<Vec<u8>>> {
+        let package = self
+            .packages
+            .get(index)
+            .ok_or_else(|| error("invalid package provider index"))?;
+        package.read.invoke_with(scope, (path,), |_, value| {
             if value.is_nil() {
                 return Ok(None);
             }
             Ok(Some(value.read::<l3i::convert::BufferView<'_>>()?.to_vec()))
-        })?;
+        })
+    }
+
+    /// The paths of each package's modules, in the mount's order.
+    pub(crate) fn modules(&self) -> impl Iterator<Item = impl Iterator<Item = &str>> {
+        self.packages.iter().map(|package| {
+            package
+                .files
+                .iter()
+                .map(String::as_str)
+                .filter(|path| Path::new(path).extension().is_some_and(|extension| extension == "jsl"))
+        })
+    }
+
+    /// Reads the module `path` of package `index`.
+    pub(crate) fn load(&self, scope: &impl Scope, index: usize, path: &str) -> l3i::Result<Option<PackageModule>> {
+        let source = self.read(scope, index, path)?;
+        let package = &self.packages[index];
         Ok(source.map(|source| PackageModule {
             chunk: format!("{}{path}", package.prefix),
             key: format!("\0package\0{}\0{}\0{path}", package.id, package.digest),
@@ -214,37 +258,18 @@ impl Mounted {
 }
 
 impl SharedMount {
-    /// Installs the accepted namespace with a reader that asks the provider lane for bytes.
-    pub(crate) fn install(
-        &self,
-        runtime: &Runtime,
-        provider: &Arc<dyn Fn() -> l3i::Result<Sender<ProviderRead>> + Send + Sync>,
-    ) -> l3i::Result<()> {
+    /// Installs the accepted namespace in `runtime`, whose modules and files `read` gives.
+    pub(crate) fn install(&self, runtime: &Runtime, read: &ReadPayload) -> l3i::Result<()> {
         let state = crate::lua::state(runtime)?;
         if state.packages.borrow().is_some() {
-            return Err(error("worker runtime already has packages activated"));
+            return Err(error("this runtime already has packages activated; one plan per runtime"));
         }
         let mut packages = Vec::with_capacity(self.packages.len());
         for (index, package) in self.packages.iter().enumerate() {
-            let provider = Arc::clone(provider);
-            let read = runtime.bind_function(
-                "jess.package.workerRead",
-                move |path: Text| -> l3i::Result<Option<NewBuffer>> {
-                    let (reply, response) = sync_channel(1);
-                    provider()?
-                        .send(ProviderRead {
-                            package: index,
-                            path: path.0,
-                            reply,
-                        })
-                        .map_err(|_| error("worker package provider stopped"))?;
-                    response
-                        .recv()
-                        .map_err(|_| error("worker package provider stopped"))?
-                        .map(|bytes| bytes.map(NewBuffer))
-                        .map_err(error)
-                },
-            )?;
+            let read = Rc::clone(read);
+            let read = runtime.bind_function("jess.package.read", move |path: Text| -> l3i::Result<Option<NewBuffer>> {
+                Ok(read(index, &path.0)?.map(NewBuffer))
+            })?;
             packages.push(MountedPackage {
                 id: package.id.clone(),
                 version: package.version.clone(),
@@ -271,18 +296,7 @@ pub(crate) fn serve_provider(runtime: &Runtime, requests: &Receiver<ProviderRead
         let result = (|| {
             let mounted = state.packages.borrow();
             let mounted = mounted.as_ref().ok_or_else(|| error("package provider has no mount"))?;
-            let package = mounted
-                .packages
-                .get(request.package)
-                .ok_or_else(|| error("invalid package provider index"))?;
-            package
-                .read
-                .invoke_with(&runtime.stack(), (request.path.as_str(),), |_, value| {
-                    if value.is_nil() {
-                        return Ok(None);
-                    }
-                    Ok(Some(value.read::<l3i::convert::BufferView<'_>>()?.to_vec()))
-                })
+            mounted.read(&runtime.stack(), request.package, &request.path)
         })()
         .map_err(|problem: l3i::Error| problem.to_string());
         drop(request.reply.send(result));
@@ -403,7 +417,7 @@ pub(crate) fn host_table(runtime: &Runtime, read: bool, write: bool) -> l3i::Res
     })?;
     // jess reads TOML with one codec, the built-in package's, loaded the first time a manifest, lock
     // or workspace file is read.
-    let decoder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let decoder = Rc::new(std::cell::RefCell::new(None));
     let decode_toml = runtime.bind_function("jess.package.decodeToml", move |call: &Call<'_>, text: Text| {
         let decode = crate::lua::builtin::decoder(call, &decoder)?;
         let document = decode
@@ -1739,6 +1753,10 @@ pub struct LaunchOptions {
     /// display for a target that may open windows (`gpu.window`), and every fixed step for one
     /// that may not.
     pub pace: Option<crate::lua::application::Pace>,
+    /// Whether the application's code may ask to be reloaded (`debug.reloadLua`), as the command
+    /// line lets it. [`crate::lua::application::Application::run`] does the reloading; a driver of
+    /// its own asks [`crate::lua::application::Application::reload_requested`] between frames.
+    pub reload: bool,
 }
 
 /// [`launch`], with an application target's host set up as `launch` says. A command target
@@ -1756,8 +1774,7 @@ pub fn launch_with(options: &crate::lua::Options, request: &TargetRequest, launc
     let target = target(&inspection, request.target.as_deref())?;
     check_grant(&inspection, target, request.grant.as_deref())?;
     if target.kind == "application" {
-        return crate::lua::application::launch(options, request, &inspection, target, launch.input, launch.pace)
-            .map(Launched::Application);
+        return crate::lua::application::launch(options, request, &inspection, target, launch).map(Launched::Application);
     }
     run_command(options, request, &inspection, target).map(Launched::Command)
 }

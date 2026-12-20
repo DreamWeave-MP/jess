@@ -90,7 +90,7 @@ fn invalid_transitions_fail_loudly_and_are_diagnosed() {
 }
 
 #[test]
-fn code_that_fails_to_load_leaves_a_failed_domain_that_can_only_stop() {
+fn code_that_fails_to_load_leaves_a_failed_domain() {
     let harness = support::domain("broken", &[]);
     let domain = &harness.domain;
     let error = domain.load_source("=broken", "error('no good', 0)").unwrap_err();
@@ -391,4 +391,26 @@ fn a_script_cannot_intern_a_capability_name() {
     );
     assert_eq!(CapabilityId::lookup("made.up.never"), None);
     domain.stop().unwrap();
+}
+
+/// A domain whose new code failed can be restarted with code that loads, and is then as it was
+/// before the restart that failed: running, or only ready.
+#[test]
+fn a_failed_restart_can_be_followed_by_one_that_works() {
+    for running in [false, true] {
+        let harness = support::domain("again", &[]);
+        let domain = &harness.domain;
+        domain.load(|_| Ok(())).unwrap();
+        if running {
+            domain.start().unwrap();
+        }
+        for _ in 0..2 {
+            domain.restart(|runtime| runtime.exec("error('broken')")).unwrap_err();
+            assert_eq!(domain.state(), DomainState::Failed);
+        }
+        domain.restart(|_| Ok(())).unwrap();
+        let expected = if running { DomainState::Running } else { DomainState::Ready };
+        assert_eq!(domain.state(), expected);
+        domain.stop().unwrap();
+    }
 }

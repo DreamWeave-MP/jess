@@ -22,6 +22,10 @@
 //! whoever drives the application ([`Application::run`] for the command line), until the code
 //! asks to stop (`application.exit`) or the driver stops it; [`Application::stop`] runs the
 //! `shutdown` handlers and tears everything down.
+//!
+//! The code it runs is read once, whole, before any of it runs, and kept: a worker started later,
+//! or the same code started again after a reload that failed, runs what was read and not what the
+//! disk holds by then. [`Application::reload`] replaces it.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -38,11 +42,13 @@ use l3i::stack::{Frame, TableView, ValueView};
 use l3i::value::{Function, Table, Value};
 
 use crate::host::{ExitRequest, FrameReport, Host, HostSpec, InputSource};
-use crate::lua::package::{self, Inspection, Managed, Search, Target, TargetRequest};
+use crate::lua::package::{self, Inspection, LaunchOptions, Managed, Search, Target, TargetRequest};
+pub use crate::lua::reload::ReloadError;
+use crate::lua::reload::{Code, Hook, ReloadCallback, ReloadRequest, find_handle, module_source};
 use crate::lua::{error, kind, state};
 use crate::runtime::{
-    CapabilitySet, ContextId, ContextSpec, Diagnostic, DiagnosticSink, DomainSpec, FixedStep, Generation, Phase,
-    PhaseReport, RootAuthority, RuntimeError, RuntimeFactory, ScriptDomain, TeardownReport,
+    CapabilitySet, ContextId, ContextSpec, Diagnostic, DiagnosticSink, DomainSpec, DomainState, FixedStep, Generation,
+    Message, Phase, PhaseReport, RootAuthority, RuntimeError, RuntimeFactory, ScriptDomain, TeardownReport,
 };
 
 /// `application.exit(status)`: asks the host to stop with `status` (0 without one) after the
@@ -216,19 +222,33 @@ pub(crate) fn module(runtime: &Runtime) -> l3i::Result<Table> {
     module.finish()
 }
 
-/// The host callbacks a managed module may declare under `on.host`, and the phase each binds to:
-/// `interfaceOverride` binds to none, since only the loader calls it.
-const HOST_CALLBACKS: [(&str, Option<Phase>); 10] = [
-    ("load", Some(Phase::Load)),
-    ("startup", Some(Phase::Startup)),
-    ("fixedUpdate", Some(Phase::FixedUpdate)),
-    ("update", Some(Phase::Update)),
-    ("lateUpdate", Some(Phase::LateUpdate)),
-    ("input", Some(Phase::Input)),
-    ("renderPrepare", Some(Phase::RenderPrepare)),
-    ("onDemand", Some(Phase::OnDemand)),
-    ("shutdown", Some(Phase::Shutdown)),
-    ("interfaceOverride", None),
+/// Who calls a host callback.
+#[derive(Clone, Copy)]
+enum Called {
+    /// The domain's scheduler, in the phase it binds to.
+    Phase(Phase),
+    /// The loader, composing interfaces.
+    Override,
+    /// [`Application::reload`].
+    Reload(ReloadCallback),
+}
+
+/// The host callbacks a managed module may declare under `on.host`, and who calls each.
+const HOST_CALLBACKS: [(&str, Called); 14] = [
+    ("load", Called::Phase(Phase::Load)),
+    ("startup", Called::Phase(Phase::Startup)),
+    ("fixedUpdate", Called::Phase(Phase::FixedUpdate)),
+    ("update", Called::Phase(Phase::Update)),
+    ("lateUpdate", Called::Phase(Phase::LateUpdate)),
+    ("input", Called::Phase(Phase::Input)),
+    ("renderPrepare", Called::Phase(Phase::RenderPrepare)),
+    ("onDemand", Called::Phase(Phase::OnDemand)),
+    ("shutdown", Called::Phase(Phase::Shutdown)),
+    ("interfaceOverride", Called::Override),
+    ("reloadRequested", Called::Reload(ReloadCallback::Requested)),
+    ("saveState", Called::Reload(ReloadCallback::SaveState)),
+    ("loadState", Called::Reload(ReloadCallback::LoadState)),
+    ("reloadFailed", Called::Reload(ReloadCallback::Failed)),
 ];
 
 /// An application target's fixed steps a second when its manifest doesn't say (`fixed_rate`).
@@ -251,6 +271,7 @@ struct Declared {
     events: Vec<(String, Function, String)>,
     interface: Option<(String, Table)>,
     replaces: Option<(Function, String)>,
+    reload: Vec<(ReloadCallback, Function, String)>,
 }
 
 /// One interface provider, in composition order.
@@ -262,13 +283,25 @@ struct Provider {
     replaces: Option<(Function, String)>,
 }
 
+/// What each module saved before its generation ended, by its context's name.
+type Saved = BTreeMap<String, Message>;
+
 /// Everything an application needs to load its code, again at every restart.
 struct Setup {
+    options: crate::lua::Options,
+    request: TargetRequest,
     package: String,
     target: String,
+    /// The entry and the layers the target's package was launched with.
     entry: String,
-    locations: Vec<String>,
     layers: Vec<String>,
+    /// The code the domain's generation runs.
+    code: RefCell<Option<Rc<Code>>>,
+    /// The code the next load runs, already read; without it, the load reads the packages itself.
+    next: RefCell<Option<Rc<Code>>>,
+    /// What the generation's modules decide a reload with, in load order.
+    hooks: RefCell<Vec<Hook>>,
+    locations: Vec<String>,
     capabilities: Vec<String>,
     search: Search,
     worker_plan: Arc<Mutex<Option<Arc<WorkerPlan>>>>,
@@ -279,7 +312,8 @@ struct Setup {
 
 struct WorkerPlan {
     plan: package::Plan,
-    mount: package::SharedMount,
+    mount: Arc<package::SharedMount>,
+    sources: Arc<package::Sources>,
     provider: Mutex<Option<WorkerProvider>>,
 }
 
@@ -369,14 +403,15 @@ fn read_on(frame: &Frame<'_>, label: &str, on: ValueView<'_>, declared: &mut Dec
             return Err(error(format!("{label}: on.host is a {}, not a table", kind(host))));
         }
         for key in string_keys(frame, label, "on.host", host)? {
-            let Some((_, phase)) = HOST_CALLBACKS.iter().find(|(name, _)| *name == key) else {
+            let Some((_, called)) = HOST_CALLBACKS.iter().find(|(name, _)| *name == key) else {
                 return Err(unknown_callback(label, &key));
             };
             let value = host.as_table()?.raw_get(frame, key.as_str())?;
             let (function, source) = handler(frame, label, &format!("on.host.{key}"), value)?;
-            match phase {
-                Some(phase) => declared.phases.push((*phase, function, source)),
-                None => declared.replaces = Some((function, source)),
+            match called {
+                Called::Phase(phase) => declared.phases.push((*phase, function, source)),
+                Called::Override => declared.replaces = Some((function, source)),
+                Called::Reload(callback) => declared.reload.push((*callback, function, source)),
             }
         }
     }
@@ -428,6 +463,7 @@ fn declared(
         events: Vec::new(),
         interface: None,
         replaces: None,
+        reload: Vec::new(),
     };
     let on = table.raw_get(frame, "on")?;
     if !on.is_nil() {
@@ -486,27 +522,181 @@ fn message_of(problem: &RuntimeError) -> String {
 }
 
 impl Setup {
+    /// Resolves the packages and reads all their code, in a runtime of its own that runs none of it.
+    fn read(&self, opened: Runtime, layers: &[String], entry: &str, check: bool) -> l3i::Result<Code> {
+        let plan = package::mount_with(&opened, &self.locations, layers, Some(&self.capabilities), &self.search)?;
+        Code::read(opened, plan, entry.to_owned(), check)
+    }
+
+    fn runtime(&self) -> l3i::Result<Runtime> {
+        crate::lua::runtime_with_capabilities(self.options.clone(), &self.capabilities)
+    }
+
+    /// The packages as they are now, every module compiled, or why they can't replace the code that
+    /// is running.
+    fn check(&self) -> l3i::Result<Code> {
+        let opened = self.runtime()?;
+        let inspection = package::inspect_with(&opened, &self.request.package, self.request.image.as_ref())?;
+        if inspection.id != self.package {
+            return Err(error(format!(
+                "the package is {} now, and was {}; start the application again",
+                inspection.id, self.package
+            )));
+        }
+        let target = package::target(&inspection, Some(&self.target))?;
+        if target.kind != "application" {
+            return Err(error(format!("target '{}' is no application target any more", self.target)));
+        }
+        let more = target
+            .capabilities
+            .iter()
+            .filter(|capability| !self.capabilities.contains(capability))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !more.is_empty() {
+            return Err(error(format!(
+                "target '{}' asks for more than the application was started with ({}); start it again",
+                self.target,
+                more.join(", ")
+            )));
+        }
+        let layers = inspection.layers.iter().map(|layer| layer.id.clone()).collect::<Vec<_>>();
+        self.read(opened, &layers, &target.entry, true)
+    }
+
     fn mount(&self, runtime: &Runtime) -> l3i::Result<()> {
-        let plan = package::mount_with(runtime, &self.locations, &self.layers, Some(&self.capabilities), &self.search)?;
-        let package_state = state(runtime)?;
-        let mount = package_state
-            .packages
-            .borrow()
-            .as_ref()
-            .ok_or_else(|| error("application mounted no package plan"))?
-            .shared();
+        let code = if let Some(code) = self.next.take() {
+            code
+        } else {
+            let running = self.code.borrow().clone();
+            let (layers, entry) = running
+                .as_ref()
+                .map_or((&self.layers, &self.entry), |code| (&code.plan.requested, &code.entry));
+            Rc::new(self.read(self.runtime()?, layers, entry, false)?)
+        };
+        code.mount.install(runtime, &code.reader())?;
         *self.worker_plan.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(WorkerPlan {
-            plan,
-            mount,
+            plan: code.plan.clone(),
+            mount: Arc::clone(&code.mount),
+            sources: Arc::clone(&code.sources),
             provider: Mutex::new(None),
         }));
+        self.code.replace(Some(code));
         Ok(())
+    }
+
+    /// The generation's callbacks of one kind, in load order.
+    fn hooks(&self, callback: ReloadCallback) -> Vec<Hook> {
+        self.hooks
+            .borrow()
+            .iter()
+            .filter(|hook| hook.callback == callback)
+            .cloned()
+            .collect()
+    }
+
+    /// Asks every module whether the application may reload now; the first to refuse says why.
+    fn ask(&self, domain: &ScriptDomain, reason: &Message) -> Result<(), String> {
+        for hook in self.hooks(ReloadCallback::Requested) {
+            let mut answer = (None, None);
+            call_hook(domain, &hook, Phase::OnDemand, |runtime, function| {
+                answer = function.invoke::<(Option<bool>, Option<String>), _>(&runtime.stack(), (reason,))?;
+                Ok(())
+            })
+            .map_err(|problem| format!("{}: reloadRequested failed: {problem}", hook.name))?;
+            if answer.0 == Some(false) {
+                let why = answer.1.unwrap_or_else(|| "it gave no reason".to_owned());
+                return Err(format!("{} refused: {why}", hook.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// What every module wants its next self to have.
+    fn save(&self, domain: &ScriptDomain) -> Result<Saved, String> {
+        let mut saved = Saved::new();
+        for hook in self.hooks(ReloadCallback::SaveState) {
+            let mut state = Message::Nil;
+            call_hook(domain, &hook, Phase::OnDemand, |runtime, function| {
+                state = function.invoke_with(&runtime.stack(), (), |frame, value| {
+                    Message::read(frame, value, "saveState").map_err(|problem| error(problem.to_string()))
+                })?;
+                if let Some(path) = find_handle(&state, "saveState") {
+                    return Err(error(format!(
+                        "{path} is a handle, and what it names ends with the code that made it"
+                    )));
+                }
+                Ok(())
+            })
+            .map_err(|problem| format!("{}: saveState failed: {problem}", hook.name))?;
+            if state != Message::Nil {
+                saved.insert(hook.name, state);
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Gives each module what its last self saved. With `strict` the first that can't take it fails
+    /// the load; without, each is a line in `notes`, as is state no module is there to take.
+    fn restore(
+        &self,
+        domain: &ScriptDomain,
+        saved: &Saved,
+        strict: bool,
+        notes: &mut Vec<String>,
+    ) -> Result<(), RuntimeError> {
+        let hooks = self.hooks(ReloadCallback::LoadState);
+        for hook in &hooks {
+            let Some(state) = saved.get(&hook.name) else {
+                continue;
+            };
+            let taken = domain.call_between(
+                hook.context,
+                Phase::Load,
+                Some(hook.source.clone()),
+                hook.function.clone(),
+                |runtime, function| function.invoke::<(), _>(&runtime.stack(), (state,)),
+            );
+            match taken {
+                Err(RuntimeError::Script {
+                    attribution,
+                    phase,
+                    message,
+                }) if strict => {
+                    return Err(RuntimeError::Script {
+                        attribution,
+                        phase,
+                        message: format!("{}: loadState failed: {message}", hook.name),
+                    });
+                }
+                Err(problem) if strict => return Err(problem),
+                Err(problem) => notes.push(format!("{}: loadState failed: {}", hook.name, message_of(&problem))),
+                Ok(()) => {}
+            }
+        }
+        for name in saved.keys().filter(|name| !hooks.iter().any(|hook| hook.name == **name)) {
+            notes.push(format!("{name} saved state, and has no loadState now to take it"));
+        }
+        Ok(())
+    }
+
+    /// Tells every module that the application is still, or again, running this code.
+    fn tell_failed(&self, domain: &ScriptDomain, message: &str, report: &mut impl FnMut(&str)) {
+        for hook in self.hooks(ReloadCallback::Failed) {
+            let told = call_hook(domain, &hook, Phase::OnDemand, |runtime, function| {
+                function.invoke::<(), _>(&runtime.stack(), (message,))
+            });
+            if let Err(problem) = told {
+                report(&format!("{}: reloadFailed failed: {problem}", hook.name));
+            }
+        }
     }
 
     /// Loads the application into `runtime`, the domain's primary one. See the module docs.
     fn load(&self, runtime: &Runtime) -> l3i::Result<()> {
         let domain = crate::runtime::luau::domain_of(runtime)
             .ok_or_else(|| error("an application loads into a ScriptDomain's primary runtime"))?;
+        self.hooks.borrow_mut().clear();
         self.mount(runtime)?;
         // From here until they are published, a lookup says the interfaces are being composed:
         // the layers' entrypoints run before any managed module, and are early too.
@@ -561,6 +751,15 @@ impl Setup {
                         .collect(),
                 )
                 .map_err(|problem| error(format!("{}: {problem}", declared.label)))?;
+            self.hooks
+                .borrow_mut()
+                .extend(declared.reload.into_iter().map(|(callback, function, source)| Hook {
+                    callback,
+                    context,
+                    name: declared.context.clone(),
+                    function,
+                    source,
+                }));
             if let Some((id, table)) = declared.interface {
                 providers.push(Provider {
                     label: declared.label,
@@ -577,33 +776,7 @@ impl Setup {
                 domain.remove_context(&name);
             }
         }
-        let mut effective: BTreeMap<String, Table> = BTreeMap::new();
-        for provider in providers {
-            if let (Some(previous), Some((callback, source))) = (effective.get(&provider.id), provider.replaces) {
-                domain
-                    .call_in_context(runtime, provider.context, Phase::Load, Some(source), callback, |callback| {
-                        callback.invoke::<(), _>(&runtime.stack(), (previous,))
-                    })
-                    .map_err(|problem| {
-                        error(format!(
-                            "{}: on.host.interfaceOverride of '{}' failed: {}",
-                            provider.label,
-                            provider.id,
-                            message_of(&problem)
-                        ))
-                    })?;
-            }
-            // Its turn is done: frozen, like a package export, so neither a consumer nor the next
-            // provider can patch it for the whole domain.
-            runtime.stack().with_frame(|frame| {
-                let table = provider.table.push_to(frame)?;
-                if !table.is_read_only() {
-                    table.set_read_only(true)?;
-                }
-                Ok(())
-            })?;
-            effective.insert(provider.id, provider.table);
-        }
+        let effective = compose(runtime, &domain, providers)?;
         crate::runtime::luau::publish_interfaces(runtime, effective);
         self.run_entry(runtime)
     }
@@ -653,6 +826,12 @@ impl Setup {
     /// ignored.
     fn run_entry(&self, runtime: &Runtime) -> l3i::Result<()> {
         let jess = state(runtime)?;
+        let entry = self
+            .code
+            .borrow()
+            .as_ref()
+            .map(|code| code.entry.clone())
+            .ok_or_else(|| error("the application read no code"))?;
         let module = {
             let mounted = jess.packages.borrow();
             let mounted = mounted.as_ref().ok_or_else(|| error("the application mounted no plan"))?;
@@ -660,16 +839,70 @@ impl Setup {
                 .index_of(&self.package)
                 .ok_or_else(|| error(format!("{} activated without itself", self.package)))?;
             let stack = runtime.stack();
-            mounted.load(&stack, index, &self.entry)?.ok_or_else(|| {
-                error(format!(
-                    "target {}: {} doesn't hold '{}'",
-                    self.target, self.package, self.entry
-                ))
-            })?
+            mounted
+                .load(&stack, index, &entry)?
+                .ok_or_else(|| error(format!("target {}: {} doesn't hold '{entry}'", self.target, self.package)))?
         };
         crate::lua::scripts::run_entry(runtime, &module, &self.args)?;
         Ok(())
     }
+}
+
+/// The effective interfaces of `providers`, in composition order: each replaces the one before it
+/// of its id, and is asked about it first.
+fn compose(
+    runtime: &Runtime,
+    domain: &crate::runtime::DomainCore,
+    providers: Vec<Provider>,
+) -> l3i::Result<BTreeMap<String, Table>> {
+    let mut effective: BTreeMap<String, Table> = BTreeMap::new();
+    for provider in providers {
+        if let (Some(previous), Some((callback, source))) = (effective.get(&provider.id), provider.replaces) {
+            domain
+                .call_in_context(runtime, provider.context, Phase::Load, Some(source), callback, |callback| {
+                    callback.invoke::<(), _>(&runtime.stack(), (previous,))
+                })
+                .map_err(|problem| {
+                    error(format!(
+                        "{}: on.host.interfaceOverride of '{}' failed: {}",
+                        provider.label,
+                        provider.id,
+                        message_of(&problem)
+                    ))
+                })?;
+        }
+        // Its turn is done: frozen, like a package export, so neither a consumer nor the next
+        // provider can patch it for the whole domain.
+        runtime.stack().with_frame(|frame| {
+            let table = provider.table.push_to(frame)?;
+            if !table.is_read_only() {
+                table.set_read_only(true)?;
+            }
+            Ok(())
+        })?;
+        effective.insert(provider.id, provider.table);
+    }
+    Ok(effective)
+}
+
+/// Calls a module's reload callback between phases; the error is the message alone.
+fn call_hook(
+    domain: &ScriptDomain,
+    hook: &Hook,
+    phase: Phase,
+    invoke: impl FnOnce(&Runtime, &Function) -> l3i::Result<()>,
+) -> Result<(), String> {
+    domain
+        .call_between(hook.context, phase, Some(hook.source.clone()), hook.function.clone(), invoke)
+        .map_err(|problem| message_of(&problem))
+}
+
+/// The code that was running before a reload, and what its modules saved.
+struct Previous {
+    code: Rc<Code>,
+    saved: Saved,
+    /// Why the code that replaced it isn't running.
+    message: String,
 }
 
 /// An application target, loaded into a host of its own and ready to start. See the module docs.
@@ -681,6 +914,9 @@ pub struct Application {
     names: BTreeMap<ContextId, String>,
     step: FixedStep,
     pacing: Arc<Pacing>,
+    reloads: Arc<ReloadRequest>,
+    /// What to go back to, while a failed reload has left nothing running.
+    previous: Option<Previous>,
     /// What its steps and [`Application::run`] tell each other about frames.
     frames: Frames,
     /// The GPU device the application's generations share, committed at the end of each frame.
@@ -702,7 +938,6 @@ impl std::fmt::Debug for Application {
 fn worker_setup(
     accepted: Arc<Mutex<Option<Arc<WorkerPlan>>>>,
     worker_locations: Vec<String>,
-    worker_layers: Vec<String>,
     worker_capabilities: Vec<String>,
     worker_search: Search,
     worker_options: crate::lua::Options,
@@ -715,17 +950,15 @@ fn worker_setup(
             .ok_or_else(|| error("worker package plan is not activated"))?;
         let plan = Arc::clone(&accepted);
         let worker_locations = worker_locations.clone();
-        let worker_layers = worker_layers.clone();
         let worker_capabilities = worker_capabilities.clone();
         let worker_search = worker_search.clone();
         let worker_options = worker_options.clone();
-        let provider: Arc<dyn Fn() -> l3i::Result<Sender<package::ProviderRead>> + Send + Sync> = Arc::new(move || {
+        let provider = move || -> l3i::Result<Sender<package::ProviderRead>> {
             let mut provider = plan.provider.lock().unwrap_or_else(PoisonError::into_inner);
             if provider.is_none() {
                 let (sender, receiver) = channel();
                 let (ready, started) = sync_channel(1);
                 let locations = worker_locations.clone();
-                let layers = worker_layers.clone();
                 let capabilities = worker_capabilities.clone();
                 let search = worker_search.clone();
                 let options = worker_options.clone();
@@ -735,7 +968,13 @@ fn worker_setup(
                     .spawn(move || {
                         let result = (|| {
                             let runtime = crate::lua::runtime_with_capabilities(options, &capabilities)?;
-                            let plan = package::mount_with(&runtime, &locations, &layers, Some(&capabilities), &search)?;
+                            let plan = package::mount_with(
+                                &runtime,
+                                &locations,
+                                &expected.requested,
+                                Some(&capabilities),
+                                &search,
+                            )?;
                             if plan != expected {
                                 return Err(error("worker package plan changed since the application activated it"));
                             }
@@ -754,8 +993,14 @@ fn worker_setup(
                 *provider = Some(WorkerProvider { sender, thread });
             }
             Ok(provider.as_ref().expect("provider just started").sender.clone())
+        };
+        // A module is the one the application read; only other files are read when asked for.
+        let sources = Arc::clone(&accepted.sources);
+        let read: package::ReadPayload = Rc::new(move |index, path| match module_source(&sources, index, path) {
+            Some(source) => Ok(Some(source)),
+            None => package::ProviderRead::ask(&provider()?, index, path),
         });
-        accepted.mount.install(runtime, &provider)
+        accepted.mount.install(runtime, &read)
     })
 }
 
@@ -779,12 +1024,32 @@ fn fixed_step(target: &Target) -> FixedStep {
     }
 }
 
+/// The input of an application's host. A target that may open windows hears their keyboard and
+/// pointer, whatever else its host polls; one that may not stays as headless as it was asked to be.
+#[cfg(feature = "window")]
+fn hearing(windowed: bool, input: Option<InputSource>) -> Option<InputSource> {
+    use crate::window::WindowInput;
+
+    if !windowed {
+        return input;
+    }
+    Some(match input {
+        Some(InputSource::Backend(backend)) => InputSource::Backend(Box::new(WindowInput::new(Some(backend)))),
+        Some(InputSource::Synthetic) => InputSource::Synthetic,
+        None => InputSource::Backend(Box::new(WindowInput::new(None))),
+    })
+}
+
+/// The input of an application's host, which has no windows to hear.
+#[cfg(not(feature = "window"))]
+fn hearing(_windowed: bool, input: Option<InputSource>) -> Option<InputSource> {
+    input
+}
+
 /// Loads the application target `target` of the package `inspection` describes, as `request`
-/// asks, into a host of its own. The domain's load resolves the package's plan and admits every
-/// entrypoint against the target's capabilities before anything a package holds runs. With `input`
-/// the host polls it every frame and runs the `input` handlers on what it produces. Its frames are
-/// paced as `pace` says, or without one by the display for a target that may open windows and
-/// every fixed step for one that may not.
+/// asks, into a host of its own, set up as `launch` says. The domain's load resolves the package's
+/// plan and admits every entrypoint against the target's capabilities before anything a package
+/// holds runs.
 ///
 /// # Errors
 ///
@@ -796,9 +1061,9 @@ pub(crate) fn launch(
     request: &TargetRequest,
     inspection: &Inspection,
     target: &Target,
-    input: Option<InputSource>,
-    pace: Option<Pace>,
+    launch: LaunchOptions,
 ) -> l3i::Result<Application> {
+    let LaunchOptions { input, pace, reload } = launch;
     let step = fixed_step(target);
     let windowed = target
         .capabilities
@@ -813,17 +1078,21 @@ pub(crate) fn launch(
     let worker_setup = worker_setup(
         Arc::clone(&worker_plan),
         locations.clone(),
-        layers.clone(),
         target.capabilities.clone(),
         search.clone(),
         options.clone(),
     );
     let setup = Rc::new(Setup {
+        options: options.clone(),
+        request: request.clone(),
         package: inspection.id.clone(),
         target: target.id.clone(),
         entry: target.entry.clone(),
-        locations,
         layers,
+        code: RefCell::new(None),
+        next: RefCell::new(None),
+        hooks: RefCell::new(Vec::new()),
+        locations,
         capabilities: target.capabilities.clone(),
         search,
         worker_plan,
@@ -836,30 +1105,19 @@ pub(crate) fn launch(
     });
     let grant = RootAuthority::new().grant(CapabilitySet::from_names(&target.capabilities).map_err(l3i::Error::from)?);
     let diagnostics = Arc::new(Diagnostics::default());
+    let reloads = Arc::new(ReloadRequest::new(reload));
     let spec = DomainSpec::new(format!("{}:{}", inspection.id, target.id), grant)
         .worker_setup(worker_setup)
         .diagnostics(diagnostics.clone())
         .fixed_step(step)
-        .service(Arc::clone(&pacing));
+        .service(Arc::clone(&pacing))
+        .service(Arc::clone(&reloads));
     // One GPU device for every generation, so a restart reloads code without reopening it.
     #[cfg(feature = "gpu")]
     let device = Arc::new(crate::lua::SharedDevice::default());
     #[cfg(feature = "gpu")]
     let spec = spec.service(Arc::clone(&device));
-    // A target that may open windows hears their keyboard and pointer, whatever else its host
-    // polls; one that may not stays as headless as it was asked to be.
-    #[cfg(feature = "window")]
-    let input = if windowed {
-        match input {
-            Some(InputSource::Backend(backend)) => {
-                Some(InputSource::Backend(Box::new(crate::window::WindowInput::new(Some(backend)))))
-            }
-            Some(InputSource::Synthetic) => Some(InputSource::Synthetic),
-            None => Some(InputSource::Backend(Box::new(crate::window::WindowInput::new(None)))),
-        }
-    } else {
-        input
-    };
+    let input = hearing(windowed, input);
     let host_spec = match input {
         Some(source) => HostSpec::new(spec).input(source),
         None => HostSpec::new(spec),
@@ -898,6 +1156,8 @@ pub(crate) fn launch(
         names: BTreeMap::new(),
         step,
         pacing,
+        reloads,
+        previous: None,
         frames: Frames::default(),
         #[cfg(feature = "gpu")]
         device,
@@ -970,20 +1230,134 @@ impl Application {
     ///
     /// As [`Host::restart`]; a failed load leaves nothing running.
     pub fn restart(&mut self) -> Result<Generation, RuntimeError> {
+        self.restart_with(|_| Ok(()))
+    }
+
+    /// Whether the application's code asked to be reloaded (`debug.reloadLua`) since it last was:
+    /// for a driver of its own, which calls [`Application::reload`] between frames when it did.
+    #[must_use]
+    pub fn reload_requested(&self) -> bool {
+        self.reloads.asked()
+    }
+
+    /// Replaces the application's code with what its packages hold now, if that is any good.
+    ///
+    /// The modules are asked first (`on.host.reloadRequested`). Then, with the old code still
+    /// there to carry on, the packages are read again, every module is compiled, and the modules
+    /// save what they want kept (`on.host.saveState`). Only then does it restart, as
+    /// [`Application::restart`] does, from exactly the code that was checked; each module gets back
+    /// what it saved (`on.host.loadState`) after the `load` handlers and before `startup`.
+    ///
+    /// New code that raises as it loads, or that can't take its state, is replaced by the code
+    /// before it, started again with that same state. Code that stays because a reload failed is
+    /// told (`on.host.reloadFailed`). What isn't an error goes to `report`, as a line for people.
+    ///
+    /// # Errors
+    ///
+    /// [`ReloadError`] when the new code isn't running, which says what is.
+    pub fn reload(&mut self, report: &mut impl FnMut(&str)) -> Result<Generation, ReloadError> {
+        let reason = self.reloads.take().unwrap_or_default();
+        let setup = Rc::clone(&self.setup);
+        setup.ask(self.host.domain(), &reason).map_err(ReloadError::Refused)?;
+        let ready = setup
+            .check()
+            .map_err(|problem| crate::lua::error_message(&problem))
+            .and_then(|code| Ok((code, setup.save(self.host.domain())?)));
+        let (code, saved) = match ready {
+            Ok(ready) => ready,
+            Err(message) => {
+                setup.tell_failed(self.host.domain(), &message, report);
+                return Err(ReloadError::Rejected(message));
+            }
+        };
+        let previous = setup.code.borrow().clone();
+        match self.run_code(Rc::new(code), &saved, true, report) {
+            Ok(generation) => Ok(generation),
+            Err(problem) => {
+                let message = message_of(&problem);
+                if self.host.domain().state() != DomainState::Failed {
+                    setup.tell_failed(self.host.domain(), &message, report);
+                    return Err(ReloadError::Rejected(message));
+                }
+                self.previous = previous.map(|code| Previous {
+                    code,
+                    saved,
+                    message: message.clone(),
+                });
+                match self.recover(report) {
+                    Ok(_) => Err(ReloadError::RolledBack(message)),
+                    Err(again) => Err(ReloadError::Down(format!("{message}\n{}", message_of(&again)))),
+                }
+            }
+        }
+    }
+
+    /// Starts the code from before a failed reload again, with the state it saved, when
+    /// [`Application::reload`] couldn't ([`ReloadError::Down`]): what stopped it may have passed,
+    /// such as a port the new code still held.
+    ///
+    /// # Errors
+    ///
+    /// As [`Application::restart`]; the code is kept, to be tried again. When no reload has left
+    /// the application down, this is a restart.
+    pub fn recover(&mut self, report: &mut impl FnMut(&str)) -> Result<Generation, RuntimeError> {
+        let Some(previous) = self.previous.take() else {
+            return self.restart();
+        };
+        match self.run_code(Rc::clone(&previous.code), &previous.saved, false, report) {
+            Ok(generation) => {
+                let setup = Rc::clone(&self.setup);
+                setup.tell_failed(self.host.domain(), &previous.message, report);
+                Ok(generation)
+            }
+            Err(problem) => {
+                self.previous = Some(previous);
+                Err(problem)
+            }
+        }
+    }
+
+    /// Restarts the application as `code`, whose modules get what is `saved` before they start.
+    fn run_code(
+        &mut self,
+        code: Rc<Code>,
+        saved: &Saved,
+        strict: bool,
+        report: &mut impl FnMut(&str),
+    ) -> Result<Generation, RuntimeError> {
+        let setup = Rc::clone(&self.setup);
+        setup.next.replace(Some(code));
+        let mut notes = Vec::new();
+        let generation = self.restart_with(|domain| setup.restore(domain, saved, strict, &mut notes));
+        // A restart the domain refused loaded nothing.
+        setup.next.take();
+        self.flush(report);
+        for note in notes {
+            report(&note);
+        }
+        generation
+    }
+
+    fn restart_with(
+        &mut self,
+        restore: impl FnOnce(&ScriptDomain) -> Result<(), RuntimeError>,
+    ) -> Result<Generation, RuntimeError> {
         let loading = Rc::clone(&self.setup);
         let pacing = Arc::clone(&self.pacing);
+        let reloads = Arc::clone(&self.reloads);
         // What the old code asked for goes with it, forgotten as the new code loads: after the old
         // generation's shutdown handlers, which may still ask, and never by a restart the domain
         // refuses. An override, whoever runs it, stays.
         let load = move |runtime: &Runtime| {
             pacing.reset();
+            reloads.take();
             loading.load(runtime)
         };
         // Windows the new code opens again by key stay open through the load, showing the last.
         #[cfg(feature = "window")]
-        let generation = crate::window::reclaim(|| self.host.restart(load));
+        let generation = crate::window::reclaim(|| self.host.restart_with(load, restore));
         #[cfg(not(feature = "window"))]
-        let generation = self.host.restart(load);
+        let generation = self.host.restart_with(load, restore);
         self.remember_contexts();
         generation
     }
@@ -1079,6 +1453,25 @@ impl Application {
             if interrupt.load(Ordering::Acquire) {
                 return Ok(130);
             }
+            if self.reload_requested() {
+                if let Err(problem) = self.reload(report) {
+                    report(&problem.to_string());
+                    if let ReloadError::Down(message) = problem {
+                        // A run of so many frames has an end, and would wait for it here for ever.
+                        if frames.is_some() {
+                            return Err(error(message));
+                        }
+                        if !self.wait_to_recover(interrupt, report) {
+                            return Ok(130);
+                        }
+                    }
+                }
+                self.flush(report);
+                // However long that took, no frame of the new code's was late for it.
+                scheduler = Scheduler::new(Instant::now());
+                wait = (Wait::Now, None);
+                continue;
+            }
             self.frames.waited = waited(wait);
             let delta = scheduler.begin(Instant::now());
             let outcome = self.step(delta, report);
@@ -1090,6 +1483,31 @@ impl Application {
             self.flush(report);
             outcome.map_err(|problem| error(problem.to_string()))?;
             ran += 1;
+        }
+    }
+
+    /// Tries the code from before a failed reload again every second until it starts. False when
+    /// `interrupt` is set first.
+    fn wait_to_recover(&mut self, interrupt: &AtomicBool, report: &mut impl FnMut(&str)) -> bool {
+        const EVERY: Duration = Duration::from_secs(1);
+        const LOOK: Duration = Duration::from_millis(20);
+        report("trying the code before it again every second");
+        let mut tried = Instant::now();
+        loop {
+            if interrupt.load(Ordering::Acquire) {
+                return false;
+            }
+            // Its windows are still open, and the window system expects them to answer.
+            #[cfg(feature = "window")]
+            crate::window::pump();
+            if tried.elapsed() >= EVERY {
+                if self.recover(report).is_ok() {
+                    report("the code before it is running again");
+                    return true;
+                }
+                tried = Instant::now();
+            }
+            std::thread::sleep(LOOK);
         }
     }
 
@@ -1174,13 +1592,9 @@ impl Application {
             return;
         };
         for (title, key) in news {
-            let payload = crate::runtime::Message::map([
-                ("title", crate::runtime::Message::text(&title)),
-                (
-                    "key",
-                    key.as_deref()
-                        .map_or(crate::runtime::Message::Nil, crate::runtime::Message::text),
-                ),
+            let payload = Message::map([
+                ("title", Message::text(&title)),
+                ("key", key.as_deref().map_or(Message::Nil, Message::text)),
             ]);
             if let Err(refused) = mailbox.post_named(crate::window::NEWS, payload) {
                 report(&format!("window {title}: its news wasn't delivered: {refused}"));
