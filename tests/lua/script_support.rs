@@ -264,6 +264,31 @@ fn script_instances_keep_private_relative_imports_and_share_named_exports() {
 }
 
 #[test]
+fn script_instances_and_the_files_they_require_see_the_jess_global() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, source: &str| std::fs::write(root.path().join(path), source).unwrap();
+    write("helper.jsl", "return function() return jess.version end");
+    write(
+        "child.jsl",
+        r"
+        local helper = require('./helper')
+        assert(jess == require('jess') and table.isfrozen(_G))
+        assert(arg == nil, 'the arguments come through ...')
+        return { versions = function() return jess.version, helper() end }
+    ",
+    );
+    write(
+        "entry.jsl",
+        r"
+        local child = require('@jess/script').load('./child'):instantiate()
+        local own, helped = child:call('versions')
+        assert(own == jess.version and helped == jess.version)
+    ",
+    );
+    jess::lua::scripts::run_file(&lua(), &root.path().join("entry.jsl"), &[]).unwrap();
+}
+
+#[test]
 fn sandbox_source_needs_a_grant_and_generates_typed_stubs() {
     let runtime =
         jess::lua::runtime_with_capabilities(jess::lua::Options::default(), &["script.compile".to_owned()]).unwrap();

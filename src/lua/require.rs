@@ -103,8 +103,11 @@ pub(super) fn script_module(runtime: &Runtime, jess: &Rc<Jess>, sandbox: Rc<Scri
         module.compile(call, &pool).map(Owned)
     })?;
     let pool = sandbox.clone();
+    let host = jess.clone();
     let create = runtime.bind_function("jess.script.create", move |call: &Call<'_>, name: super::Text| {
         let instance = pool.create_in(call, &name.0)?;
+        // The pool's base environment was copied before this global was set.
+        call.with_frame(|frame| instance.env.push_to(frame)?.raw_set_value(frame, "jess", &host.module))?;
         Ok((instance.env, instance.loaded))
     })?;
     let pool = sandbox.clone();

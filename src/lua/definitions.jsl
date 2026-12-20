@@ -2431,7 +2431,9 @@ second:close()
 
 - `template:instantiate(options?, ...)` runs the entry with the arguments after the options.
   It must return a table of handlers. Each instance has its own sealed globals and relative
-  module cache. A named package export keeps its ordinary runtime identity.
+  module cache. The globals are the standard library, `jess`, `print` and `require`. There is
+  no `arg`: the entry reads its arguments from `...`. A named package export keeps its ordinary
+  runtime identity.
 - `options.name` prefixes printed output. `options.modules` supplies dependencies by exact
   require name. For example, `{ modules = { ['@app/self'] = entity } }` lets the script
   read `require('@app/self')`. The mapping is copied. Values such as tables and handles
