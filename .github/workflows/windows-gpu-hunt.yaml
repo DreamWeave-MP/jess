@@ -16,14 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: plain, shard: 1 }
-          - { mode: plain, shard: 2 }
-          - { mode: plain, shard: 3 }
-          - { mode: plain, shard: 4 }
-          - { mode: unvalidated, shard: 1 }
-          - { mode: unvalidated, shard: 2 }
-          - { mode: unvalidated, shard: 3 }
-          - { mode: unvalidated, shard: 4 }
+          - { mode: plain, shard: new-warp-1, warp: 1.0.23 }
+          - { mode: plain, shard: new-warp-2, warp: 1.0.23 }
+          - { mode: plain, shard: new-warp-3, warp: 1.0.23 }
+          - { mode: unvalidated, shard: new-warp-1, warp: 1.0.23 }
+          - { mode: unvalidated, shard: new-warp-2, warp: 1.0.23 }
+          - { mode: unvalidated, shard: serial, threads: 1 }
     runs-on: windows-2025-vs2026
     timeout-minutes: 150
     env:
@@ -50,6 +48,15 @@ jobs:
           cat exe.txt
           test -s exe.txt
 
+      # App-local: Windows loads this copy beside the test program instead of its own.
+      - name: Install a newer WARP
+        if: matrix.warp
+        shell: bash
+        run: |
+          curl -L --fail --retry 5 -o warp.zip "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.WARP/${{ matrix.warp }}"
+          mkdir warp && cd warp && unzip -q ../warp.zip && cd ..
+          cp warp/build/native/bin/x64/d3d10warp.dll "$(dirname "$(tr '\\' '/' < exe.txt | tr -d '\r')")/"
+
       - name: Repeat the GPU tests
         shell: pwsh
         run: |
@@ -73,6 +80,15 @@ jobs:
           $filters = 'integration::gpu::', 'integration::lua::gpu::', 'integration::lua::audio', 'integration::lua::contracts::', 'integration::host::'
 
           if ('${{ matrix.mode }}' -eq 'unvalidated') { $env:WGPU_VALIDATION = '0' }
+          $threads = if ('${{ matrix.threads }}') { '--test-threads=${{ matrix.threads }}' } else { '--test-threads=4' }
+          $probe = Start-Process $exe -ArgumentList 'integration::gpu::' -PassThru -NoNewWindow -RedirectStandardOutput probe.txt -RedirectStandardError probe-errors.txt
+          foreach ($i in 1..100) {
+            $module = $probe.Modules | Where-Object ModuleName -eq 'd3d10warp.dll'
+            if ($module) { "WARP loaded: $($module.FileName) $($module.FileVersionInfo.FileVersion)"; break }
+            Start-Sleep -Milliseconds 100
+            $probe.Refresh()
+          }
+          $probe.WaitForExit()
           $until = (Get-Date).AddMinutes(75)
           $round = 0
           $crashes = 0
@@ -82,9 +98,9 @@ jobs:
             $started = Get-Date
             if ('${{ matrix.mode }}' -eq 'debugger' -and $hasCdb) {
               $commands = ".echo HUNT-STOP; .lastevent; .exr -1; kn 60; ~*kn 40; q"
-              & $cdb -g -G -lines -c $commands $exe @filters --no-capture *> $log
+              & $cdb -g -G -lines -c $commands $exe @filters $threads --no-capture *> $log
             } else {
-              & $exe @filters --no-capture *> $log
+              & $exe @filters $threads --no-capture *> $log
             }
             $code = $LASTEXITCODE
             $text = Get-Content $log -Raw
