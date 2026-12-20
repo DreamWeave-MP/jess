@@ -16,12 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: plain, shard: new-warp-1, warp: 1.0.23 }
-          - { mode: plain, shard: new-warp-2, warp: 1.0.23 }
-          - { mode: plain, shard: new-warp-3, warp: 1.0.23 }
-          - { mode: unvalidated, shard: new-warp-1, warp: 1.0.23 }
-          - { mode: unvalidated, shard: new-warp-2, warp: 1.0.23 }
-          - { mode: unvalidated, shard: serial, threads: 1 }
+          - { mode: plain, shard: turns-1 }
+          - { mode: plain, shard: turns-2 }
+          - { mode: plain, shard: turns-3 }
+          - { mode: unvalidated, shard: turns-1 }
+          - { mode: unvalidated, shard: turns-2 }
+          - { mode: unvalidated, shard: turns-3 }
     runs-on: windows-2025-vs2026
     timeout-minutes: 150
     env:
