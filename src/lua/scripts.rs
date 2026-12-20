@@ -169,9 +169,8 @@ pub fn load_module<T: Userdata + Clone>(runtime: &Runtime, module: &Path) -> l3i
         jess.load(&runtime.stack(), &chunk_name(&name), &source)?
     } else {
         // The global `require` needs a script to answer for, and here Rust is asking.
-        let host = jess.clone();
         runtime.bind_function("jess.require", move |call: &Call<'_>, name: super::Text| {
-            require::require(call, &host, &name.0, &Requirer::Host)
+            require::require(call, &jess, &name.0, &Requirer::Host)
         })?
     };
     let stack = runtime.stack();
