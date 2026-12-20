@@ -94,6 +94,24 @@ fn script_templates_respect_package_scope_in_source_and_packed_form() {
     }
 }
 
+/// Rust chose the plan, so no script has to be asking for what it loads from it.
+#[test]
+fn the_host_loads_a_module_an_activated_package_exports() {
+    use jess::lua::scripts::load_module;
+    use jess::lua::shader::LuaShaderProgram;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("tint");
+    library(&source, "tint", "", include_str!("shader/solid-color.jsl"));
+    let runtime = common::runtime();
+    package::activate(&runtime, &[text(&source)], &strings(&["example.tint"]), None).unwrap();
+    load_module::<LuaShaderProgram>(&runtime, Path::new("@tint")).unwrap();
+    let error = load_module::<LuaShaderProgram>(&runtime, Path::new("./tint"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("needs a script file to be relative to"), "{error}");
+}
+
 /// A package with two layers, a relative module, an `@self` module, and a module that reaches
 /// for a file outside its package.
 fn alpha(root: &Path) {

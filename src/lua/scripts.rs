@@ -3,10 +3,12 @@
 use std::path::Path;
 
 use l3i::Runtime;
+use l3i::bind::Call;
 use l3i::runtime::{CallContext, CallKind, MemoryCategory};
 use l3i::userdata::Userdata;
 use l3i::value::{Function, Table, Value};
 
+use crate::lua::require::{self, Requirer};
 use crate::lua::{error, state};
 
 /// A normalized virtual script path.
@@ -166,7 +168,10 @@ pub fn load_module<T: Userdata + Clone>(runtime: &Runtime, module: &Path) -> l3i
         let source = std::fs::read(module).map_err(|source| error(format!("failed to read '{name}': {source}")))?;
         jess.load(&runtime.stack(), &chunk_name(&name), &source)?
     } else {
-        Function::from_value(runtime.global("require")?)?
+        // The global `require` needs a script to answer for, and here Rust is asking.
+        runtime.bind_function("jess.require", move |call: &Call<'_>, name: super::Text| {
+            require::require(call, &jess, &name.0, &Requirer::Host)
+        })?
     };
     let stack = runtime.stack();
     let _scope = script_call(runtime);

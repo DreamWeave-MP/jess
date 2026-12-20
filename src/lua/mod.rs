@@ -198,7 +198,7 @@ pub fn runtime_with_profile(options: Options, capabilities: &[String], profiling
     runtime.set_global("jess", &jess.module)?;
     require::seed_require(&runtime, &jess)?;
     let require = runtime.bind_function("jess.require", move |call: &Call<'_>, name: Text| {
-        require::require(call, &jess, &name.0, None)
+        require::require(call, &jess, &name.0, &require::Requirer::Script)
     })?;
     runtime.set_global("require", &require)?;
     runtime.set_global("print", &print_function(&runtime)?)?;

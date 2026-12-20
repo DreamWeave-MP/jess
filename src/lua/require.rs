@@ -75,7 +75,7 @@ pub(super) fn script_require(runtime: &Runtime, env: &Table) -> l3i::Result<Func
                 call,
                 &jess,
                 &name.0,
-                Some(&Invocation {
+                &Requirer::Invocation(Invocation {
                     globals,
                     loaded,
                     sandbox: None,
@@ -103,8 +103,11 @@ pub(super) fn script_module(runtime: &Runtime, jess: &Rc<Jess>, sandbox: Rc<Scri
         module.compile(call, &pool).map(Owned)
     })?;
     let pool = sandbox.clone();
+    let host = jess.clone();
     let create = runtime.bind_function("jess.script.create", move |call: &Call<'_>, name: super::Text| {
         let instance = pool.create_in(call, &name.0)?;
+        // The pool's base environment was copied before this global was set.
+        call.with_frame(|frame| instance.env.push_to(frame)?.raw_set_value(frame, "jess", &host.module))?;
         Ok((instance.env, instance.loaded))
     })?;
     let pool = sandbox.clone();
@@ -120,7 +123,7 @@ pub(super) fn script_module(runtime: &Runtime, jess: &Rc<Jess>, sandbox: Rc<Scri
                 call,
                 &host,
                 &name.0,
-                Some(&Invocation {
+                &Requirer::Invocation(Invocation {
                     globals,
                     loaded,
                     sandbox: Some(&sandbox),
@@ -129,6 +132,16 @@ pub(super) fn script_module(runtime: &Runtime, jess: &Rc<Jess>, sandbox: Rc<Scri
         },
     )?;
     super::stdlib::script(runtime, (&load, &create, &bind, &resolve))
+}
+
+/// Who asks for a module.
+pub(super) enum Requirer<'a> {
+    /// Rust, with no script asking. It chose the plan, so it may name any export in it.
+    Host,
+    /// A script, through the global `require`.
+    Script,
+    /// A script with its own environment and module cache, through its own `require`.
+    Invocation(Invocation<'a>),
 }
 
 pub(super) struct Invocation<'a> {
@@ -159,18 +172,17 @@ impl Invocation<'_> {
 }
 
 /// Resolves installed modules, package exports, and caller-relative files.
-pub(super) fn require(
-    call: &Call<'_>,
-    jess: &Jess,
-    name: &str,
-    invocation: Option<&Invocation<'_>>,
-) -> l3i::Result<StackResults> {
+pub(super) fn require(call: &Call<'_>, jess: &Jess, name: &str, requirer: &Requirer<'_>) -> l3i::Result<StackResults> {
     // The script wrapper contributes one Lua frame and two private arguments.
-    let caller_level = if invocation.is_some() { 2 } else { 1 };
+    let (invocation, caller_level) = match requirer {
+        Requirer::Host => (None, None),
+        Requirer::Script => (None, Some(1)),
+        Requirer::Invocation(invocation) => (Some(invocation), Some(2)),
+    };
     let relative = is_relative(name);
     // Before the cache: a module one package loaded is no more another's to require for that.
-    if !relative {
-        check_declared(jess, name, || import_origin(call, caller_level))?;
+    if !relative && let Some(level) = caller_level {
+        check_declared(jess, name, || import_origin(call, level))?;
     }
     let cached = call.with_frame(|frame| {
         let loaded = jess.loaded.push_to(frame)?;
@@ -222,7 +234,10 @@ pub(super) fn require(
     let module = if let Some(module) = export {
         module
     } else if relative {
-        resolve_relative(call, jess, name, &import_origin(call, caller_level)?)?
+        match caller_level {
+            Some(level) => resolve_relative(call, jess, name, &import_origin(call, level)?)?,
+            None => find_relative(name, None)?,
+        }
     } else {
         return Err(error(format!("module not found: {name}")));
     };
