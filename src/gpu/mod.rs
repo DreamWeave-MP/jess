@@ -34,6 +34,8 @@ mod select;
 #[cfg(feature = "window")]
 mod surface;
 mod texture;
+#[cfg(test)]
+mod turn;
 mod upload;
 
 use std::collections::HashMap;
@@ -456,6 +458,10 @@ impl Gpu {
         matrices: bool,
         display: Option<&select::PciAddress>,
     ) -> Result<Gpu, GpuError> {
+        #[cfg(test)]
+        if cfg!(windows) {
+            turn::take();
+        }
         let power = asked.unwrap_or_default();
         let wanted = if plain {
             wgpu::Features::empty()
