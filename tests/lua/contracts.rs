@@ -11,14 +11,14 @@ fn only_generic_members_are_installed() {
         &runtime,
         r"
         local expected = {
-            'application', 'audio', 'bench', 'context', 'events', 'gc', 'gpu', 'granted', 'input',
+            'application', 'audio', 'bench', 'context', 'debug', 'events', 'gc', 'gpu', 'granted', 'input',
             'interfaces', 'null', 'payload', 'script', 'shader', 'sharedBuffer', 'timer', 'version', 'worker',
         }
         local members = {}
         for name in jess do table.insert(members, name) end
         table.sort(members)
         assert(table.concat(members, ' ') == table.concat(expected, ' '), table.concat(members, ' '))
-        for _, name in { 'script', 'shader', 'sharedBuffer', 'gpu', 'context', 'worker', 'timer', 'events', 'interfaces', 'application', 'bench', 'gc' } do
+        for _, name in { 'script', 'shader', 'sharedBuffer', 'gpu', 'context', 'worker', 'timer', 'events', 'interfaces', 'application', 'debug', 'bench', 'gc' } do
             assert(require('@jess/' .. name) == jess[name], name)
         end
         -- @jess/input is the built-in package's Luau, over jess.input.
@@ -159,6 +159,7 @@ fn the_types_cover_exactly_the_kernel_s_modules() {
             "@jess/context",
             "@jess/data/toml",
             "@jess/data/value",
+            "@jess/debug",
             "@jess/events",
             "@jess/gc",
             "@jess/gpu",

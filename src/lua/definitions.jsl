@@ -1883,6 +1883,14 @@ declare jess: {
     frameStats: () -> ApplicationFrameStats,
   },
 
+  --- What an application does to itself while it is being worked on (`@jess/debug`). Only an
+  --- application's own code asks, and only when whoever launched it lets it.
+  debug: {
+    --- Asks for the application's code to be loaded again after the current frame. `reason` is any
+    --- plain value, for the modules that decide (`on.host.reloadRequested`). It returns at once.
+    reloadLua: (reason: any?) -> (),
+  },
+
   --- The native half of `@jess/input`, which wraps it: compiling a binding document and the
   --- input runtime. See `jess::input`.
   input: {
@@ -2004,6 +2012,41 @@ How the frames are going, as the host recorded them, in seconds: one frame for e
 [Graphics settings](@/docs/cookbook/graphics-settings.md) changes the pace and a window's vsync from the keyboard and prints these.
 
 Related: [Applications](@/docs/scripting/applications.md), [jess package run](@/docs/cli/package.md#jess-package-run).
+
+]========]
+
+--[========[
+@api-document debug jess.debug
+
+
+Also `require('@jess/debug')`. What an [application](@/docs/scripting/applications.md) does to itself while it is being worked on.
+
+## jess.debug.reloadLua
+
+{{ api_symbol(value="jess.debug.reloadLua") }}
+
+Asks for the application's code to be loaded again: every module, package, and worker. It returns at once, and the reload happens after the current frame, with no handler running. Asking twice in a frame reloads once, for the last `reason`, which is any plain value a [worker message](@/docs/api/worker.md) can carry.
+
+What a reload keeps, what it starts again, and how the application's modules decide about it is in [Reloading](@/docs/scripting/applications.md#reloading). Code that doesn't compile never replaces the code that runs, and code that fails as it first runs is replaced by the code before it.
+
+```luau
+--!strict
+local debugging = require('@jess/debug')
+
+type WindowEvent = { kind: string, key: string?, pressed: boolean?, repeated: boolean? }
+
+local function windowed(event: WindowEvent)
+  if event.kind == 'key' and event.key == 'F5' and event.pressed and not event.repeated then
+    debugging.reloadLua('F5')
+  end
+end
+
+return { on = { event = { ['jess.window'] = windowed } } }
+```
+
+- **Errors:** `debug.reloadLua: needs an application; a script under jess run, jess test, or a command target ends when it returns, and can be run again`; in a worker, `debug.reloadLua is for the application's own code; a worker asks it in a message`; `debug.reloadLua: the program running this application doesn't let its code reload`; and a `reason` that isn't plain, naming where in it the trouble is.
+
+Related: [Applications](@/docs/scripting/applications.md#reloading), [jess.application](@/docs/api/application.md).
 
 ]========]
 

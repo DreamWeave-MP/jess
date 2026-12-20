@@ -46,6 +46,7 @@ mod mach_o;
 pub mod namespaces;
 pub mod package;
 pub mod plan;
+pub(crate) mod reload;
 pub(crate) mod require;
 pub mod scripts;
 pub mod shader;

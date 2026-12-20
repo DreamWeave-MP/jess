@@ -13,6 +13,7 @@ pub const PAGES: &[(&str, &str)] = &[
     ("api/backup", include_str!("../../site/content/docs/api/backup.md")),
     ("api/bench", include_str!("../../site/content/docs/api/bench.md")),
     ("api/context", include_str!("../../site/content/docs/api/context.md")),
+    ("api/debug", include_str!("../../site/content/docs/api/debug.md")),
     ("api/events", include_str!("../../site/content/docs/api/events.md")),
     ("api/fs", include_str!("../../site/content/docs/api/fs.md")),
     ("api/gc", include_str!("../../site/content/docs/api/gc.md")),

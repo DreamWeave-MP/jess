@@ -118,7 +118,7 @@ pub enum DomainState {
     Stopping,
     /// It is torn down: no runtime, no workers, no contexts, no resources.
     Stopped,
-    /// Its code failed to load. It can only be stopped.
+    /// Its code failed to load. It can be restarted with other code, or stopped.
     Failed,
 }
 
@@ -683,6 +683,9 @@ pub struct DomainCore {
     shared_buffers: Arc<Ledger>,
     timer_dispatch_budget: Option<Duration>,
     accumulator: Cell<Duration>,
+    /// Whether the domain was running when it was last restarted, so that a restart after one that
+    /// failed starts it again.
+    resumes: Cell<bool>,
     contexts: RefCell<Vec<ContextRecord>>,
     next_order: Cell<u64>,
     workers: RefCell<Vec<WorkerRecord>>,
@@ -1357,6 +1360,7 @@ impl ScriptDomain {
                 .shared_buffer_budget
                 .map_or_else(process_ledger, |limit| Ledger::new(limit, Some(process_ledger()))),
             accumulator: Cell::new(Duration::ZERO),
+            resumes: Cell::new(false),
             contexts: RefCell::new(Vec::new()),
             next_order: Cell::new(0),
             workers: RefCell::new(Vec::new()),
@@ -1466,6 +1470,28 @@ impl ScriptDomain {
         self.runtime.borrow().as_ref().map(body)
     }
 
+    /// Calls `function` as a handler of `context`, between phases, under the context's authority and
+    /// budget: for a host's own question to code a context owns. A failure is returned, not
+    /// reported.
+    pub(crate) fn call_between(
+        &self,
+        context: ContextId,
+        phase: Phase,
+        source: Option<String>,
+        function: Function,
+        invoke: impl FnOnce(&Runtime, &Function) -> l3i::Result<()>,
+    ) -> Result<(), RuntimeError> {
+        let _dispatch = self.core.enter_dispatch(phase, "call into")?;
+        let runtime = self.runtime.borrow();
+        let Some(runtime) = runtime.as_ref() else {
+            return Err(self.core.lifecycle("call into"));
+        };
+        self.core
+            .call_in_context(runtime, context, phase, source, function, |function| {
+                invoke(runtime, function)
+            })
+    }
+
     /// Declares a context. Its handlers are bound later, by script code (`context.bind`) or by
     /// [`ScriptDomain::bind_handler`].
     ///
@@ -1547,7 +1573,7 @@ impl ScriptDomain {
 
     /// Loads the domain's code: `body` runs with the primary runtime under the domain's own
     /// authority, then every context's `load` handler runs. `Created` becomes `Ready`; a failure
-    /// leaves the domain `Failed`, to be stopped.
+    /// leaves the domain `Failed`, to be restarted or stopped.
     ///
     /// # Errors
     ///
@@ -2040,18 +2066,34 @@ impl ScriptDomain {
     /// transactional: the old generation is gone before the new code loads, so if the new code
     /// fails to load, nothing is left running, and the domain is `Failed` and says so. It is not
     /// a last-known-good reload; one that keeps the old generation running until its replacement
-    /// validates builds the replacement beside it and swaps, and is a different operation.
+    /// validates builds the replacement beside it and swaps, and is a different operation. A
+    /// `Failed` domain can be restarted with code that does load, and then starts if the domain
+    /// was running before the restart that failed.
     ///
     /// # Errors
     ///
-    /// [`RuntimeError::Lifecycle`] unless the domain is `Ready` or `Running`;
+    /// [`RuntimeError::Lifecycle`] unless the domain is `Ready`, `Running`, or `Failed`;
     /// [`RuntimeError::Reentrant`] from inside a handler; whatever [`ScriptDomain::load`] and
     /// the factory return.
     pub fn restart(&self, load: impl FnOnce(&Runtime) -> l3i::Result<()>) -> Result<Generation, RuntimeError> {
+        self.restart_with(load, |_| Ok(()))
+    }
+
+    /// [`ScriptDomain::restart`], with `restore` run between the new code's `load` handlers and its
+    /// start: for a host that hands the new generation something of the old one's. If it fails, so
+    /// has the load.
+    pub(crate) fn restart_with(
+        &self,
+        load: impl FnOnce(&Runtime) -> l3i::Result<()>,
+        restore: impl FnOnce(&ScriptDomain) -> Result<(), RuntimeError>,
+    ) -> Result<Generation, RuntimeError> {
         self.core.refuse_reentry("restart")?;
         self.core
-            .require_state(&[DomainState::Ready, DomainState::Running], "restart")?;
+            .require_state(&[DomainState::Ready, DomainState::Running, DomainState::Failed], "restart")?;
         let was_running = self.core.state.get() == DomainState::Running;
+        if self.core.state.get() != DomainState::Failed {
+            self.core.resumes.set(was_running);
+        }
         self.end_generation(was_running);
         self.runtime.borrow_mut().take();
         self.core.set_generation(self.core.generation.get().next());
@@ -2065,7 +2107,12 @@ impl ScriptDomain {
         }
         self.core.state.set(DomainState::Created);
         self.load(load)?;
-        if was_running {
+        if let Err(error) = restore(self) {
+            self.core.timers.borrow_mut().clear();
+            self.core.state.set(DomainState::Failed);
+            return Err(error);
+        }
+        if self.core.resumes.get() {
             self.start()?;
         }
         Ok(self.core.generation.get())

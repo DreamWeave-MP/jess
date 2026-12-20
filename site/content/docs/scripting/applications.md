@@ -70,6 +70,7 @@ return {
 | `input`, `renderPrepare`, `onDemand` | when the host asks | whatever the host passes |
 | `shutdown` | once, when the application stops or restarts | nothing |
 | `interfaceOverride` | once, by the loader, if this module's interface replaces another | the table it replaces |
+| `reloadRequested`, `saveState`, `loadState`, `reloadFailed` | around a [reload](#reloading) | see there |
 
 `on.event` holds handlers for **named events**, keyed by event name. Names are case-sensitive strings of up to 256 bytes; dots and anything else go in quoted keys, `['game.playerDied'] = function(payload) ... end`.
 
@@ -79,7 +80,7 @@ Everything is checked when the module returns, before anything is bound, and a m
 
 ```text
 error: org.example.app target app failed to load:
-error in org.example.app:app during load: managed 'main' of org.example.app (org.example.app@1.0.0/src/main.jsl): on.host.updat is not a host callback; expected load, startup, fixedUpdate, update, lateUpdate, input, renderPrepare, onDemand, shutdown, interfaceOverride
+error in org.example.app:app during load: managed 'main' of org.example.app (org.example.app@1.0.0/src/main.jsl): on.host.updat is not a host callback; expected load, startup, fixedUpdate, update, lateUpdate, input, renderPrepare, onDemand, shutdown, interfaceOverride, reloadRequested, saveState, loadState, reloadFailed
 ```
 
 There is no "unknown key, probably fine". `on.host.event` is refused, because raw events are [`@jess/context`](@/docs/api/context.md)'s and named ones go in `on.event`. `timer` is refused because a timer is scheduled, not declared: [`@jess/timer`](@/docs/api/timer.md) runs it in the context that scheduled it. `message` is refused because nothing in the kernel dispatches that phase yet, and a handler that never runs is worse than an error. A handler that isn't a function, an `on.event` keyed by a number, an interface the manifest doesn't declare, a declared interface the module didn't return, and an `interfaceOverride` with no interface to override all fail the same way.
@@ -281,6 +282,68 @@ Every way out runs the `shutdown` handlers. Diagnostics go to stderr as they hap
 ```text
 jess: error in org.example.app/main during update (org.example.app@1.0.0/src/main.jsl:7): org.example.app@1.0.0/src/main.jsl:9: frame two broke
 ```
+
+### Reloading
+
+An application can load its own code again while it runs, with [`debug.reloadLua()`](@/docs/api/debug.md). Bind it to a key, a menu, or a console command: edit a module, press the key, and the running application has the new code, in the same window.
+
+```luau
+--!strict
+local debugging = require '@jess/debug'
+
+local project = { title = 'Untitled', tracks = {} :: { string } }
+local recording = false
+
+return {
+  on = {
+    event = {
+      ['jess.window'] = function(event: { kind: string, key: string?, pressed: boolean? })
+        if event.kind == 'key' and event.key == 'F5' and event.pressed then debugging.reloadLua('F5') end
+      end,
+    },
+
+    host = {
+      reloadRequested = function(): (boolean, string?)
+        if recording then return false, 'recording' end
+
+        return true
+      end,
+
+      saveState = function() return project end,
+      loadState = function(saved: typeof(project)) project = saved end,
+      reloadFailed = function(message: string) print(`still on the old code: {message}`) end,
+    },
+  },
+}
+```
+
+A reload happens between frames and replaces everything or nothing. Each module may have a say, and none has to:
+
+| Callback | Called | With | Returns |
+| --- | --- | --- | --- |
+| `reloadRequested` | first, before anything is read | the `reason` given to `reloadLua` | `false` and why, to refuse; anything else allows it |
+| `saveState` | once the new code has compiled, in the old code | nothing | what the module's next self gets, or nothing |
+| `loadState` | in the new code, after `load` and before `startup`, if something was saved | what `saveState` returned | nothing |
+| `reloadFailed` | in the old code, when the new code isn't what runs | the error | nothing |
+
+State is plain values, what a [worker message](@/docs/api/worker.md) can carry. A shared buffer (`@jess/sharedBuffer`) is one of them and isn't copied, so a large dataset crosses a reload for nothing. State goes by the module's managed id. The new code gets what the old code saved, whatever shape that had: a module that changes the shape reads the old one too.
+
+What can go wrong, and what runs then:
+
+- **A module doesn't compile, the manifest is wrong, or `saveState` raises.** The old code never stopped.
+- **The new code raises as it loads, or `loadState` raises.** The old code is started again, from the copy the application keeps of what it runs, and its modules get what they saved. A module that would rather start afresh than refuse old state catches that itself.
+- **A `startup` handler raises.** That is reported and the application runs on, as at its first start.
+- **The old code doesn't start again either.** `jess` keeps the windows open and tries it again every second, until it starts or you press Ctrl+C. Under `--frames` the run ends with the error.
+
+The error is on stderr each time too.
+
+| Kept | Started again |
+| --- | --- |
+| Windows opened with a `key`, and the GPU device | Every module, handler, interface, and timer |
+| What `saveState` returned | Input bindings, which the new code sets up |
+| The arguments, the capabilities, and `--pace` | Workers, sounds, sockets, and open files |
+
+A reload grants nothing. A manifest that asks for a capability the application wasn't started with is refused, and a new `fixed_rate`, `max_catch_up`, or `pace` waits for the next start. To reload one plugin or mod and nothing else, run it as a [script instance](@/docs/api/script.md) and make another.
 
 ### Frames and steps
 
@@ -641,7 +704,9 @@ game.stop()?;
 
 A host that drives its own frames paces them too. `Application::pacing()` is the application's [`Pacing`](#frames-and-steps): `set_override` is the embedder's `--pace`, authoritative and changeable at any time, `chosen` is the pace to follow, and `Application::step` records each frame for `frameStats` itself, its delta the one it is given and its `waited` nothing, so an embedder that steps gets coherent statistics without recording anything; `Application::frame`, the domain's frame alone, records none. The decision itself is `jess::host::pacing::Scheduler`, which reads no clock and never waits: given when a frame began and when its work ended, it says what to wait for (nothing, an instant, or the pacing window presenting, between two instants), so a driver that blocks, like the command line's, waits for that, and one the platform calls back once a frame (a browser's animation frame, Android's choreographer) asks the same questions and schedules its next callback instead. `jess::window::pacer()` is the pacing window, whose `frames`, `pending`, and `wait_presented` never wait on any other.
 
-`Application::restart` loads everything again in a new generation: a new runtime, new module tables, new handlers, new interfaces, and queued events for the old generation dropped. Two applications are two domains; they share nothing, not even an interface id.
+`LaunchOptions::reload` says whether the application's code may call `debug.reloadLua`; it may not unless you say so. `Application::run` does the reloading. A host that drives its own frames asks `reload_requested` between them and calls `Application::reload`, whose `ReloadError` says which code is running: the old code, untouched (`Refused`, `Rejected`) or started again (`RolledBack`), or none (`Down`), after which `Application::recover` tries the old code again. `reload` doesn't need the code to have asked.
+
+`Application::restart` loads everything again, without those checks, in a new generation: a new runtime, new module tables, new handlers, new interfaces, and queued events for the old generation dropped. Two applications are two domains; they share nothing, not even an interface id.
 
 ## Current limits
 

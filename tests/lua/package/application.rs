@@ -383,15 +383,14 @@ return function() return counter.next() end
         "{failure}"
     );
     std::fs::write(root.join("src/counter.jsl"), "return { next = function() return 99 end }\n").unwrap();
-    let changed = domain.spawn_worker(WorkerSpec::new("changed", source)).unwrap();
-    let failure = domain
-        .receive_from_worker(changed, Some(Duration::from_secs(20)))
-        .unwrap_err();
-    assert!(
-        failure
-            .to_string()
-            .contains("'src/counter.jsl' changed since the package was opened"),
-        "{failure}"
+    // The application goes on running what it read, and so does a worker it starts now.
+    let changed = domain
+        .spawn_worker(WorkerSpec::new("changed", source).capabilities(CapabilitySet::empty()))
+        .unwrap();
+    domain.send_to_worker(changed, Message::Nil).unwrap();
+    assert_eq!(
+        domain.receive_from_worker(changed, Some(Duration::from_secs(20))).unwrap(),
+        Some(Message::Number(1.0))
     );
     application.stop().unwrap();
 
@@ -473,7 +472,7 @@ end
 fn worker_provider_recovers_after_first_activation_failure_and_restart() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("provider");
-    let original = "local count = 0\nreturn { next = function() count += 1; return count end }\n";
+    let original = "0";
     write(
         &root,
         &[
@@ -485,12 +484,16 @@ fn worker_provider_recovers_after_first_activation_failure_and_restart() {
                 ),
             ),
             ("src/main.jsl", "return nil\n"),
-            ("src/counter.jsl", original),
+            (
+                "src/counter.jsl",
+                "local start = buffer.tostring(assert(jess.payload().read('src/start.txt')))\nlocal count = tonumber(start) :: number\nreturn { next = function() count += 1; return count end }\n",
+            ),
+            ("src/start.txt", original),
         ],
     );
     let mut application = launch(&request(&root, "app", &[]));
     let source = "local counter = require('@example/counter'); return function() return counter.next() end";
-    std::fs::write(root.join("src/counter.jsl"), "return { next = function() return 99 end }\n").unwrap();
+    std::fs::write(root.join("src/start.txt"), "98").unwrap();
     let worker = application
         .domain()
         .spawn_worker(WorkerSpec::new("rejected", source))
@@ -500,7 +503,7 @@ fn worker_provider_recovers_after_first_activation_failure_and_restart() {
         .receive_from_worker(worker, Some(Duration::from_secs(20)))
         .unwrap_err();
     assert!(failure.to_string().contains("worker package plan changed"), "{failure}");
-    std::fs::write(root.join("src/counter.jsl"), original).unwrap();
+    std::fs::write(root.join("src/start.txt"), original).unwrap();
     for _ in 0..3 {
         let domain = application.domain();
         let worker = domain.spawn_worker(WorkerSpec::new("recovered", source)).unwrap();

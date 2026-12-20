@@ -90,6 +90,7 @@ pub use context::{Budget, ContextInfo, ContextSpec, FixedProgress, FixedStep, Ph
 pub use diagnostics::{
     Attribution, CollectedDiagnostics, Diagnostic, DiagnosticKind, DiagnosticSink, DiscardDiagnostics, Severity,
 };
+pub(crate) use domain::DomainCore;
 pub use domain::{
     DomainMailbox, DomainSpec, DomainState, EventLimits, EventReport, EventTarget, FromPlan, MailboxClosed, PhaseReport,
     PostRefused, QueueFull, RuntimeFactory, ScriptDomain, SetupHook, TeardownReport, TickReport,

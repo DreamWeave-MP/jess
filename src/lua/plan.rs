@@ -128,7 +128,7 @@ fn builder(capabilities: &[String], profiling: bool) -> RuntimePlanBuilder {
 
 /// The members of `@jess`, installed per runtime. Each table among them is also the module
 /// `@jess/<name>` (`require("@jess/shader")`).
-pub(crate) const MEMBERS: [&str; 18] = [
+pub(crate) const MEMBERS: [&str; 19] = [
     "version",
     "null",
     "granted",
@@ -142,6 +142,7 @@ pub(crate) const MEMBERS: [&str; 18] = [
     "events",
     "interfaces",
     "application",
+    "debug",
     "input",
     "audio",
     "gpu",
@@ -261,6 +262,7 @@ impl Extension for JessExtension {
         module.set("events", &modules.events)?;
         module.set("interfaces", &modules.interfaces)?;
         module.set("application", &crate::lua::application::module(runtime)?)?;
+        module.set("debug", &crate::lua::reload::module(runtime)?)?;
         module.set("input", &crate::lua::input::module(runtime, &jess)?)?;
         module.set("audio", &crate::lua::audio::module(runtime, &jess)?)?;
         module.set("gpu", &crate::lua::gpu::module(runtime, &jess)?)?;

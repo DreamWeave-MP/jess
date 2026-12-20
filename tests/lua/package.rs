@@ -9,8 +9,10 @@ use jess::lua::package::{self, Plan};
 
 mod application;
 mod jsw;
-use super::common;
+mod reload;
 mod workspace;
+
+use super::common;
 
 /// Writes `files` (path, contents) under `root`.
 fn write(root: &Path, files: &[(&str, &str)]) {
