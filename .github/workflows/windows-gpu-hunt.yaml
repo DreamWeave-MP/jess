@@ -1,0 +1,112 @@
+# Temporary: repeats the Windows GPU tests until they crash, and keeps what they crashed with.
+# Delete with the branch; never merge.
+name: Windows GPU crash hunt
+
+on:
+  push:
+    branches: [trial/windows-gpu-crash]
+
+permissions:
+  contents: read
+
+jobs:
+  hunt:
+    name: Hunt (${{ matrix.mode }} ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mode: plain, shard: 1 }
+          - { mode: plain, shard: 2 }
+          - { mode: debugger, shard: 1 }
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 150
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      # Not rust-setup: outside a pull request it saves caches, and the repository is near its limit.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: DreamWeave-MP/StroggForge/.github/actions/setup-llvm@v75
+        with:
+          toolchain: stable
+
+      - name: Build the tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --all-features --no-run --message-format=json > build.json
+          jq -r 'select(.reason == "compiler-artifact" and .target.name == "integration" and .executable != null) | .executable' build.json | tail -1 > exe.txt
+          cat exe.txt
+          test -s exe.txt
+
+      - name: Repeat the GPU tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Continue'
+          $exe = (Get-Content exe.txt).Trim()
+          $out = Join-Path $PWD 'hunt'
+          New-Item -ItemType Directory -Force $out | Out-Null
+
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Path $key -Force | Out-Null
+          Set-ItemProperty $key DumpFolder $out -Type ExpandString
+          Set-ItemProperty $key DumpType 1 -Type DWord
+          Set-ItemProperty $key DumpCount 5 -Type DWord
+
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          $hasCdb = Test-Path $cdb
+          "cdb present: $hasCdb"
+          "D3D12 debug layer present: $(Test-Path C:\Windows\System32\d3d12SDKLayers.dll)"
+          $env:_NT_SYMBOL_PATH = "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
+          $filters = 'integration::gpu::', 'integration::lua::gpu::', 'integration::lua::audio', 'integration::lua::contracts::', 'integration::host::'
+
+          $until = (Get-Date).AddMinutes(75)
+          $round = 0
+          $crashes = 0
+          while ((Get-Date) -lt $until -and $crashes -lt 3) {
+            $round++
+            $log = Join-Path $out "round-$round.log"
+            $started = Get-Date
+            if ('${{ matrix.mode }}' -eq 'debugger' -and $hasCdb) {
+              $commands = ".echo HUNT-STOP; .lastevent; .exr -1; kn 60; ~*kn 40; q"
+              & $cdb -g -G -lines -c $commands $exe @filters --no-capture *> $log
+            } else {
+              & $exe @filters --no-capture *> $log
+            }
+            $code = $LASTEXITCODE
+            $text = Get-Content $log -Raw
+            $passed = $text -match 'test result: ok'
+            $stopped = $text -match 'HUNT-STOP'
+            "round $round code $code passed $passed stopped $stopped seconds $([int]((Get-Date) - $started).TotalSeconds)"
+            if ($passed -and -not $stopped) {
+              Remove-Item $log
+            } else {
+              $crashes++
+              Get-Content $log -Tail 60
+            }
+          }
+          "rounds $round, failures $crashes"
+
+          if ($hasCdb) {
+            Get-ChildItem $out -Filter *.dmp | ForEach-Object {
+              "=== $($_.Name)"
+              & $cdb -z $_.FullName -y "$(Split-Path $exe);$env:_NT_SYMBOL_PATH" -lines -c ".lastevent; .exr -1; .ecxr; kn 60; ~*kn 40; q" *> "$($_.FullName).txt"
+              Get-Content "$($_.FullName).txt" -TotalCount 160
+            }
+          }
+          exit $(if ($crashes) { 1 } else { 0 })
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: hunt-${{ matrix.mode }}-${{ matrix.shard }}
+          path: hunt
+          if-no-files-found: ignore
+          retention-days: 7
