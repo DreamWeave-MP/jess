@@ -18,7 +18,12 @@ jobs:
         include:
           - { mode: plain, shard: 1 }
           - { mode: plain, shard: 2 }
-          - { mode: debugger, shard: 1 }
+          - { mode: plain, shard: 3 }
+          - { mode: plain, shard: 4 }
+          - { mode: unvalidated, shard: 1 }
+          - { mode: unvalidated, shard: 2 }
+          - { mode: unvalidated, shard: 3 }
+          - { mode: unvalidated, shard: 4 }
     runs-on: windows-2025-vs2026
     timeout-minutes: 150
     env:
@@ -67,6 +72,7 @@ jobs:
           $env:_NT_SYMBOL_PATH = "srv*C:\symbols*https://msdl.microsoft.com/download/symbols"
           $filters = 'integration::gpu::', 'integration::lua::gpu::', 'integration::lua::audio', 'integration::lua::contracts::', 'integration::host::'
 
+          if ('${{ matrix.mode }}' -eq 'unvalidated') { $env:WGPU_VALIDATION = '0' }
           $until = (Get-Date).AddMinutes(75)
           $round = 0
           $crashes = 0
@@ -89,7 +95,8 @@ jobs:
               Remove-Item $log
             } else {
               $crashes++
-              Get-Content $log -Tail 60
+              Select-String -Path $log -Pattern 'HUNT exception' | ForEach-Object { $_.Line }
+              Get-Content $log -Tail 160
             }
           }
           "rounds $round, failures $crashes"

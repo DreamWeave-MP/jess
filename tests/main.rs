@@ -15,6 +15,9 @@ pub use unit::*;
 #[expect(dead_code, reason = "command metadata tests do not dispatch the CLI")]
 mod program;
 
+#[cfg(windows)]
+mod crash;
+
 mod cli;
 #[path = ""]
 mod integration {
