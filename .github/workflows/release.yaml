@@ -22,7 +22,7 @@ jobs:
       contents: write
       pages: write
       id-token: write
-    uses: DreamWeave-MP/StroggForge/.github/workflows/rustGlobalBuild.yml@v75
+    uses: DreamWeave-MP/StroggForge/.github/workflows/rustGlobalBuild.yml@v76
     secrets: inherit
     with:
       binary_names: '["jess"]'
@@ -55,6 +55,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: DreamWeave-MP/StroggForge/.github/workflows/publishJessImage.yml@v75
+    uses: DreamWeave-MP/StroggForge/.github/workflows/publishJessImage.yml@v76
     with:
       version: ${{ github.ref_name }}
