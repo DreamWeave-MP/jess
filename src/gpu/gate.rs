@@ -83,6 +83,10 @@ mod tests {
 
     #[test]
     fn one_thread_is_inside_at_a_time_and_may_enter_again() {
+        const NAME: &str = "one_thread_is_inside_at_a_time_and_may_enter_again";
+        if !super::super::tests::alone(module_path!(), NAME, &[]) {
+            return;
+        }
         keep();
         let most = Arc::new(AtomicUsize::new(0));
         let now = Arc::new(AtomicUsize::new(0));

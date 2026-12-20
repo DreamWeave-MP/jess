@@ -887,6 +887,27 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 mod tests {
     use super::*;
 
+    /// Runs the test `name` of `module` again in a process of its own, with `variables` set, so that
+    /// what it changes for a whole process changes nothing for the other tests. True in that process,
+    /// where the test goes on.
+    pub(super) fn alone(module: &str, name: &str, variables: &[(&str, &str)]) -> bool {
+        const ALONE: &str = "JESS_TEST_ALONE";
+        if std::env::var(ALONE).as_deref() == Ok(name) {
+            return true;
+        }
+        let (_, module) = module.split_once("::").unwrap();
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+            .env(ALONE, name)
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        eprint!("{said}");
+        false
+    }
+
     #[test]
     fn a_panic_in_the_library_is_an_error_and_loses_the_device() {
         let Ok(gpu) = Gpu::headless() else {
@@ -944,6 +965,11 @@ mod tests {
 
     #[test]
     fn every_adapter_is_a_candidate_once_and_the_one_a_device_opens_on_the_first() {
+        const NAME: &str = "every_adapter_is_a_candidate_once_and_the_one_a_device_opens_on_the_first";
+        // Looking at every adapter reaches OpenGL's, which keeps the gate.
+        if !alone(module_path!(), NAME, &[]) {
+            return;
+        }
         let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
         for power in [Power::Low, Power::High] {
             let found: Vec<Found> = candidates(power).collect();
@@ -972,19 +998,11 @@ mod tests {
         }
     }
 
-    /// The environment is read once a process, so this is run again in one of its own.
+    /// The environment is read once a process.
     #[test]
     fn a_device_the_environment_puts_on_opengl_keeps_the_gate() {
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let name = format!("{module}::a_device_the_environment_puts_on_opengl_keeps_the_gate");
-        if std::env::var("WGPU_BACKEND").as_deref() != Ok("gl") {
-            let run = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env("WGPU_BACKEND", "gl")
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
-            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        const NAME: &str = "a_device_the_environment_puts_on_opengl_keeps_the_gate";
+        if !alone(module_path!(), NAME, &[("WGPU_BACKEND", "gl")]) {
             return;
         }
         match Gpu::headless() {
