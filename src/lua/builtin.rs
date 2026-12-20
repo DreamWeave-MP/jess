@@ -136,6 +136,10 @@ pub const FILES: &[(&str, &str)] = &[
         "tests/tensor/matrices.jsl",
         include_str!("../../jpk/builtin/tests/tensor/matrices.jsl"),
     ),
+    (
+        "tests/tensor/partition.jsl",
+        include_str!("../../jpk/builtin/tests/tensor/partition.jsl"),
+    ),
     ("tests/tensor/run.jsl", include_str!("../../jpk/builtin/tests/tensor/run.jsl")),
 ];
 
@@ -178,10 +182,20 @@ impl Manifest {
     }
 }
 
-/// The embedded file at `path`.
+/// The embedded file at `path`. A debug build reads the source tree's copy first.
 #[must_use]
 pub fn file(path: &str) -> Option<&'static str> {
-    FILES.iter().find(|(name, _)| *name == path).map(|(_, source)| *source)
+    FILES
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map(|(name, source)| crate::lua::embedded::source("jpk/builtin", name, source))
+}
+
+/// [`FILES`], each as [`file()`] reads it.
+pub fn files() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FILES
+        .iter()
+        .map(|(name, source)| (*name, crate::lua::embedded::source("jpk/builtin", name, source)))
 }
 
 /// The module at `path` as the bootstrap loads it, under [`BOOTSTRAP_PREFIX`].

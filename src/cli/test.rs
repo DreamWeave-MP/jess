@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
-use crate::output::{self, Format};
+use super::output::{self, Format};
 
 #[derive(Debug, Args)]
 pub struct TestArgs {
@@ -35,7 +35,7 @@ pub struct TestArgs {
     #[arg(long = "package-path", value_name = "FOLDER")]
     package_paths: Vec<PathBuf>,
     #[command(flatten)]
-    heap: crate::run::HeapArgs,
+    heap: super::run::HeapArgs,
 }
 
 /// What marks a file in a folder as a test module. A file named outright needs no mark.
@@ -98,14 +98,14 @@ pub fn run(args: &TestArgs, format: Format) -> Result<(), String> {
     let modules = named_modules(&args.modules)?;
     let grant = jess::lua::host_script_grant(&args.capabilities);
     // The modules of one run are one folder's tests: what the first runs with, they all do.
-    let named = crate::run::Named {
+    let named = super::run::Named {
         packages: &args.packages,
         layers: &args.layers,
         paths: &args.package_paths,
     }
     .resolve(None, &modules[0])?;
     let report = jess::lua::testing::run_prepared(&args.heap.options(), &grant, &modules, !args.shared, &|runtime| {
-        crate::run::activate(runtime, &named, &grant).map_err(l3i::Error::runtime)
+        super::run::activate(runtime, &named, &grant).map_err(l3i::Error::runtime)
     })
     .map_err(|error| error.to_string())?;
     output::print(&report, format)?;

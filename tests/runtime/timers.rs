@@ -474,7 +474,7 @@ fn a_positive_dispatch_budget_spreads_slow_work_over_frames_and_leaves_quick_wor
 }
 
 /// Not a check: what timers cost, for a verified build.
-/// `cargo test --release --test integration --all-features -- --ignored --nocapture --exact runtime::timers::measure_timer_overhead`,
+/// `cargo test --release --test integration --all-features -- --ignored --nocapture --exact integration::runtime::timers::measure_timer_overhead`,
 /// in a shell where `tools/dev/no-lto.sh` was not sourced.
 #[test]
 #[ignore = "a measurement, meaningful only on a verified release build"]

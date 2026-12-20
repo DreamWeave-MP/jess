@@ -5,9 +5,20 @@
 use super::common::{Path, PathBuf, fs, jess};
 use super::workspace::{Published, Showcase, fixture, index, json, project_id, publish, publisher};
 
-/// The showcase with its JPKs synced into the lock, ready to install or pack.
+/// Share only the immutable output of sync. Tests edit sources, manifests and install roots.
 fn synced(name: &str) -> Showcase {
+    static FILES: std::sync::OnceLock<Vec<(PathBuf, Vec<u8>)>> = std::sync::OnceLock::new();
     let showcase = Showcase::new(name);
+    let workspace = showcase.workspace();
+    fs::create_dir_all(workspace.join(".jess/packages")).unwrap();
+    for (path, bytes) in FILES.get_or_init(pack_showcase) {
+        fs::write(workspace.join(path), bytes).unwrap();
+    }
+    showcase
+}
+
+fn pack_showcase() -> Vec<(PathBuf, Vec<u8>)> {
+    let showcase = Showcase::new("install-template");
     let jpks = showcase.root.join("jpks");
     fs::create_dir_all(&jpks).unwrap();
     let mut sync = jess();
@@ -26,8 +37,14 @@ fn synced(name: &str) -> Showcase {
     }
     let synced = sync.output().unwrap();
     assert!(synced.status.success(), "{}", stderr(&synced));
-    fs::remove_dir_all(&jpks).unwrap();
-    showcase
+    let workspace = showcase.workspace();
+    let packages = Path::new(".jess/packages");
+    let mut files = vec![(PathBuf::from("jess.lock"), fs::read(workspace.join("jess.lock")).unwrap())];
+    for entry in fs::read_dir(workspace.join(packages)).unwrap() {
+        let entry = entry.unwrap();
+        files.push((packages.join(entry.file_name()), fs::read(entry.path()).unwrap()));
+    }
+    files
 }
 
 /// `jess install` into `root`, with no terminal to ask in and nothing from the environment.

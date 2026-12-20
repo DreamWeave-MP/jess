@@ -8,7 +8,7 @@ use jess::lua::image::Image;
 use jess::lua::workspace::{self, Locate};
 use serde::Serialize;
 
-use crate::output::{self, Format};
+use super::output::{self, Format};
 
 /// The package index asked when no `--index` or `JESS_REGISTRY_URL` names one: the `AsHyAmS`
 /// index's listing of every Jess package the sites it reads publish, which only says who publishes
@@ -83,7 +83,7 @@ enum WorkspaceCommand {
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=256))]
         jobs: Option<u16>,
         #[command(flatten)]
-        heap: crate::run::HeapArgs,
+        heap: super::run::HeapArgs,
     },
     /// Freeze the workspace into a packed workspace, a .jsw: the targets its [pack] table names,
     /// or every member's, and every package they run, pinned. Runs offline from the one file:
@@ -111,11 +111,11 @@ struct RunArgs {
     /// pins both count. Without one, the default target of the member the current folder is in.
     target: Option<String>,
     #[command(flatten)]
-    grant: crate::package::GrantArgs,
+    grant: super::package::GrantArgs,
     #[command(flatten)]
-    run: crate::application::RunOptions,
+    run: super::application::RunOptions,
     #[command(flatten)]
-    heap: crate::run::HeapArgs,
+    heap: super::run::HeapArgs,
     /// Arguments for the target, after --, which gets them as ... and in the global arg table.
     #[arg(last = true)]
     args: Vec<String>,
@@ -147,7 +147,7 @@ fn current() -> Result<PathBuf, String> {
 }
 
 fn info(args: &WorkspaceArgs, format: Format) -> Result<(), String> {
-    let lua = crate::run::lua_default()?;
+    let lua = super::run::lua_default()?;
     let opened = workspace::open(&lua, &locate(args)?).map_err(|error| error.to_string())?;
     if !matches!(args.command, WorkspaceCommand::Targets) {
         return output::print(&opened, format);
@@ -179,7 +179,7 @@ fn run_target(at: Locate, args: &RunArgs) -> Result<u8, String> {
         args: args.args.clone(),
     };
     if args.run.any() {
-        let lua = crate::run::lua_default()?;
+        let lua = super::run::lua_default()?;
         let chosen = workspace::choose(&lua, &request.at, request.target.as_deref(), &request.cwd)
             .map_err(|error| error.to_string())?;
         let inspection = jess::lua::package::inspect_with(&lua, &chosen.location, request.at.image())
@@ -189,7 +189,7 @@ fn run_target(at: Locate, args: &RunArgs) -> Result<u8, String> {
     }
     let launched =
         workspace::launch_with(&args.heap.options(), &request, args.run.launch()).map_err(|error| error.to_string())?;
-    crate::application::finish(launched, args.run.frames)
+    super::application::finish(launched, args.run.frames)
 }
 
 /// Runs a target of a packed workspace as a program, `jess app.jsw` or a standalone executable
@@ -203,7 +203,7 @@ pub fn run_packed(image: Image, target: Option<String>, args: Vec<String>) -> Re
         args,
     };
     let launched = workspace::launch(&jess::lua::Options::default(), &request).map_err(|error| error.to_string())?;
-    crate::application::finish(launched, None)
+    super::application::finish(launched, None)
 }
 
 /// Runs the packed workspace this executable carries: the target whose command is the name it
@@ -215,7 +215,7 @@ pub fn run_standalone(image: Image, args: Vec<String>) -> Result<u8, String> {
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
         .and_then(|path| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()));
-    let lua = crate::run::lua_default()?;
+    let lua = super::run::lua_default()?;
     let opened = workspace::open(&lua, &Locate::Packed(image.clone())).map_err(|error| error.to_string())?;
     let target = name.filter(|name| {
         opened.members.iter().any(|member| {
@@ -232,7 +232,7 @@ fn test(
     at: &Locate,
     members: &[String],
     jobs: Option<u16>,
-    heap: &crate::run::HeapArgs,
+    heap: &super::run::HeapArgs,
     format: Format,
 ) -> Result<(), String> {
     let scratch = std::env::temp_dir().join(format!("jess-workspace-test-{}", std::process::id()));
@@ -253,7 +253,7 @@ pub fn run(args: &WorkspaceArgs, format: Format) -> Result<u8, String> {
     match &args.command {
         WorkspaceCommand::Info | WorkspaceCommand::Targets => info(args, format)?,
         WorkspaceCommand::Graph { target } => {
-            let lua = crate::run::lua_default()?;
+            let lua = super::run::lua_default()?;
             let resolved =
                 workspace::resolve_target(&lua, &at, target.as_deref(), &current()?).map_err(|error| error.to_string())?;
             output::print(&resolved, format)?;
@@ -265,7 +265,7 @@ pub fn run(args: &WorkspaceArgs, format: Format) -> Result<u8, String> {
             runtime,
             runtimes,
         } => {
-            let lua = crate::run::lua_default()?;
+            let lua = super::run::lua_default()?;
             let packed = runtimes
                 .as_deref()
                 .map_or_else(
@@ -286,9 +286,9 @@ pub fn run(args: &WorkspaceArgs, format: Format) -> Result<u8, String> {
             // Syncing is the host acting, in a runtime that runs no package code; reaching
             // publishers is its own grant and never a package's. Offline, there is none.
             let lua = if *offline {
-                crate::run::lua_default()?
+                super::run::lua_default()?
             } else {
-                crate::run::lua(&["network.dns.resolve".to_owned(), "network.tcp.connect".to_owned()])?
+                super::run::lua(&["network.dns.resolve".to_owned(), "network.tcp.connect".to_owned()])?
             };
             let indexes = if index.is_empty() {
                 vec![DEFAULT_INDEX.to_owned()]

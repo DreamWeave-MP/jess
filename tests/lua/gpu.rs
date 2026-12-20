@@ -28,7 +28,7 @@ fn a_jess_without_the_gpu_feature_has_no_device() {
 /// skipped.
 #[cfg(feature = "gpu")]
 fn gpu_runtime(test: &str) -> Option<l3i::Runtime> {
-    crate::gpu::gpu(test)?;
+    crate::integration::gpu::gpu(test)?;
     Some(device_runtime())
 }
 
@@ -103,7 +103,7 @@ fn window_runtime() -> l3i::Runtime {
 #[cfg(feature = "gpu")]
 #[test]
 fn a_device_beside_windows_answers_to_the_power_it_reports() {
-    if crate::gpu::gpu("a_device_beside_windows_answers_to_the_power_it_reports").is_none() {
+    if crate::integration::gpu::gpu("a_device_beside_windows_answers_to_the_power_it_reports").is_none() {
         return;
     }
     let runtime = window_runtime();
@@ -132,7 +132,7 @@ fn a_device_beside_windows_answers_to_the_power_it_reports() {
 #[cfg(feature = "gpu")]
 #[test]
 fn a_device_asked_for_a_power_beside_windows_opens_on_it() {
-    if crate::gpu::gpu("a_device_asked_for_a_power_beside_windows_opens_on_it").is_none() {
+    if crate::integration::gpu::gpu("a_device_asked_for_a_power_beside_windows_opens_on_it").is_none() {
         return;
     }
     window_runtime()
@@ -2124,7 +2124,7 @@ fn a_script_shows_a_plan_in_a_window() {
         eprintln!("SKIPPED a_script_shows_a_plan_in_a_window: set JESS_WINDOW_TESTS on a desktop to open one");
         return;
     }
-    if crate::gpu::gpu("a_script_shows_a_plan_in_a_window").is_none() {
+    if crate::integration::gpu::gpu("a_script_shows_a_plan_in_a_window").is_none() {
         return;
     }
     let capabilities = ["gpu.device".to_owned(), "gpu.window".to_owned(), "input.actions".to_owned()];
@@ -2986,7 +2986,7 @@ fn a_plan_binds_ranges_of_buffers() {
 /// directory of its own; a runtime that may read it; and locals that name it and the sizes.
 #[cfg(feature = "gpu")]
 fn loading(test: &str, chunks: u64, capabilities: &[&str]) -> Option<(l3i::Runtime, tempfile::TempDir, String)> {
-    crate::gpu::gpu(test)?;
+    crate::integration::gpu::gpu(test)?;
     let directory = tempfile::tempdir().unwrap();
     let words = u32::try_from(jess::gpu::LOAD_CHUNK * chunks / 4 + 3).unwrap();
     let bytes: Vec<u8> = (0..words).flat_map(u32::to_le_bytes).collect();

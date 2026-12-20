@@ -258,7 +258,7 @@ fn run_with(args: &RunArgs, folder: bool) -> Result<u8, String> {
     if args.profile {
         print_profile(&lua);
     }
-    crate::leave(lua, ());
+    super::leave(lua, ());
     result
 }
 

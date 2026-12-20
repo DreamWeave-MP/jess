@@ -1657,7 +1657,7 @@ fn diagnostics_collapse_repeats_and_stay_bounded() {
 #[cfg(feature = "gpu")]
 #[test]
 fn a_restart_keeps_the_gpu_device_and_releases_what_the_old_generation_made() {
-    if crate::gpu::gpu("a_restart_keeps_the_gpu_device_and_releases_what_the_old_generation_made").is_none() {
+    if crate::integration::gpu::gpu("a_restart_keeps_the_gpu_device_and_releases_what_the_old_generation_made").is_none() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();

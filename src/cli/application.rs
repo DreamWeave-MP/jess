@@ -65,8 +65,8 @@ fn pace(text: &str) -> Result<Pace, String> {
 pub fn finish(launched: Launched, frames: Option<u64>) -> Result<u8, String> {
     match launched {
         Launched::Command(ran) => {
-            let status = crate::run::script_status(&ran.runtime, &ran.values);
-            crate::leave(ran.runtime, ran.values);
+            let status = super::run::script_status(&ran.runtime, &ran.values);
+            super::leave(ran.runtime, ran.values);
             status
         }
         Launched::Application(application) => drive(application, frames),

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use crate::output::{self, Format};
+use super::output::{self, Format};
 
 #[derive(Debug, Args)]
 pub struct CheckArgs {
@@ -30,7 +30,7 @@ pub struct CheckArgs {
 pub fn run(args: &CheckArgs, format: Format) -> Result<(), String> {
     // The scripts of one check are one folder's: what the first runs with, they are all typed
     // against.
-    let named = crate::run::Named {
+    let named = super::run::Named {
         packages: &args.packages,
         layers: &args.layers,
         paths: &args.package_paths,

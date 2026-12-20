@@ -7,7 +7,11 @@ use std::cell::Cell;
 thread_local! {
     static COUNT: Cell<usize> = const { Cell::new(0) };
     static BYTES: Cell<usize> = const { Cell::new(0) };
+    static FREES: Cell<usize> = const { Cell::new(0) };
 }
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 fn record(size: usize) {
     COUNT.with(|count| count.set(count.get() + 1));
@@ -15,7 +19,7 @@ fn record(size: usize) {
 }
 
 /// The system allocator, counting.
-pub struct Counting;
+struct Counting;
 
 // SAFETY: every call forwards to the system allocator unchanged; the counters are const-initialized
 // thread locals with no destructor, so touching them never allocates.
@@ -27,6 +31,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        FREES.with(|count| count.set(count.get() + 1));
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.dealloc(pointer, layout) }
     }
@@ -42,6 +47,13 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.realloc(pointer, layout, new_size) }
     }
+}
+
+/// Audio callbacks must neither allocate nor free on the render thread.
+pub fn allocations(work: impl FnOnce()) -> usize {
+    let frees = FREES.with(Cell::get);
+    let ((), allocated, _) = measure(work);
+    allocated + (FREES.with(Cell::get) - frees)
 }
 
 /// What this thread allocated while `body` ran, as (result, allocations, bytes).

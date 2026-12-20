@@ -7,7 +7,9 @@ local tensor = require '@jess/tensor'
 local test = require '@jess/test'
 local expect = test.expect
 local shader = jess.shader
+local partition = require './partition'
 local suite = test.new()
+local it = partition(suite.it)
 
 -- Weights and activations are each rounded to a half, and what is too small for one is off by up to
 -- 2^-25. The rest is what rounding the floats allows, as gpu.jsl says.
@@ -80,7 +82,7 @@ suite.describe('matrices', function()
   math.randomseed(20261202)
 
   -- Only made, so on any device.
-  suite.it('take factors as they are made to', function()
+  it('take factors as they are made to', function()
     local function body(use: (ShaderMatrix, ShaderFactor, ShaderFactor, ShaderHalves, ShaderExpr) -> ()): () -> ()
       return function()
         shader.compute {
@@ -109,7 +111,7 @@ suite.describe('matrices', function()
   end)
 
   if not device.matrices then
-    suite.it('are refused where the device has none', function()
+    it('are refused where the device has none', function()
       expect(function() device:pipeline(program(32, 256, 0)) end).toThrow('reports matrices as false')
     end)
 
@@ -140,7 +142,7 @@ suite.describe('matrices', function()
     local halfSums = shape[5] == true
     local widest = if halfSums then (shape[6] or 256) :: number else nil
     local named = `{if split > 1 then ` split {split}` else ''}{if halfSums then ` half sums by {widest}` else ''}`
-    suite.it(`multiply {format} {rows}×{columns}{named}`, function()
+    it(`multiply {format} {rows}×{columns}{named}`, function()
       -- A matrix of 96 or 256 rows adds a value to what it writes, as a residual sum does.
       local adding = rows == 96 or rows == 256
       -- 80 positions are held 32 at a time where a matrix has few rows, so the last workgroup holds 16.
@@ -245,7 +247,7 @@ suite.describe('matrices', function()
   for _, case in { { 1, false }, { 2, false }, { 4, true } } do
     local split, halfSums = case[1] :: number, case[2] :: boolean
     local named = `{if split > 1 then ` split {split}` else ''}{if halfSums then ' half sums' else ''}`
-    suite.it(`multiply three matrices of one input in one pass{named}`, function()
+    it(`multiply three matrices of one input in one pass{named}`, function()
       if split > 1 and not splitting then
         return
       end
@@ -338,7 +340,7 @@ suite.describe('matrices', function()
     local heads, sharing, dimensions = case[1] :: number, case[2] :: number, case[3] :: number
     local halfCache = case[5] :: boolean
     local named = if halfCache then ', from a cache of halves' else ''
-    suite.it(`attend sixteen positions at a time, {sharing} heads of {dimensions} a key head{named}`, function()
+    it(`attend sixteen positions at a time, {sharing} heads of {dimensions} a key head{named}`, function()
       if not splitting then
         return
       end
@@ -420,7 +422,7 @@ suite.describe('matrices', function()
 
   -- Each subgroup multiplies its own block by the identity and writes it where its own goes, but the
   -- second, which a condition on its index keeps from writing.
-  suite.it('belong each to its subgroup', function()
+  it('belong each to its subgroup', function()
     local blocks = 4
     local made = shader.compute {
       workgroupSize = { 64 },
@@ -488,7 +490,7 @@ suite.describe('matrices', function()
 
   -- A block added three times over into sums kept as halves, which round past 2048 and overflow from
   -- 65520, written to shared halves and read back from them.
-  suite.it('keep their sums as halves', function()
+  it('keep their sums as halves', function()
     local made = shader.compute {
       workgroupSize = { 32 },
       pass = {
@@ -608,7 +610,7 @@ suite.describe('matrices', function()
     return bytes
   end
 
-  suite.it('multiply in a graph, whatever runs came before', function()
+  it('multiply in a graph, whatever runs came before', function()
     local rows = embeddings(0.5)
     local values: { { number } } = {}
     for index = 1, Indices do
@@ -661,7 +663,7 @@ suite.describe('matrices', function()
   -- a cache of floats, which floats multiply and `gpu.jsl` checks exactly. This drives every pass a
   -- run of several makes by matrices through a graph at once. Turing drivers have miscompiled
   -- cooperative matrix attention before: run this on one after a driver update.
-  suite.it('run a layer as a run of one does, within what halves round', function()
+  it('run a layer as a run of one does, within what halves round', function()
     local columns, hidden, heads, sharing, dimensions = 256, 512, 8, 2, 32
     --- Small q4_K weights, so that no sum of halves comes near 65504.
     local function matrix(rows: number, width: number): buffer
@@ -757,7 +759,7 @@ suite.describe('matrices', function()
     end
   end)
 
-  suite.it('finish a dense layer as a pass after their product does', function()
+  it('finish a dense layer as a pass after their product does', function()
     local columns, count = 256, 64
     local bytes = weights('q4_K', columns, columns)
     local held = device:buffer(buffer.len(bytes), 'storage')
@@ -786,7 +788,7 @@ suite.describe('matrices', function()
     end
   end)
 
-  suite.it('give no number for what halves don\'t hold', function()
+  it('give no number for what halves don\'t hold', function()
     -- 65520 is halfway from the largest half to the next there would be, and the first that rounds past it.
     local before = 65520 - 2 ^ -8
     for _, case in {
@@ -812,7 +814,7 @@ suite.describe('matrices', function()
     end
   end)
 
-  suite.it('give no number for weights that halves don\'t hold', function()
+  it('give no number for weights that halves don\'t hold', function()
     -- The scales of a block, the bytes of its groups' scales and values, and whether they fit.
     -- 0x5c00 scales its groups by 5376: weights of 26880 fit, though 15 of it would not.
     for _, case in {
@@ -842,7 +844,7 @@ suite.describe('matrices', function()
     end
   end)
 
-  suite.it('aren\'t used where Vulkan has no place for a result', function()
+  it('aren\'t used where Vulkan has no place for a result', function()
     for total, fits in { [32] = true, [34] = false, [36] = true } do
       local spec: tensor.HalvesSpec =
         { format = 'q4_K', rows = 32, columns = 256, total = total, phase = 0, positions = 64, packed = true }
@@ -909,7 +911,7 @@ suite.describe('matrices', function()
     expect(tensor.kernels.multiplyHalves(kept).workgroups(512, 512)).toEqual { 1, 2 }
   end)
 
-  suite.it('move back inside what holds them', function()
+  it('move back inside what holds them', function()
     local pipeline = device:pipeline(program(32, 256, 0))
     local input, output = device:buffer(512, 'storage'), device:buffer(1024, 'storage')
     local numbers = buffer.create(512)
@@ -940,7 +942,7 @@ suite.describe('matrices', function()
     end
   end)
 
-  suite.it('are refused where they are badly made', function()
+  it('are refused where they are badly made', function()
     expect(function() device:pipeline(program(16, 256, 0)) end).toThrow('expected a multiple of 32')
     expect(function() program(32, 255, 0) end).toThrow('expected at least 256')
     expect(function() program(32, 256, 8) end).toThrow('half 263 is past the end of 256 shared halves')
